@@ -35,7 +35,7 @@ type ForkAnswer = null | ModelForkResult | { read: number; write: number; out?: 
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
@@ -58,6 +58,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => ({ value: typeof opts.sid === 'function' ? opts.sid() : opts.sid ?? 'S1' }))
+  on('session.version', () => ({ value: opts.version ?? { version: '1.2.3', builtAt: 'test-build' } }))
   on('session.model', async () => { await opts.modelGate?.(); return { value: (typeof opts.model === 'function' ? opts.model() : opts.model) ?? 'claude-fable-5-1' } })
   on('session.usage', async () => { await opts.usageGate?.(); return { value: { startedAt: opts.startedAt?.() ?? START, context: { window: 1000000, tokens: opts.live?.tokens }, rateLimits: [] } } })
   on('command.register', ($, e) => ({ value: { command: e.name } }))
@@ -92,6 +93,227 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
 }
 
 const warm: ForkAnswer = { read: 200000, write: 0 }
+
+describe('warm pings across a restart', () => {
+  const record = { at: START + 50 * MIN, responseAt: START, model: 'claude-fable-5-1', build: '1.2.3@test-build' }
+  const resume = { session_id: 'S1', source: 'resume' as const, seconds_since_last_response: 62 * 60, context_tokens: 52000, prompt_cache_likely_expired: true }
+
+  test('only an answered warm ping records the cache clock, model and build', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    world(on, [warm, { read: 0, write: 52000 }], { store })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '3h'))
+    await clock.advance(50 * MIN)
+    expect(store.get('warm:S1')).toEqual(record)
+    await clock.advance(50 * MIN)
+    expect(store.has('warm:S1')).toBe(false)
+  })
+
+  test('the first returning message at minute 62 uses the confirmed warm ping', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const store = new Map<string, unknown>([['warm:S1', record], ['deadline:S1', START + 3 * HOUR]])
+    const w = world(on, [], { store })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left')
+    expect(w.logs).toEqual([])
+    expect((await $.prompt.submit(prompt('continue'))).drop).toBe(undefined)
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 51885, cache_creation_input_tokens: 1816 }) }))
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('0 cold writes paid')
+    expect(store.get('deadline:S1')).toBe(START + 3 * HOUR)
+  })
+
+  test('switching models after resume restores the guard on the first send', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    let model = record.model
+    const store = new Map<string, unknown>([['warm:S1', record], ['deadline:S1', START + 3 * HOUR]])
+    world(on, [], { store, model: () => model })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left')
+    model += '[1m]'
+    expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold/)
+    expect(store.get('acked:S1')).toBe(START)
+  })
+
+  test('the CLI can deliver the classic resume before session.start', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const store = new Map<string, unknown>([['warm:S1', record], ['deadline:S1', START + 3 * HOUR]])
+    const w = world(on, [], { store })
+    await $.classic.SessionStart(resume)
+    await $.session.start(session)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left')
+    expect(w.logs).toEqual([])
+  })
+
+  test('a delayed response timestamp still matches the same real turn', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    world(on, [], { store: new Map<string, unknown>([['warm:S1', { ...record, responseAt: START + 1500 }], ['deadline:S1', START + 3 * HOUR]]) })
+    await $.classic.SessionStart(resume)
+    await $.session.start(session)
+    expect((await $.prompt.submit(prompt('continue'))).drop).toBe(undefined)
+  })
+
+  test('a slow receipt read cannot postpone the cold guard or override off', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const entered = latch(), release = latch()
+    const store = new Map<string, unknown>([['warm:S1', record], ['deadline:S1', START + 3 * HOUR]])
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'warm:S1') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const resuming = $.classic.SessionStart(resume)
+    await entered.wait
+    await $.command.run(run('keepwarm', 'off'))
+    const send = await $.prompt.submit(prompt('continue'))
+    release.open()
+    await resuming
+    expect(send.drop).toMatch(/went cold/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('COLD')
+  })
+
+  test('compaction completes while its optional store deletion is blocked or fails', async ($, on) => {
+    mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    world(on, [], { store: new Map(), storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'warm:S1') {
+        entered.open()
+        await release.wait
+        throw new Error('receipt store unavailable')
+      }
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    const compact = $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    await entered.wait
+    await compact
+    release.open()
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('reset by compaction')
+  })
+
+  for (const event of ['clear', 'compaction'] as const) {
+    test(`a receipt write that finishes during ${event} cannot restore the old ping`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const store = new Map<string, unknown>()
+      const entered = latch(), release = latch()
+      world(on, [warm], { store, storeGate: async (op, key) => {
+        if (op === 'set' && key === 'warm:S1') {
+          entered.open()
+          await release.wait
+        }
+      } })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '3h'))
+      const ping = clock.advance(50 * MIN)
+      await entered.wait
+      const change = event === 'clear' ? $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+        : $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+      // Observe the invalidation while the old write is still held.
+      const invalidated = event === 'clear' ? /keepwarm is off/ : /after compaction/
+      let status = ''
+      for (let n = 0; n < 20 && !invalidated.test(status); n++) status = (await $.command.run(run('keepwarm', 'status'))).text ?? ''
+      release.open()
+      await Promise.all([change, ping])
+      expect(status).toMatch(invalidated)
+      expect(store.has('warm:S1')).toBe(false)
+    })
+  }
+
+  for (const [reason, value] of [
+    ['different model', { ...record, model: 'claude-fable-5-1[1m]' }],
+    ['different build', { ...record, build: '1.2.3@other' }],
+    ['different last turn', { ...record, responseAt: START - MIN }],
+    ['future ping', { ...record, at: START + 63 * MIN }],
+    ['expired ping', { ...record, at: START + MIN }],
+    ['incomplete receipt', { at: record.at }],
+  ] as const) {
+    test(`resume ignores a receipt with ${reason}`, async ($, on) => {
+      mock.clock(on, { now: START + 62 * MIN })
+      const store = new Map<string, unknown>([['warm:S1', value], ['deadline:S1', START + 3 * HOUR]])
+      const w = world(on, [], { store })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.logs.at(-1)).toMatch(/^resuming cold/)
+      expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold/)
+    })
+  }
+})
+
+function latch() {
+  let open = () => {}
+  const wait = new Promise<void>(resolve => { open = resolve })
+  return { wait, open }
+}
+
+describe('overlapping keepwarm settings', () => {
+  test('a turn finishing while off is being saved cannot re-enable always', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['always', true]])
+    const entered = latch(), release = latch()
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'always') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const off = $.command.run(run('keepwarm', 'off'))
+    await entered.wait
+    await $.turn.complete(turn())
+    release.open()
+    await off
+    expect(store.has('deadline:S1')).toBe(false)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+  })
+  for (const scenario of ['off then arm', 'arm then clear', 'always then off'] as const) {
+    test(scenario, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>()
+      const entered = latch(), release = latch(), competing = latch()
+      let hold = false
+      let watchSecond = false
+      world(on, [], { store, storeGate: async (op, key) => {
+        const first = scenario === 'off then arm' ? op === 'delete' && key === 'deadline:S1'
+          : op === 'set' && key === (scenario === 'arm then clear' ? 'deadline:S1' : 'always')
+        if (hold && first) {
+          hold = false
+          entered.open()
+          await release.wait
+        }
+        if (watchSecond && ((scenario === 'off then arm' && op === 'set' && key === 'every:S1') ||
+            (scenario === 'arm then clear' && op === 'delete' && key === 'acked:S1') ||
+            (scenario === 'always then off' && op === 'delete' && key === 'every:S1'))) competing.open()
+      } })
+      await $.session.start(session)
+      await $.command.run(run('keepwarm', '1h'))
+      hold = true
+      const first = $.command.run(run('keepwarm', scenario === 'off then arm' ? 'off' : scenario === 'arm then clear' ? '2h' : 'always'))
+      await entered.wait
+      watchSecond = true
+      const second = scenario === 'arm then clear' ? $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+        : $.command.run(run('keepwarm', scenario === 'off then arm' ? '2h every 3m' : 'off'))
+      await competing.wait
+      release.open()
+      await Promise.all([first, second])
+      if (scenario === 'off then arm') {
+        expect(store.get('deadline:S1')).toBe(START + 2 * HOUR)
+        expect(store.get('every:S1')).toBe(3 * MIN)
+      } else expect([...store.keys()]).toEqual([])
+    })
+  }
+})
+
+for (const [read, label] of [[999499, '999k'], [999500, '1.0M'], [1000000, '1.0M']] as const) {
+  test(`a warm read of ${read} tokens displays as ${label}`, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [{ read, write: 0 }])
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '6h'))
+    await clock.advance(50 * MIN)
+    expect(w.status.at(-1)).toContain(`last ping read ${label} `)
+  })
+}
 // A ping that finds nothing to fork leaves the window waiting, with a wake at the cold mark and no further fork.
 const nothing: ForkAnswer = { isAnswered: false, reason: 'nothing-to-fork' }
 const busy: ForkAnswer = { isAnswered: false, reason: 'api-error', status: 429, error: 'rate_limit', usage: usage() }
@@ -2104,7 +2326,9 @@ describe('cold-write receipt evidence', () => {
         const held = new Promise<void>(resolve => { opened = resolve })
         const store = new Map<string, unknown>(stage === 'period write' ? [['deadline:S1', START + HOUR], ['every:S1', MIN]] : [])
         const deadlineWrites: string[] = []
+        const clearing = latch()
         const w = world(on, [warm], { store, sid: () => sid, storeGate: async (op, key) => {
+          if (op === 'delete' && key === 'acked:S1') clearing.open()
           if (op === 'set' && key.startsWith('deadline:')) deadlineWrites.push(key)
           const target = stage === 'deadline write' ? op === 'set' && key === 'deadline:S1'
             : op === (stage === 'period write' ? 'set' : 'delete') && key === 'every:S1'
@@ -2118,11 +2342,12 @@ describe('cold-write receipt evidence', () => {
         hold = true
         const pending = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
         await held
-        await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+        const end = $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+        await clearing.wait
         sid = 'S2'
         if (seatBeforeRelease) await $.classic.SessionStart({ source: 'clear', session_id: sid })
         release()
-        await pending
+        await Promise.all([end, pending])
         if (!seatBeforeRelease) await $.classic.SessionStart({ source: 'clear', session_id: sid })
         expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
         expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
@@ -2138,6 +2363,7 @@ describe('cold-write receipt evidence', () => {
   }
 
   test('a stale automatic deadline write cannot erase a replacement manual window with the same deadline', async ($, on) => {
+    const clearing = latch()
     const clock = mock.clock(on, { now: START })
     let sid = 'S1'
     let hold = false
@@ -2146,6 +2372,7 @@ describe('cold-write receipt evidence', () => {
     const held = new Promise<void>(resolve => { opened = resolve })
     const store = new Map<string, unknown>()
     const w = world(on, [warm], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'acked:S1') clearing.open()
       if (hold && op === 'set' && key === 'deadline:S1') {
         hold = false
         await new Promise<void>(resolve => { release = resolve; opened() })
@@ -2156,13 +2383,14 @@ describe('cold-write receipt evidence', () => {
     hold = true
     const pending = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
     await held
-    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    const end = $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    await clearing.wait
     sid = 'S2'
     await $.classic.SessionStart({ source: 'clear', session_id: sid })
     await $.command.run(run('keepwarm', '3h'))
     expect(store.get('deadline:S2')).toBe(START + 3 * HOUR)
     release()
-    await pending
+    await Promise.all([end, pending])
     expect(store.get('deadline:S2')).toBe(START + 3 * HOUR)
     expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 3h00m left/)
     await $.turn.complete(turn())
@@ -2621,8 +2849,10 @@ describe('/keepwarm off during a rolling turn', () => {
     const clock = mock.clock(on, { now: START })
     const store = new Map<string, unknown>([['always', true]])
     let holdEveryDelete = false
+    const stopping = latch()
     let release = () => {}
     const storeGate = async (op: 'get' | 'set' | 'delete', key: string) => {
+      if (op === 'delete' && key === 'always') stopping.open()
       if (holdEveryDelete && op === 'delete' && key === 'every:S1') {
         holdEveryDelete = false
         await new Promise<void>(r => { release = r })
@@ -2632,12 +2862,14 @@ describe('/keepwarm off during a rolling turn', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     await clock.advance(10 * MIN)
-    // The next turn's roll pauses while saving its window; /keepwarm off runs to the end meanwhile.
+    // /keepwarm off starts while the rolling window's period write is still in flight.
     holdEveryDelete = true
     const finishing = $.turn.complete(turn())
     await settle()
-    expect((await $.command.run(run('keepwarm', 'off'))).text).toMatch(/^keepwarm is off/)
+    const off = $.command.run(run('keepwarm', 'off'))
+    await stopping.wait
     release()
+    expect((await off).text).toMatch(/^keepwarm is off/)
     await finishing
     await settle()
     expect(store.has('deadline:S1')).toBe(false)
