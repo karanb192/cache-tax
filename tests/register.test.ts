@@ -148,6 +148,51 @@ describe('warm pings across a restart', () => {
     expect(w.logs).toEqual([])
   })
 
+  test('a delayed response timestamp still matches the same real turn', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    world(on, [], { store: new Map<string, unknown>([['warm:S1', { ...record, responseAt: START + 1500 }], ['deadline:S1', START + 3 * HOUR]]) })
+    await $.classic.SessionStart(resume)
+    await $.session.start(session)
+    expect((await $.prompt.submit(prompt('continue'))).drop).toBe(undefined)
+  })
+
+  test('a slow receipt read cannot postpone the cold guard or override off', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const entered = latch(), release = latch()
+    const store = new Map<string, unknown>([['warm:S1', record], ['deadline:S1', START + 3 * HOUR]])
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'warm:S1') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const resuming = $.classic.SessionStart(resume)
+    await entered.wait
+    await $.command.run(run('keepwarm', 'off'))
+    const send = await $.prompt.submit(prompt('continue'))
+    release.open()
+    await resuming
+    expect(send.drop).toMatch(/went cold/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('COLD')
+  })
+
+  test('compaction completes while its optional store deletion is blocked or fails', async ($, on) => {
+    mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    world(on, [], { store: new Map(), storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'warm:S1') {
+        entered.open()
+        await release.wait
+        throw new Error('receipt store unavailable')
+      }
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    const compact = $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    await entered.wait
+    await compact
+    release.open()
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('reset by compaction')
+  })
+
   for (const event of ['clear', 'compaction'] as const) {
     test(`a receipt write that finishes during ${event} cannot restore the old ping`, async ($, on) => {
       const clock = mock.clock(on, { now: START })
@@ -204,6 +249,22 @@ function latch() {
 }
 
 describe('overlapping keepwarm settings', () => {
+  test('a turn finishing while off is being saved cannot re-enable always', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['always', true]])
+    const entered = latch(), release = latch()
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'always') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const off = $.command.run(run('keepwarm', 'off'))
+    await entered.wait
+    await $.turn.complete(turn())
+    release.open()
+    await off
+    expect(store.has('deadline:S1')).toBe(false)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+  })
   for (const scenario of ['off then arm', 'arm then clear', 'always then off'] as const) {
     test(scenario, async ($, on) => {
       mock.clock(on, { now: START })
