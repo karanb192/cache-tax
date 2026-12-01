@@ -19,6 +19,7 @@ const KEY_DEADLINE = 'deadline'
 const KEY_EVERY = 'every'
 const KEY_GUARD = 'guard'
 const KEY_ACKED = 'acked'
+const KEY_WARM = 'warm'
 // The stored refusal names the last response, which a resumed process rebuilds from whole seconds and the running one
 // stamps at turn.complete: the same moment, matched within this. Request times differ by the response's own length.
 const ACK_SLACK_MS = 60 * 1000
@@ -103,6 +104,8 @@ export type State = {
   lastRequestAt: number
   /** When the last main turn's response ended: what a resumed process's seconds_since_last_response counts from. */
   lastResponseAt: number
+  build: string
+  restoredPingAt: number
   lastModel: string | null
   ctx: number
   compacted: boolean
@@ -286,6 +289,7 @@ export function resetForClear(s: State) {
   s.ctx = 0
   s.lastRequestAt = 0
   s.lastResponseAt = 0
+  s.restoredPingAt = 0
   s.compacted = false
   s.prefixReady = false
   s.preCompactCtx = 0
@@ -309,19 +313,21 @@ export function resetForClear(s: State) {
 }
 
 /** Applies a resumed session's fields to the state; returns the line to log, if any. */
-export function seedFromResume(s: State, e: ResumeFields, now: number): string | null {
+export function seedFromResume(s: State, e: ResumeFields, now: number, warmAt = 0): string | null {
   if (e.source !== 'resume' && e.source !== 'fork') return null
   if (typeof e.context_tokens === 'number' && e.context_tokens > 0) s.ctx = e.context_tokens
   if (typeof e.seconds_since_last_response === 'number') {
-    s.lastRequestAt = now - e.seconds_since_last_response * 1000
-    s.lastResponseAt = s.lastRequestAt
+    s.lastResponseAt = now - e.seconds_since_last_response * 1000
+    s.lastRequestAt = warmAt || s.lastResponseAt
+    s.restoredPingAt = warmAt
+    if (warmAt) s.waitForTurn = true
     s.resumedAt = 0
   }
   if (typeof e.model === 'string') s.lastModel = e.model
   s.compacted = false
   s.prefixReady = false
   s.preCompactCtx = 0
-  if (e.prompt_cache_likely_expired !== true || s.ctx < BIG_TOKENS) return null
+  if (warmAt || e.prompt_cache_likely_expired !== true || s.ctx < BIG_TOKENS) return null
   const usd = typeof e.estimated_cache_write_usd === 'number' ? fmtUsd(e.estimated_cache_write_usd) : fmtUsd(coldUsd(s))
   return `resuming cold. The first message re-writes ${s.ctx.toLocaleString('en-US')} tokens, about ${usd}. /clear and paste a summary if you only need the conclusions.`
 }
@@ -340,13 +346,15 @@ function unknownText(s: State): string {
 }
 
 /** The conversation was summarized: the next request is the first over the new prefix, and a ping out for the old one is dropped. */
-function markCompacted(s: State) {
+function markCompacted($: EngineInterface, s: State) {
   if (!s.compacted) s.preCompactCtx = s.ctx
   s.compacted = true
   s.prefixReady = false
   s.transcript = 0
   s.ackedAt = 0
+  s.restoredPingAt = 0
   outdate(s)
+  return s.sid ? persist($, s, `${KEY_WARM}:${s.sid}`) : Promise.resolve()
 }
 
 function statusText(s: State, now: number): string | undefined {
@@ -440,6 +448,15 @@ function validDeadline(value: unknown, now: number): value is number {
   return typeof value === 'number' && value > now && value <= now + MAX_WINDOW_MS
 }
 
+function matchingWarmPing(value: unknown, build: string, model: string | null, e: ResumeFields, now: number): number {
+  if (!build || !model || !value || typeof value !== 'object' || typeof e.seconds_since_last_response !== 'number') return 0
+  const ping = value as Record<string, unknown>
+  if (ping.build !== build || ping.model !== model || (e.model && e.model !== model)) return 0
+  const responseAt = now - 1000 * e.seconds_since_last_response
+  if (typeof ping.responseAt !== 'number' || !(Math.abs(ping.responseAt - responseAt) < 1000)) return 0
+  return typeof ping.at === 'number' && ping.at > responseAt && ping.at > now - TTL_MS && ping.at <= now ? ping.at : 0
+}
+
 // An in-flight store operation cannot be cancelled. Queue each key in intent order and let a newer
 // mutation replace a queued one. Independent sessions and keys do not wait on each other.
 async function persist($: EngineInterface, s: State, key: string, value?: unknown) {
@@ -463,7 +480,8 @@ async function prune($: EngineInterface, s: State, now: number) {
     const deadline = await $.store.get(key)
     if (gen !== s.windowGen) return
     if (deadline === undefined || validDeadline(deadline, now)) continue
-    await Promise.all([persist($, s, key), persist($, s, KEY_EVERY + key.slice(KEY_DEADLINE.length))])
+    const suffix = key.slice(KEY_DEADLINE.length)
+    await Promise.all([persist($, s, key), persist($, s, KEY_EVERY + suffix), persist($, s, KEY_WARM + suffix)])
   }
 }
 
@@ -482,7 +500,7 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
   s.skipSaid = false
   outdate(s)
   disarm(s)
-  const deletes = s.sid ? [persist($, s, deadlineKey(s)), persist($, s, everyKey(s))] : []
+  const deletes = s.sid ? [persist($, s, deadlineKey(s)), persist($, s, everyKey(s)), persist($, s, `${KEY_WARM}:${s.sid}`)] : []
   if (forgetAlways) deletes.push(persist($, s, KEY_ALWAYS))
   await Promise.all(deletes)
   updateStatus($, s, await $.clock.now())
@@ -492,7 +510,7 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
 async function endConversation($: EngineInterface, s: State, reason: 'clear' | 'resume') {
   // Claimed before any await: a second end or a classic start for the same conversation finds it already gone, and an
   // end cut short by its budget leaves no timer and no old id behind, only the keys below.
-  const keys = [deadlineKey(s), everyKey(s), ackedKey(s)]
+  const keys = [deadlineKey(s), everyKey(s), ackedKey(s), `${KEY_WARM}:${s.sid}`]
   const ending = s.sid
   s.commandGen++
   s.windowGen++
@@ -513,6 +531,11 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
 
 /** Reads the session the process runs now: its id, its model and the engine's figures for its context. Returns the time read with them. */
 async function seat($: EngineInterface, s: State, id?: string): Promise<number> {
+  // The classic resume event can seat the conversation before session.start on the CLI.
+  if (!s.build) {
+    const host = await $.session.version().catch(() => undefined)
+    s.build = host?.version && host.builtAt ? `${host.version}@${host.builtAt}` : ''
+  }
   s.sid = id ?? await $.session.id()
   s.endingSid = ''
   s.lastModel = await $.session.model()
@@ -646,7 +669,10 @@ async function ping($: EngineInterface, s: State) {
   if (!warm) return stop($, s, `the ping read ${fmtTok(u.cache_read_input_tokens)} and wrote ${fmtTok(u.cache_creation_input_tokens)} tokens (${fmtUsd(usd)}), the cache was already gone`)
   s.skipSaid = false
   s.lastRequestAt = now
-  await arm($, s)
+  const record = { at: now, responseAt: s.lastResponseAt, model, build: s.build }
+  // Receipt storage is optional: a failed write must not interrupt warming in this process.
+  const save = sid && model && s.build && s.lastResponseAt ? persist($, s, `${KEY_WARM}:${sid}`, record).catch(() => {}) : undefined
+  await Promise.all([save, arm($, s)])
 }
 
 function nextPingUsd(s: State): number | null {
@@ -755,7 +781,8 @@ function card(s: State, now: number): string {
   else if (s.resumedAt) lines.push(mayBeCold(s, now) ? 'state       unknown, resumed without the time of its last response' : `state       resumed without the time of its last response, warm for up to ${fmtDuration(s.resumedAt + TTL_MS - now)} more`)
   else if (!s.lastRequestAt) lines.push('state       no request yet this session')
   else if (isCold(s, now)) lines.push(`state       COLD, last request ${fmtDuration(now - s.lastRequestAt)} ago`)
-  else lines.push(`state       warm, ${fmtDuration(s.lastRequestAt + TTL_MS - now)} left`)
+  else lines.push(`state       warm, ${fmtDuration(s.lastRequestAt + TTL_MS - now)} left` +
+    (s.restoredPingAt === s.lastRequestAt ? ' (estimated from the last warm ping before restart)' : ''))
   lines.push(`context     ${s.ctx.toLocaleString('en-US')} tokens`)
   lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
   const always = s.always ? ' (always)' : ''
@@ -776,7 +803,7 @@ function card(s: State, now: number): string {
 
 export function freshState(): State {
   return {
-    commandGen: 0, windowGen: 0, storeWrites: new Map(),
+    commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
@@ -908,7 +935,19 @@ export const register: Register = (on, options) => {
     // No session.start fires after /clear, so this is where always arms the new conversation.
     await reseat($, s)
     if (e.source === 'clear') return r
-    const line = seedFromResume(s, e, await $.clock.now())
+    const sid = s.sid
+    const gen = s.gen
+    const last = s.lastRequestAt
+    const idleGen = s.idleGen
+    const stored = e.source === 'resume' && sid && s.build
+      ? await $.store.get(`${KEY_WARM}:${sid}`).catch(() => undefined) : undefined
+    const [model, savedDeadline] = stored
+      ? await Promise.all([$.session.model(), $.store.get(`${KEY_DEADLINE}:${sid}`)])
+      : [null, undefined]
+    const now = await $.clock.now()
+    if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== last || s.idleGen !== idleGen) return r
+    const warmAt = validDeadline(savedDeadline, now) ? matchingWarmPing(stored, s.build, model, e, now) : 0
+    const line = seedFromResume(s, e, now, warmAt)
     if (line) $.ui.log(line)
     // The seeded clock decides whether a restored or always window pings before the first turn: never when it is cold.
     await arm($, s)
@@ -1004,6 +1043,16 @@ export const register: Register = (on, options) => {
     if (e.origin.kind === 'plugin') return next(e)
     await reseat($, s)
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
+    if (s.restoredPingAt && s.lastRequestAt === s.restoredPingAt) {
+      const sid = s.sid
+      const restored = s.restoredPingAt
+      const model = await $.session.model()
+      if (s.sid !== sid) return { drop: MOVED_TEXT }
+      if (s.lastRequestAt === restored && model !== s.lastModel) {
+        s.lastRequestAt = s.lastResponseAt
+        s.restoredPingAt = 0
+      }
+    }
     const now = await $.clock.now()
     // A prompt no person sent would be dropped by the question nobody answers, so the test waits for one a person sent.
     if (s.testOnce && !UNATTENDED.has(e.origin.kind)) {
@@ -1079,6 +1128,7 @@ export const register: Register = (on, options) => {
   on('turn.step', async function* ($, e, next) {
     let sid = s.sid
     let gen = s.gen
+    let forgotten: Promise<void> | undefined
     if (!e.agentId) {
       await reseat($, s)
       sid = s.sid
@@ -1091,13 +1141,14 @@ export const register: Register = (on, options) => {
       // last one's messages is read as a compaction, whether or not session.compact arrived. The context stays as it was, so
       // turn.complete still scores a cold write this turn paid against it before the live figure replaces it.
       if (s.gen === gen) {
-        if (e.messageCount * 2 < s.transcript) markCompacted(s)
+        if (e.messageCount * 2 < s.transcript) forgotten = markCompacted($, s)
         s.transcript = e.messageCount
         gen = s.gen
       }
       s.lastRequestAt = now
     }
     const previous = s.ctx
+    if (forgotten) await forgotten
     const r = yield* next(e)
     if (s.sid !== sid) return r
     // Each request's write is priced at its own prompt length's tier (Haiku 5.5 changes price at 100k), not the turn's sum.
@@ -1214,11 +1265,11 @@ export const register: Register = (on, options) => {
     const sid = s.sid
     const r = await next(e)
     if (!e.agentId && e.trigger !== 'precompute' && r.skip === undefined && s.sid === sid) {
-      markCompacted(s)
+      const forgotten = markCompacted($, s)
       // Between turns nothing is left to score, and the next turn's summary write is not a cold write.
       s.ctx = 0
       disarm(s)
-      await arm($, s)
+      await Promise.all([forgotten, arm($, s)])
     }
     return r
   })

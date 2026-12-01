@@ -35,7 +35,7 @@ type ForkAnswer = null | ModelForkResult | { read: number; write: number; out?: 
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
@@ -58,6 +58,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => ({ value: typeof opts.sid === 'function' ? opts.sid() : opts.sid ?? 'S1' }))
+  on('session.version', () => ({ value: opts.version ?? { version: '1.2.3', builtAt: 'test-build' } }))
   on('session.model', async () => { await opts.modelGate?.(); return { value: (typeof opts.model === 'function' ? opts.model() : opts.model) ?? 'claude-fable-5-1' } })
   on('session.usage', async () => { await opts.usageGate?.(); return { value: { startedAt: opts.startedAt?.() ?? START, context: { window: 1000000, tokens: opts.live?.tokens }, rateLimits: [] } } })
   on('command.register', ($, e) => ({ value: { command: e.name } }))
@@ -92,6 +93,109 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
 }
 
 const warm: ForkAnswer = { read: 200000, write: 0 }
+
+describe('warm pings across a restart', () => {
+  const record = { at: START + 50 * MIN, responseAt: START, model: 'claude-fable-5-1', build: '1.2.3@test-build' }
+  const resume = { session_id: 'S1', source: 'resume' as const, seconds_since_last_response: 62 * 60, context_tokens: 52000, prompt_cache_likely_expired: true }
+
+  test('only an answered warm ping records the cache clock, model and build', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    world(on, [warm, { read: 0, write: 52000 }], { store })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '3h'))
+    await clock.advance(50 * MIN)
+    expect(store.get('warm:S1')).toEqual(record)
+    await clock.advance(50 * MIN)
+    expect(store.has('warm:S1')).toBe(false)
+  })
+
+  test('the first returning message at minute 62 uses the confirmed warm ping', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const store = new Map<string, unknown>([['warm:S1', record], ['deadline:S1', START + 3 * HOUR]])
+    const w = world(on, [], { store })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left')
+    expect(w.logs).toEqual([])
+    expect((await $.prompt.submit(prompt('continue'))).drop).toBe(undefined)
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 51885, cache_creation_input_tokens: 1816 }) }))
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('0 cold writes paid')
+    expect(store.get('deadline:S1')).toBe(START + 3 * HOUR)
+  })
+
+  test('switching models after resume restores the guard on the first send', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    let model = record.model
+    const store = new Map<string, unknown>([['warm:S1', record], ['deadline:S1', START + 3 * HOUR]])
+    world(on, [], { store, model: () => model })
+    await $.session.start(session)
+    await $.classic.SessionStart(resume)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left')
+    model += '[1m]'
+    expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold/)
+    expect(store.get('acked:S1')).toBe(START)
+  })
+
+  test('the CLI can deliver the classic resume before session.start', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    const store = new Map<string, unknown>([['warm:S1', record], ['deadline:S1', START + 3 * HOUR]])
+    const w = world(on, [], { store })
+    await $.classic.SessionStart(resume)
+    await $.session.start(session)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left')
+    expect(w.logs).toEqual([])
+  })
+
+  for (const event of ['clear', 'compaction'] as const) {
+    test(`a receipt write that finishes during ${event} cannot restore the old ping`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const store = new Map<string, unknown>()
+      const entered = latch(), release = latch()
+      world(on, [warm], { store, storeGate: async (op, key) => {
+        if (op === 'set' && key === 'warm:S1') {
+          entered.open()
+          await release.wait
+        }
+      } })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '3h'))
+      const ping = clock.advance(50 * MIN)
+      await entered.wait
+      const change = event === 'clear' ? $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+        : $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+      // Observe the invalidation while the old write is still held.
+      const invalidated = event === 'clear' ? /keepwarm is off/ : /after compaction/
+      let status = ''
+      for (let n = 0; n < 20 && !invalidated.test(status); n++) status = (await $.command.run(run('keepwarm', 'status'))).text ?? ''
+      release.open()
+      await Promise.all([change, ping])
+      expect(status).toMatch(invalidated)
+      expect(store.has('warm:S1')).toBe(false)
+    })
+  }
+
+  for (const [reason, value] of [
+    ['different model', { ...record, model: 'claude-fable-5-1[1m]' }],
+    ['different build', { ...record, build: '1.2.3@other' }],
+    ['different last turn', { ...record, responseAt: START - MIN }],
+    ['future ping', { ...record, at: START + 63 * MIN }],
+    ['expired ping', { ...record, at: START + MIN }],
+    ['incomplete receipt', { at: record.at }],
+  ] as const) {
+    test(`resume ignores a receipt with ${reason}`, async ($, on) => {
+      mock.clock(on, { now: START + 62 * MIN })
+      const store = new Map<string, unknown>([['warm:S1', value], ['deadline:S1', START + 3 * HOUR]])
+      const w = world(on, [], { store })
+      await $.session.start(session)
+      await $.classic.SessionStart(resume)
+      expect(w.logs.at(-1)).toMatch(/^resuming cold/)
+      expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold/)
+    })
+  }
+})
 
 function latch() {
   let open = () => {}
