@@ -97,6 +97,9 @@ export type State = {
   alwaysMs: number
   /** Bumped by each /keepwarm always: a store read of the setting from before it is stale. */
   alwaysGen: number
+  commandGen: number
+  windowGen: number
+  storeWrites: Map<string, Promise<void>>
   lastRequestAt: number
   /** When the last main turn's response ended: what a resumed process's seconds_since_last_response counts from. */
   lastResponseAt: number
@@ -437,18 +440,35 @@ function validDeadline(value: unknown, now: number): value is number {
   return typeof value === 'number' && value > now && value <= now + MAX_WINDOW_MS
 }
 
+// An in-flight store operation cannot be cancelled. Queue each key in intent order and let a newer
+// mutation replace a queued one. Independent sessions and keys do not wait on each other.
+async function persist($: EngineInterface, s: State, key: string, value?: unknown) {
+  const previous = s.storeWrites.get(key)
+  const apply = () => value === undefined ? $.store.delete(key) : $.store.set(key, value)
+  const write: Promise<void> = previous
+    ? previous.catch(() => {}).then(() => s.storeWrites.get(key) === write ? apply() : undefined)
+    : apply()
+  s.storeWrites.set(key, write)
+  try {
+    await write
+  } finally {
+    if (s.storeWrites.get(key) === write) s.storeWrites.delete(key)
+  }
+}
+
 /** Clears this session's own dead window and the bare keys a store written before 2.1.1 still holds. Other sessions' keys are never touched: a read followed by a delete cannot be made atomic against their renewal. */
 async function prune($: EngineInterface, s: State, now: number) {
+  const gen = s.windowGen
   for (const key of [KEY_DEADLINE, deadlineKey(s)]) {
     const deadline = await $.store.get(key)
-    if (deadline === undefined) continue
-    if (validDeadline(deadline, now)) continue
-    await $.store.delete(key)
-    await $.store.delete(KEY_EVERY + key.slice(KEY_DEADLINE.length))
+    if (gen !== s.windowGen) return
+    if (deadline === undefined || validDeadline(deadline, now)) continue
+    await Promise.all([persist($, s, key), persist($, s, KEY_EVERY + key.slice(KEY_DEADLINE.length))])
   }
 }
 
 async function stop($: EngineInterface, s: State, why: string | null, forgetAlways = false) {
+  s.windowGen++
   // Set before any await, so a window being opened at the same moment sees the off and does not write itself back.
   if (forgetAlways) {
     s.always = false
@@ -462,9 +482,9 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
   s.skipSaid = false
   outdate(s)
   disarm(s)
-  await $.store.delete(deadlineKey(s))
-  await $.store.delete(everyKey(s))
-  if (forgetAlways) await $.store.delete(KEY_ALWAYS)
+  const deletes = s.sid ? [persist($, s, deadlineKey(s)), persist($, s, everyKey(s))] : []
+  if (forgetAlways) deletes.push(persist($, s, KEY_ALWAYS))
+  await Promise.all(deletes)
   updateStatus($, s, await $.clock.now())
 }
 
@@ -474,6 +494,8 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
   // end cut short by its budget leaves no timer and no old id behind, only the keys below.
   const keys = [deadlineKey(s), everyKey(s), ackedKey(s)]
   const ending = s.sid
+  s.commandGen++
+  s.windowGen++
   resetForClear(s)
   s.sid = ''
   s.endingSid = ending
@@ -485,7 +507,7 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
     s.stopped = null
     s.retries = 0
   }
-  for (const key of keys) await $.store.delete(key)
+  await Promise.all(keys.map(key => persist($, s, key)))
   if (reason === 'clear') updateStatus($, s, await $.clock.now())
 }
 
@@ -708,32 +730,22 @@ function armedText(s: State, now: number, windowMs: number): string {
 // A /keepwarm off after `offs` was read wins: the window it cancelled is not written back. A caller that awaited
 // before deciding to open a window passes the count it read first. An always renewal also passes the always
 // generation it read, so a /keepwarm always meanwhile wins the same way.
-async function startWindow($: EngineInterface, s: State, windowMs: number, every: number, offs = s.offs, gen = s.alwaysGen, expectedSid?: string) {
-  const moved = () => expectedSid !== undefined && s.sid !== expectedSid
-  const stale = () => moved() || s.offs !== offs || s.alwaysGen !== gen
-  if (stale()) return
+async function startWindow($: EngineInterface, s: State, windowMs: number, every: number, offs = s.offs, gen = s.alwaysGen, expectedSid = s.sid) {
+  if (s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return
+  const windowGen = ++s.windowGen
   const now = await $.clock.now()
-  if (stale()) return
+  if (s.windowGen !== windowGen || s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return
   const deadline = now + windowMs
   s.every = every
   s.deadline = deadline
   s.stopped = null
   // Unseated, between a conversation's end and the host reporting the next, the window has no id to be written under; the seat writes it.
   if (!s.sid) return arm($, s)
-  if (every === PING_AFTER_MS) await $.store.delete(everyKey(s))
-  else await $.store.set(everyKey(s), every)
-  if (moved()) return
-  await $.store.set(deadlineKey(s), deadline)
-  if (moved()) return
-  if (stale()) {
-    // Remove only what this call wrote; a window armed after the off or the always change is left alone.
-    if ((await $.store.get(deadlineKey(s))) === deadline) {
-      await $.store.delete(deadlineKey(s))
-      if (!s.deadline) await $.store.delete(everyKey(s))
-    }
-    return
-  }
-  await arm($, s)
+  await Promise.all([
+    persist($, s, everyKey(s), every === PING_AFTER_MS ? undefined : every),
+    persist($, s, deadlineKey(s), deadline),
+  ])
+  if (s.windowGen === windowGen) await arm($, s)
 }
 
 function card(s: State, now: number): string {
@@ -764,6 +776,7 @@ function card(s: State, now: number): string {
 
 export function freshState(): State {
   return {
+    commandGen: 0, windowGen: 0, storeWrites: new Map(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
@@ -834,23 +847,26 @@ export const register: Register = (on, options) => {
       $.ui.status(undefined)
     }
     const now = await seat($, s)
+    const sid = s.sid
+    const windowGen = s.windowGen
+    const commandGen = s.commandGen
     await prune($, s, now)
-    const saved = await $.store.get(deadlineKey(s))
-    const savedEvery = await $.store.get(everyKey(s))
+    const saved = await $.store.get(`${KEY_DEADLINE}:${sid}`)
+    const savedEvery = await $.store.get(`${KEY_EVERY}:${sid}`)
     const savedGuard = await $.store.get(KEY_GUARD)
-    s.deadline = validDeadline(saved, now) ? saved : 0
-    s.every = typeof savedEvery === 'number' && savedEvery >= MIN_PING_MS && savedEvery < TTL_MS ? savedEvery : PING_AFTER_MS
     // A number is refuse with a dollar floor; a release before 2.4.0 reads it as plain refuse.
     s.guard = savedGuard === 'warn' ? 'warn' : typeof savedGuard === 'number' && savedGuard > 0 ? savedGuard : 0
     explicitRefuse = savedGuard === 'refuse'
     guardLoaded = true
     const stored = alwaysWindow(await $.store.get(KEY_ALWAYS))
-    s.always = stored > 0
-    if (stored) s.alwaysMs = stored
-    // Always means a fresh window of its length every session, whatever the last one left behind.
-    if (s.always) await startWindow($, s, s.alwaysMs, PING_AFTER_MS)
-    // The classic start arms a restored window too, but a managed plugin above this tier may continue beneath it; arming twice leaves one timer.
-    else if (s.deadline) await arm($, s)
+    if (s.commandGen === commandGen && s.windowGen === windowGen && s.sid === sid) {
+      s.deadline = validDeadline(saved, now) ? saved : 0
+      s.every = typeof savedEvery === 'number' && savedEvery >= MIN_PING_MS && savedEvery < TTL_MS ? savedEvery : PING_AFTER_MS
+      s.always = stored > 0
+      if (stored) s.alwaysMs = stored
+      if (s.always) await startWindow($, s, s.alwaysMs, PING_AFTER_MS)
+      else if (s.deadline) await arm($, s)
+    }
     await $.command.register({
       name: 'keepwarm',
       description: 'Keep the prompt cache warm: bare for 6h, a window such as 90m, always (or always 24h), off, or status (cache-tax)',
@@ -920,8 +936,10 @@ export const register: Register = (on, options) => {
         every = period
       }
     }
+    const command = mode === 'status' ? s.commandGen : ++s.commandGen
     await reseat($, s)
     const now = await $.clock.now()
+    if (command !== s.commandGen && mode !== 'status') return { text: 'keepwarm was superseded by a newer command or conversation' }
     if (words[0] === 'off') {
       const wasAlways = s.always
       await stop($, s, null, true)
@@ -934,8 +952,10 @@ export const register: Register = (on, options) => {
       // Before any await: a turn finishing meanwhile may have read the old setting, and must renew with this one instead.
       s.alwaysGen++
       // The default window is still stored as true, which every version reads.
-      await $.store.set(KEY_ALWAYS, windowMs === DEFAULT_WINDOW_MS ? true : windowMs)
-      await startWindow($, s, windowMs, PING_AFTER_MS)
+      await Promise.all([
+        persist($, s, KEY_ALWAYS, windowMs === DEFAULT_WINDOW_MS ? true : windowMs),
+        startWindow($, s, windowMs, PING_AFTER_MS),
+      ])
       const cold = isCold(s, now) ? `. The cache is cold now, so the first ping comes ${fmtDuration(s.every)} after the next turn` : ''
       return { text: `keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '') }
     }

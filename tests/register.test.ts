@@ -93,6 +93,51 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
 
 const warm: ForkAnswer = { read: 200000, write: 0 }
 
+function latch() {
+  let open = () => {}
+  const wait = new Promise<void>(resolve => { open = resolve })
+  return { wait, open }
+}
+
+describe('overlapping keepwarm settings', () => {
+  for (const scenario of ['off then arm', 'arm then clear', 'always then off'] as const) {
+    test(scenario, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>()
+      const entered = latch(), release = latch(), competing = latch()
+      let hold = false
+      let watchSecond = false
+      world(on, [], { store, storeGate: async (op, key) => {
+        const first = scenario === 'off then arm' ? op === 'delete' && key === 'deadline:S1'
+          : op === 'set' && key === (scenario === 'arm then clear' ? 'deadline:S1' : 'always')
+        if (hold && first) {
+          hold = false
+          entered.open()
+          await release.wait
+        }
+        if (watchSecond && ((scenario === 'off then arm' && op === 'set' && key === 'every:S1') ||
+            (scenario === 'arm then clear' && op === 'delete' && key === 'acked:S1') ||
+            (scenario === 'always then off' && op === 'delete' && key === 'every:S1'))) competing.open()
+      } })
+      await $.session.start(session)
+      await $.command.run(run('keepwarm', '1h'))
+      hold = true
+      const first = $.command.run(run('keepwarm', scenario === 'off then arm' ? 'off' : scenario === 'arm then clear' ? '2h' : 'always'))
+      await entered.wait
+      watchSecond = true
+      const second = scenario === 'arm then clear' ? $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+        : $.command.run(run('keepwarm', scenario === 'off then arm' ? '2h every 3m' : 'off'))
+      await competing.wait
+      release.open()
+      await Promise.all([first, second])
+      if (scenario === 'off then arm') {
+        expect(store.get('deadline:S1')).toBe(START + 2 * HOUR)
+        expect(store.get('every:S1')).toBe(3 * MIN)
+      } else expect([...store.keys()]).toEqual([])
+    })
+  }
+})
+
 for (const [read, label] of [[999499, '999k'], [999500, '1.0M'], [1000000, '1.0M']] as const) {
   test(`a warm read of ${read} tokens displays as ${label}`, async ($, on) => {
     const clock = mock.clock(on, { now: START })
@@ -2116,7 +2161,9 @@ describe('cold-write receipt evidence', () => {
         const held = new Promise<void>(resolve => { opened = resolve })
         const store = new Map<string, unknown>(stage === 'period write' ? [['deadline:S1', START + HOUR], ['every:S1', MIN]] : [])
         const deadlineWrites: string[] = []
+        const clearing = latch()
         const w = world(on, [warm], { store, sid: () => sid, storeGate: async (op, key) => {
+          if (op === 'delete' && key === 'acked:S1') clearing.open()
           if (op === 'set' && key.startsWith('deadline:')) deadlineWrites.push(key)
           const target = stage === 'deadline write' ? op === 'set' && key === 'deadline:S1'
             : op === (stage === 'period write' ? 'set' : 'delete') && key === 'every:S1'
@@ -2130,11 +2177,12 @@ describe('cold-write receipt evidence', () => {
         hold = true
         const pending = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
         await held
-        await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+        const end = $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+        await clearing.wait
         sid = 'S2'
         if (seatBeforeRelease) await $.classic.SessionStart({ source: 'clear', session_id: sid })
         release()
-        await pending
+        await Promise.all([end, pending])
         if (!seatBeforeRelease) await $.classic.SessionStart({ source: 'clear', session_id: sid })
         expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
         expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
@@ -2150,6 +2198,7 @@ describe('cold-write receipt evidence', () => {
   }
 
   test('a stale automatic deadline write cannot erase a replacement manual window with the same deadline', async ($, on) => {
+    const clearing = latch()
     const clock = mock.clock(on, { now: START })
     let sid = 'S1'
     let hold = false
@@ -2158,6 +2207,7 @@ describe('cold-write receipt evidence', () => {
     const held = new Promise<void>(resolve => { opened = resolve })
     const store = new Map<string, unknown>()
     const w = world(on, [warm], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'acked:S1') clearing.open()
       if (hold && op === 'set' && key === 'deadline:S1') {
         hold = false
         await new Promise<void>(resolve => { release = resolve; opened() })
@@ -2168,13 +2218,14 @@ describe('cold-write receipt evidence', () => {
     hold = true
     const pending = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
     await held
-    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    const end = $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    await clearing.wait
     sid = 'S2'
     await $.classic.SessionStart({ source: 'clear', session_id: sid })
     await $.command.run(run('keepwarm', '3h'))
     expect(store.get('deadline:S2')).toBe(START + 3 * HOUR)
     release()
-    await pending
+    await Promise.all([end, pending])
     expect(store.get('deadline:S2')).toBe(START + 3 * HOUR)
     expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 3h00m left/)
     await $.turn.complete(turn())
@@ -2633,8 +2684,10 @@ describe('/keepwarm off during a rolling turn', () => {
     const clock = mock.clock(on, { now: START })
     const store = new Map<string, unknown>([['always', true]])
     let holdEveryDelete = false
+    const stopping = latch()
     let release = () => {}
     const storeGate = async (op: 'get' | 'set' | 'delete', key: string) => {
+      if (op === 'delete' && key === 'always') stopping.open()
       if (holdEveryDelete && op === 'delete' && key === 'every:S1') {
         holdEveryDelete = false
         await new Promise<void>(r => { release = r })
@@ -2644,12 +2697,14 @@ describe('/keepwarm off during a rolling turn', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     await clock.advance(10 * MIN)
-    // The next turn's roll pauses while saving its window; /keepwarm off runs to the end meanwhile.
+    // /keepwarm off starts while the rolling window's period write is still in flight.
     holdEveryDelete = true
     const finishing = $.turn.complete(turn())
     await settle()
-    expect((await $.command.run(run('keepwarm', 'off'))).text).toMatch(/^keepwarm is off/)
+    const off = $.command.run(run('keepwarm', 'off'))
+    await stopping.wait
     release()
+    expect((await off).text).toMatch(/^keepwarm is off/)
     await finishing
     await settle()
     expect(store.has('deadline:S1')).toBe(false)
