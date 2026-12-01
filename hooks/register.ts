@@ -189,7 +189,9 @@ function fmtUsd(usd: number | null): string {
 }
 
 function fmtTok(n: number): string {
-  return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1000 ? Math.round(n / 1000) + 'k' : String(n)
+  if (n < 1000) return String(n)
+  const thousands = Math.round(n / 1000)
+  return thousands >= 1000 ? (n / 1e6).toFixed(1) + 'M' : thousands + 'k'
 }
 
 /** Says once per model that it has no price row, so n/a on screen reads as a missing row and not as zero. */

@@ -92,6 +92,18 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
 }
 
 const warm: ForkAnswer = { read: 200000, write: 0 }
+
+for (const [read, label] of [[999499, '999k'], [999500, '1.0M'], [1000000, '1.0M']] as const) {
+  test(`a warm read of ${read} tokens displays as ${label}`, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [{ read, write: 0 }])
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '6h'))
+    await clock.advance(50 * MIN)
+    expect(w.status.at(-1)).toContain(`last ping read ${label} `)
+  })
+}
 // A ping that finds nothing to fork leaves the window waiting, with a wake at the cold mark and no further fork.
 const nothing: ForkAnswer = { isAnswered: false, reason: 'nothing-to-fork' }
 const busy: ForkAnswer = { isAnswered: false, reason: 'api-error', status: 429, error: 'rate_limit', usage: usage() }
