@@ -356,13 +356,25 @@ function markCompacted($: EngineInterface, s: State) {
   if (s.sid) void forgetWarmPing($, s, s.sid)
 }
 
+/** The window the next turn opens over a cold cache: always's rolling window, or Auto keepwarm's after the cold write it pays. */
+function nextTurnWindowMs(s: State): number {
+  return s.always ? s.alwaysMs : autoWarm ? AUTO_WARM_MS : 0
+}
+
 function statusText(s: State, now: number): string | undefined {
   if (s.stopped) return `keepwarm stopped: ${s.stopped}`
   if (!s.deadline) return undefined
   const pingText = s.last ? ` · last ping read ${fmtTok(s.last.read)} ${fmtUsd(s.last.usd)}` : ''
+  // A cold cache gets no pings until the next turn, so a countdown would look like warming that is not happening.
+  // When that turn opens a window at least as long as the one left, the countdown says nothing at all.
+  if (isCold(s, now)) {
+    const next = nextTurnWindowMs(s)
+    return next >= s.deadline - now
+      ? `keepwarm armed · cold now, the next turn opens a ${fmtDuration(next)} window, first ping ${fmtDuration(s.every)} after it${pingText}`
+      : `keepwarm window ends in ${fmtDuration(s.deadline - now)} · cold now, idle until the next turn, first ping ${fmtDuration(s.every)} after it${pingText}`
+  }
   const nextText = !s.lastRequestAt ? ' · waiting for the first turn'
     : awaitingPrefix(s) ? ' · waiting for the first turn after compaction'
-    : isCold(s, now) ? ` · cold now, first ping ${fmtDuration(s.every)} after the next turn`
     : s.waitForTurn ? ' · nothing to fork yet, first ping after the next turn'
     : s.skipping ? ` · ping skipped, idle budget ${fmtUsd(coldUsd(s) == null ? null : coldUsd(s)! / pingFloor)} reached`
     : s.retries ? ` · API busy, ping retry ${s.retries} of ${MAX_RETRIES}`
@@ -789,7 +801,7 @@ function card(s: State, now: number): string {
   lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
   const always = s.always ? ' (always)' : ''
   const idle = s.always ? `off until the next turn, which arms ${fmtDuration(s.alwaysMs)} (always)` : 'off (/keepwarm to arm it for 6h00m)'
-  lines.push(`keepwarm    ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
+  lines.push(`keepwarm    ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm (armed)?/, (_, armed) => armed ? 'on' : 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
   const pings = breakEvenPings(s)
   if (pings != null) lines.push(`break-even  up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * s.every)} of idle at one ping per ${fmtDuration(s.every)}`)
   lines.push(`guard       ${s.guard === 'warn' ? 'warn only (/cache-tax guard refuse to be asked first)'
