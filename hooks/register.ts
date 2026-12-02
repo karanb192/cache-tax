@@ -20,6 +20,7 @@ const KEY_EVERY = 'every'
 const KEY_GUARD = 'guard'
 const KEY_ACKED = 'acked'
 const KEY_WARM = 'warm'
+const KEY_TOLD = 'told'
 // The stored refusal names the last response, which a resumed process rebuilds from whole seconds and the running one
 // stamps at turn.complete: the same moment, matched within this. Request times differ by the response's own length.
 const ACK_SLACK_MS = 60 * 1000
@@ -115,6 +116,8 @@ export type State = {
   transcript: number
   guard: GuardMode
   ackedAt: number
+  /** This conversation's resume line was stored as told, so its first turn clears that mark. */
+  toldResume: boolean
   coldWritePending: boolean
   misses: Miss[]
   pending: { cancel: () => void } | null
@@ -296,6 +299,7 @@ export function resetForClear(s: State) {
   s.resumedAt = 0
   s.transcript = 0
   s.ackedAt = 0
+  s.toldResume = false
   s.coldWritePending = false
   s.misses = []
   s.waitForTurn = false
@@ -453,6 +457,13 @@ function everyKey(s: State): string {
 
 function ackedKey(s: State): string {
   return `${KEY_ACKED}:${s.sid}`
+}
+
+// The last response the resume line was shown for. Reopening the same untouched transcript names the same price
+// again, so it is said once per last response, not once per launch. A resume that moves the process on leaves the
+// key: it is about that transcript, and reopening it later would otherwise say it again.
+function toldKey(s: State): string {
+  return `${KEY_TOLD}:${s.sid}`
 }
 
 function validDeadline(value: unknown, now: number): value is number {
@@ -819,7 +830,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
-    resumedAt: 0, transcript: 0, guard: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
+    resumedAt: 0, transcript: 0, guard: 0, ackedAt: 0, toldResume: false, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
 }
@@ -975,7 +986,17 @@ export const register: Register = (on, options) => {
       }
       if (s.sid !== sid || s.gen !== gen || s.idleGen !== idleGen || s.lastRequestAt !== (s.restoredPingAt || responseAt)) return r
     }
-    if (line && !s.restoredPingAt) $.ui.log(line)
+    if (line && !s.restoredPingAt) {
+      const responseAt = s.lastResponseAt
+      const told = await $.store.get(toldKey(s)).catch(() => undefined)
+      if (s.sid !== sid || s.gen !== gen || s.idleGen !== idleGen || s.lastResponseAt !== responseAt) return r
+      s.toldResume = true
+      if (!(typeof told === 'number' && Math.abs(told - responseAt) < ACK_SLACK_MS)) {
+        $.ui.log(line)
+        await persist($, s, toldKey(s), responseAt).catch(() => {})
+        if (s.sid !== sid) return r
+      }
+    }
     // The seeded clock decides whether a restored or always window pings before the first turn: never when it is cold.
     await arm($, s)
     return r
@@ -1232,6 +1253,11 @@ export const register: Register = (on, options) => {
       s.idleGen++
     }
     s.ackedAt = 0
+    // A turn that reached the cache gives the transcript a new last response, so the old resume mark is spent.
+    if (e.usage && s.toldResume) {
+      s.toldResume = false
+      void persist($, s, toldKey(s)).catch(() => {})
+    }
     // Always covers a break within the idle budget and its window (six hours unless set otherwise) after a turn
     // that reached the cache (a turn that failed before any response touched nothing, and its cache may be cold): a
     // window of at least that length at the default period, which brings back a stopped window and replaces a shorter

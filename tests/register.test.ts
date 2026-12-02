@@ -3283,6 +3283,39 @@ describe('a managed plugin above the user tier', () => {
     expect(w.logs.length).toBe(1)
   })
 
+  test('reopening the same cold transcript later says the resume line once', async ($, on) => {
+    const clock = mock.clock(on, { now: START + 3 * HOUR })
+    const store = new Map<string, unknown>()
+    const w = world(on, [], { store, live: { tokens: 200000 } })
+    const reopen = (seconds: number) => $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: seconds, context_tokens: 200000, prompt_cache_likely_expired: true })
+    await $.session.start(session)
+    await reopen(7200)
+    expect(w.logs.filter(l => l.startsWith('resuming cold')).length).toBe(1)
+    expect(store.get('told:S1')).toBe(START + HOUR)
+    // A later launch rebuilds the same last response from whole seconds, a little off: still the same transcript.
+    await clock.advance(2 * HOUR)
+    await $.session.start(session)
+    await reopen(14401)
+    expect(w.logs.filter(l => l.startsWith('resuming cold')).length).toBe(1)
+    // The guard still prices the cold send.
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold/)
+  })
+
+  test('a turn spends the resume mark, so the next cold reopen says the line again', async ($, on) => {
+    const clock = mock.clock(on, { now: START + 3 * HOUR })
+    const store = new Map<string, unknown>()
+    const w = world(on, [], { store, live: { tokens: 200000 } })
+    const reopen = () => $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true })
+    await $.session.start(session)
+    await reopen()
+    await $.turn.complete(turn())
+    expect(store.has('told:S1')).toBe(false)
+    await clock.advance(2 * HOUR)
+    await $.session.start(session)
+    await reopen()
+    expect(w.logs.filter(l => l.startsWith('resuming cold')).length).toBe(2)
+  })
+
   test('an in-process resume moves the guard to the new transcript and keeps the window', { plugins: [managed] }, async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const store = new Map<string, unknown>()
