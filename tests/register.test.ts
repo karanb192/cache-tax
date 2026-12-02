@@ -2108,6 +2108,77 @@ describe('price edge cases', () => {
 })
 
 describe('cold-write receipt evidence', () => {
+  test('the session card totals main turns once, excludes subagents and resets on clear', async ($, on) => {
+    mock.clock(on, { now: START })
+    const stepUsage = usage({ cache_read_input_tokens: 120, cache_creation_input_tokens: 20 })
+    world(on, [], { steps: [stepUsage, stepUsage] })
+    await $.session.start(session)
+    for (const index of [0, 1]) {
+      for await (const event of $.turn.step({ turnId: 'multi', index, model: stepUsage.model, messageCount: 3 })) void event
+    }
+    await $.turn.complete(turn({ turnId: 'multi', usage: usage({ cache_read_input_tokens: 240, cache_creation_input_tokens: 40 }) }))
+    await $.turn.complete(turn({ usage: stepUsage }))
+    await $.turn.complete(turn({ agentId: 'child', usage: stepUsage }))
+    const cardText = async () => (await $.command.run(run('cache-tax', ''))).text
+    expect(await cardText()).toContain('main cache  360 tokens read, 60 written')
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    expect(await cardText()).toContain('main cache  360 tokens read, 60 written')
+    await $.classic.SessionStart({ source: 'clear' })
+    expect(await cardText()).toContain('main cache  0 tokens read, 0 written')
+  })
+
+  test('clearing during the main turn usage read cannot credit the new conversation', async ($, on) => {
+    mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { usageGate: async () => { if (hold) { entered.open(); await release.wait } } })
+    await $.session.start(session)
+    hold = true
+    const finishing = $.turn.complete(turn())
+    await entered.wait
+    hold = false
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    release.open()
+    await finishing
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('main cache  0 tokens read, 0 written')
+  })
+
+  for (const action of ['turn', 'off', 'clear'] as const) {
+    test(`a warming receipt arriving after ${action} belongs to its original conversation`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const entered = latch(), release = latch()
+      world(on, [warm], { gate: async () => { entered.open(); await release.wait } })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '90m'))
+      const ping = clock.advance(50 * MIN)
+      await entered.wait
+      if (action === 'turn') await $.turn.complete(turn())
+      if (action === 'off') await $.command.run(run('keepwarm', 'off'))
+      if (action === 'clear') await $.classic.SessionStart({ source: 'clear' })
+      release.open()
+      await ping
+      const card = (await $.command.run(run('cache-tax', ''))).text
+      expect(card).toContain(action === 'clear' ? '0 ping receipts, ~$0.00' : '1 ping receipt, ~$0.05')
+    })
+  }
+
+  test('the card prices a billed failed fork and keeps unknown rates out of the total', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let model = 'claude-fable-5-1'
+    world(on, [{ isAnswered: false, reason: 'empty-reply', usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 200000, cache_creation_input_tokens: 0 } }, warm], { model: () => model })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '90m'))
+    await clock.advance(50 * MIN)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('1 ping receipt, ~$0.05')
+    model = 'unpriced-test-model'
+    await $.turn.complete(turn({ usage: usage({ model }) }))
+    await $.command.run(run('keepwarm', '90m'))
+    await clock.advance(50 * MIN)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('2 ping receipts, ~$0.05 plus 1 unpriced')
+  })
+
   const step = async ($: Parameters<TestBody>[0], index: number) => {
     for await (const c of $.turn.step({ turnId: 'comeback', index, model: 'claude-fable-5-1', messageCount: 4 })) void c
   }
