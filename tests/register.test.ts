@@ -316,7 +316,8 @@ for (const [read, label] of [[999499, '999k'], [999500, '1.0M'], [1000000, '1.0M
 }
 // A ping that finds nothing to fork leaves the window waiting, with a wake at the cold mark and no further fork.
 const nothing: ForkAnswer = { isAnswered: false, reason: 'nothing-to-fork' }
-const busy: ForkAnswer = { isAnswered: false, reason: 'api-error', status: 429, error: 'rate_limit', usage: usage() }
+const noTokens = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+const busy: ForkAnswer = { isAnswered: false, reason: 'api-error', status: 429, error: 'rate_limit', usage: noTokens }
 
 const bandProps: RenderPropsOf['AbovePrompt'] = {
   hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 75,
@@ -592,7 +593,7 @@ describe('cache indicator', () => {
   })
 
   for (const failure of [
-    { isAnswered: false, reason: 'api-error', status: 400, error: 'invalid_request', usage: usage() },
+    { isAnswered: false, reason: 'api-error', status: 400, error: 'invalid_request', usage: noTokens },
     { isAnswered: false, reason: 'empty-reply', usage: usage() },
     { isAnswered: false, reason: 'aborted', usage: usage() },
   ] satisfies ModelForkResult[]) {
@@ -1962,7 +1963,7 @@ describe('ping failures', () => {
   for (const status of [429, 529, 500, null]) {
     test(`an API error ${status} is retried and the loop goes on once a ping lands`, async ($, on) => {
       const clock = mock.clock(on, { now: START })
-      const w = world(on, [{ isAnswered: false, reason: 'api-error', status, error: 'rate_limit', usage: usage() }, warm, warm])
+      const w = world(on, [{ isAnswered: false, reason: 'api-error', status, error: 'rate_limit', usage: noTokens }, warm, warm])
       await $.session.start(session)
       await $.turn.complete(turn())
       await $.command.run(run('keepwarm', '3h'))
@@ -2108,6 +2109,18 @@ describe('price edge cases', () => {
 })
 
 describe('cold-write receipt evidence', () => {
+  test('a refused ping with zero usage adds no receipt before a billed retry', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [busy, warm])
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '90m'))
+    await clock.advance(50 * MIN)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('0 ping receipts, ~$0.00')
+    await clock.advance(MIN)
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('1 ping receipt, ~$0.05')
+  })
+
   test('the session card totals main turns once, excludes subagents and resets on clear', async ($, on) => {
     mock.clock(on, { now: START })
     const stepUsage = usage({ cache_read_input_tokens: 120, cache_creation_input_tokens: 20 })

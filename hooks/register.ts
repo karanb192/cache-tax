@@ -634,9 +634,11 @@ async function ping($: EngineInterface, s: State) {
     const u = sent.reply.usage
     const price = priceOf(model, u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens)
     const usd = price ? pingUsd(u, price) : null
-    sessionUsage.pings++
-    if (usd != null) sessionUsage.pingUsd += usd
-    else if (u.input_tokens || u.output_tokens || u.cache_read_input_tokens || u.cache_creation_input_tokens) sessionUsage.unpriced++
+    if (u.input_tokens + u.output_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens > 0) {
+      sessionUsage.pings++
+      if (usd == null) sessionUsage.unpriced++
+      else sessionUsage.pingUsd += usd
+    }
     if (s.idleGen === idleGen) {
       s.idleSpentUsd = s.idleSpentUsd == null || usd == null ? null : s.idleSpentUsd + usd
       const warm = u.cache_read_input_tokens > 0 && u.cache_creation_input_tokens < WARM_WRITE_SHARE * u.cache_read_input_tokens
@@ -815,7 +817,7 @@ function card(s: State, now: number): string {
   const { read, written, pings: receiptCount, pingUsd, unpriced: unpricedPings } = s.sessionUsage
   const pingCost = unpricedPings && unpricedPings === receiptCount ? 'cost unavailable'
     : `~${fmtUsd(pingUsd)}` + (unpricedPings ? ` plus ${unpricedPings} unpriced` : '')
-  lines.push(`main cache  ${read.toLocaleString('en-US')} tokens read, ${written.toLocaleString('en-US')} written (since session load)`)
+  lines.push(`main cache  ${read.toLocaleString('en-US')} tokens read, ${written.toLocaleString('en-US')} written (since this conversation loaded)`)
   lines.push(`warming     ${receiptCount} ping receipt${receiptCount === 1 ? '' : 's'}, ${pingCost}`)
   return lines.join('\n')
 }
