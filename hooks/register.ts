@@ -394,10 +394,17 @@ function cacheState(s: State, now: number) {
   return s.stopped ? 'stopped' : !s.lastRequestAt || awaitingPrefix(s) ? 'unknown' : isCold(s, now) ? 'cold' : 'warm'
 }
 
+function displayText(s: State, now: number): string | undefined {
+  const window = statusText(s, now)
+  if (!window || s.deadline <= now || s.ctx <= 0 || awaitingPrefix(s)) return window
+  const cost = coldUsd(s)
+  return `${window} · ${fmtTok(s.ctx)} tokens` + (cost == null ? '' : ` · 1h rewrite up to ${fmtUsd(cost)}`)
+}
+
 function updateStatus($: EngineInterface, s: State, now: number) {
   if (s.hasBand) $.ui.invalidate('ui.render')
   else {
-    const text = statusText(s, now)
+    const text = displayText(s, now)
     $.ui.status(text && s.display === 'status' ? `cache-tax · ${cacheState(s, now)} · ${text}` : text)
   }
   if (s.deadline > now && !s.statusRefresh) {
@@ -842,7 +849,7 @@ export const register: Register = (on, options) => {
     const rest = await next(e)
     if (!s.hasBand || e.props.hasSurvey) return rest
     const now = await $.clock.now()
-    const text = statusText(s, now)
+    const text = displayText(s, now)
     if (!text || (s.deadline && now >= s.deadline)) return rest
     const state = cacheState(s, now)
     const color = noColor ? undefined : state === 'warm' ? 'success' : state === 'cold' ? (light ? '#c15f3c' : '#d97757') : undefined
