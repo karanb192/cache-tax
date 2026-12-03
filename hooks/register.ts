@@ -117,6 +117,7 @@ export type State = {
   ackedAt: number
   coldWritePending: boolean
   misses: Miss[]
+  sessionUsage: ReturnType<typeof emptySessionUsage>
   pending: { cancel: () => void } | null
   statusRefresh: { cancel: () => void } | null
   last: PingRecord | null
@@ -145,6 +146,10 @@ export type State = {
 
 /** Rewrites of the preceding turn's context before compaction, priced per request, and the largest one. */
 type StepWrites = { tokens: number; usd: number; priced: boolean; largest: number }
+
+function emptySessionUsage() {
+  return { read: 0, written: 0, pings: 0, pingUsd: 0, unpriced: 0 }
+}
 
 function rewrittenTokens(previous: number, read: number, written: number): number {
   const rewritten = Math.min(written, Math.max(0, previous - read))
@@ -298,6 +303,7 @@ export function resetForClear(s: State) {
   s.ackedAt = 0
   s.coldWritePending = false
   s.misses = []
+  s.sessionUsage = emptySessionUsage()
   s.waitForTurn = false
   s.stepWrites = null
   s.testOnce = false
@@ -625,18 +631,26 @@ async function ping($: EngineInterface, s: State) {
   const sentAt = s.lastRequestAt
   const sid = s.sid
   const idleGen = s.idleGen
+  const sessionUsage = s.sessionUsage
   s.inFlight = true
   const sent = await $.model.fork({ prompt: PING_PROMPT }).then(reply => ({ reply }), (err: unknown) => ({ err }))
   const at = await $.clock.now()
   s.inFlight = false
   // Stopping a timer cannot refund an already-sent request. Only a new break or conversation drops its spend.
-  if (s.sid === sid && s.idleGen === idleGen && 'reply' in sent && sent.reply && 'usage' in sent.reply) {
+  if (s.sid === sid && s.sessionUsage === sessionUsage && 'reply' in sent && sent.reply && 'usage' in sent.reply) {
     const u = sent.reply.usage
     const price = priceOf(model, u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens)
     const usd = price ? pingUsd(u, price) : null
-    s.idleSpentUsd = s.idleSpentUsd == null || usd == null ? null : s.idleSpentUsd + usd
-    const warm = u.cache_read_input_tokens > 0 && u.cache_creation_input_tokens < WARM_WRITE_SHARE * u.cache_read_input_tokens
-    if (sent.reply.isAnswered && warm) s.warmReceipts = [...s.warmReceipts, { at: now, read: u.cache_read_input_tokens, write: u.cache_creation_input_tokens, input: u.input_tokens, output: u.output_tokens, usd, warm }].slice(-5)
+    if (u.input_tokens + u.output_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens > 0) {
+      sessionUsage.pings++
+      if (usd == null) sessionUsage.unpriced++
+      else sessionUsage.pingUsd += usd
+    }
+    if (s.idleGen === idleGen) {
+      s.idleSpentUsd = s.idleSpentUsd == null || usd == null ? null : s.idleSpentUsd + usd
+      const warm = u.cache_read_input_tokens > 0 && u.cache_creation_input_tokens < WARM_WRITE_SHARE * u.cache_read_input_tokens
+      if (sent.reply.isAnswered && warm) s.warmReceipts = [...s.warmReceipts, { at: now, read: u.cache_read_input_tokens, write: u.cache_creation_input_tokens, input: u.input_tokens, output: u.output_tokens, usd, warm }].slice(-5)
+    }
   }
   // Checked after the last await. A stop, /clear, resume or compaction, or a main request that moved the
   // cache clock, replaced what this fork was sent for: its reply is dropped and the window armed afresh.
@@ -807,12 +821,18 @@ function card(s: State, now: number): string {
   const paid = priced.reduce((a, m) => a + (m.usd ?? 0), 0)
   const total = !unpriced ? fmtUsd(paid) : priced.length ? `${fmtUsd(paid)} and ${unpriced} with no price row` : 'no price row'
   lines.push(`session     ${s.misses.length} cold write${s.misses.length === 1 ? '' : 's'} paid, ${total}`)
+  const { read, written, pings: receiptCount, pingUsd, unpriced: unpricedPings } = s.sessionUsage
+  const pingCost = unpricedPings && unpricedPings === receiptCount ? 'cost unavailable'
+    : `~${fmtUsd(pingUsd)}` + (unpricedPings ? ` plus ${unpricedPings} unpriced` : '')
+  lines.push(`main cache  ${read.toLocaleString('en-US')} tokens read, ${written.toLocaleString('en-US')} written (since this conversation loaded)`)
+  lines.push(`warming     ${receiptCount} ping receipt${receiptCount === 1 ? '' : 's'}, ${pingCost}`)
   return lines.join('\n')
 }
 
 export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
+    sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
@@ -1196,8 +1216,13 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     const sid = s.sid
+    const sessionUsage = s.sessionUsage
     const r = await next(e)
-    if (e.agentId || s.sid !== sid) return r
+    if (e.agentId || s.sid !== sid || s.sessionUsage !== sessionUsage) return r
+    if (e.usage) {
+      sessionUsage.read += e.usage.cache_read_input_tokens
+      sessionUsage.written += e.usage.cache_creation_input_tokens
+    }
     // An off at any point in this turn wins over every window the turn would open; a host that raised no
     // step falls back to the count at completion.
     const offs = s.turnOffs ?? s.offs
