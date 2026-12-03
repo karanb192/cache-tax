@@ -34,6 +34,38 @@ In a warm session, run `/keepwarm` to arm six hours. Use `/keepwarm 90m` for a s
 
 Built by [Karan Bansal](https://karanbansal.in/). Read [the Cache Tax story and recorded cache costs](https://karanbansal.in/blog/cache-tax/).
 
+### Add a cache countdown to the terminal status line
+
+The countdown also works with warming off. It uses [Claude Code’s expiry and rewrite-token estimate](https://code.claude.com/docs/en/statusline#prompt-cache-fields) when available and falls back to the transcript. Install the Node.js renderer and its price table from the same revision. It runs locally alongside the mod without installing a second guard.
+
+```sh
+dest="$HOME/.claude/cache-tax-status"
+src="https://raw.githubusercontent.com/karanb192/claude-code-hooks/da9c8f7251bbe344615ac5e1c77ee7616b43cbf2/plugins/cache-tax"
+mkdir -p "$dest" &&
+  curl -fsSL "$src/cache-tax.js" -o "$dest/cache-tax.js" &&
+  curl -fsSL "$src/prices.json" -o "$dest/prices.json"
+```
+
+With no existing status line, add the following entry to `~/.claude/settings.json`.
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "node \"$HOME/.claude/cache-tax-status/cache-tax.js\" --statusline",
+    "refreshInterval": 60
+  }
+}
+```
+
+If you already use a shell script for the status line, keep its command and rows. Read standard input once at the top with `payload=$(cat)`. Use that variable for the existing rows, then append this line:
+
+```sh
+printf '%s\n' "$payload" | node "$HOME/.claude/cache-tax-status/cache-tax.js" --statusline
+```
+
+Set `refreshInterval` to 60 seconds or keep your existing shorter interval. A missing price row shows `n/a`. Update both files together when you change the pinned revision.
+
 ## Options
 
 In `/config`, under cache-tax:
@@ -120,6 +152,8 @@ When the question is dismissed or a guarded headless run cannot show it, the ref
 The figure is an upper bound. The context count the engine reports for a resumed session is the last response's input, cache read, cache write and output together, and the resume payload carries no separate output count to take off; on one 15-day-old session the guard said 330,316 tokens and $6.61 and the write that followed was 314k tokens, $6.28.
 
 While keepwarm is armed, the terminal and Desktop Code tab show a row above the prompt, unless Display is `status`. Terminals use a bold `[>]` text icon with the state color. Desktop shows the Cache Tax cube, with a green lid for warm, orange for cold, and grey before the first turn or after compaction. The bold state label matches; the timer and receipt text use normal weight. A nonempty `NO_COLOR` selects a bold text icon on both surfaces and removes the state color. Both display choices say `warm`, `cold` or `unknown`, so color is never the only signal. These states use the same one-hour clock as `/cache-tax`; they are estimates, not a live server cache check.
+
+Once the mod knows the context size, the armed display adds the token count and the estimated list price to rewrite that context at the one-hour rate. An unpriced model shows only the token count. After compaction, these figures resume when a request establishes the new context.
 
 The row and plain status fallback refresh once a minute while keepwarm is armed, including while idle. Refreshing only updates the display; it sends no model request.
 
