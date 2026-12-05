@@ -132,6 +132,8 @@ export type State = {
   planSeq: number
   /** When the last main request that reported usage this turn was sent: no later than its response, so a reading dated by it never looks younger than it is. */
   planStepAt: number
+  /** The stored refusal a resend has already used, so two prompts in flight cannot both pass on it. */
+  ackClaimed: number
   ackedAt: number
   coldWritePending: boolean
   misses: Miss[]
@@ -949,7 +951,7 @@ export function freshState(): State {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
-    resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: null, planSeq: 0, planStepAt: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
+    resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: null, planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
 }
@@ -1221,6 +1223,7 @@ export const register: Register = (on, options) => {
     if (e.origin.kind === 'plugin') return next(e)
     await reseat($, s)
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
+    const submitSid = s.sid
     if (s.restoredPingAt && s.lastRequestAt === s.restoredPingAt) {
       const sid = s.sid
       const restored = s.restoredPingAt
@@ -1232,6 +1235,7 @@ export const register: Register = (on, options) => {
       }
     }
     const now = await $.clock.now()
+    if (s.sid !== submitSid) return { drop: MOVED_TEXT }
     // A prompt no person sent would be dropped by the question nobody answers, so the test waits for one a person sent.
     if (s.testOnce && !UNATTENDED.has(e.origin.kind)) {
       s.testOnce = false
@@ -1258,24 +1262,30 @@ export const register: Register = (on, options) => {
       return next(e)
     }
     if (!isCold(s, now) || s.ctx < BIG_TOKENS) return next(e)
-    const sid = s.sid
     const unattended = UNATTENDED.has(e.origin.kind)
-    // The last turn's model is stale after /model, and the dollar floor decides on this price, so it is read again.
-    const model = await $.session.model()
-    // Under limits, the figures Claude Code holds now: a ping or a subagent may have brought newer ones since the last turn.
-    const current = s.limits && !unattended ? await $.session.usage().then(u => u.rateLimits, () => null) : null
     // Hosts that start a process per turn (claude -p) lose the in-memory ack, so the refusal is also kept in the store.
-    const acked = unattended ? undefined : await $.store.get(ackedKey(s))
+    // A read that fails proves no refusal, so the prompt is guarded as usual.
+    const acked = unattended ? undefined : await Promise.resolve($.store.get(ackedKey(s))).catch(() => undefined)
+    // The decision's inputs are read last and together. The model is stale after /model, and the dollar floor decides on
+    // its price. Under limits, Claude Code's figures now: a ping or a subagent may have brought newer ones since the turn.
+    const [model, current] = await Promise.all([
+      Promise.resolve($.session.model()).catch(() => null),
+      s.limits && !unattended ? Promise.resolve($.session.usage()).then(u => u.rateLimits, () => null) : null,
+    ])
     const at = await $.clock.now()
-    // Everything below decides on what was just read: a prompt whose conversation changed meanwhile gets none of it.
-    if (s.sid !== sid) return { drop: MOVED_TEXT }
+    // Nothing below waits before the prompt is sent or the question opens, so it decides on what was just read; a prompt
+    // whose conversation changed during the reads gets none of it.
+    if (s.sid !== submitSid) return { drop: MOVED_TEXT }
     if (!isCold(s, at) || s.ctx < BIG_TOKENS) return next(e)
     if (model) s.lastModel = model
     tellUnpriced($, s)
-    // A refusal grants one resend, whichever rule would also let it through, so it is used up here.
-    if (!unattended && (s.ackedAt === s.lastRequestAt || (typeof acked === 'number' && s.lastResponseAt > 0 && Math.abs(acked - s.lastResponseAt) < ACK_SLACK_MS))) {
+    // A refusal grants one resend, whichever rule would also let it through, so it is used up here, claimed before
+    // anything waits so a second prompt in flight cannot use it too.
+    const storedAck = typeof acked === 'number' && acked !== s.ackClaimed && s.lastResponseAt > 0 && Math.abs(acked - s.lastResponseAt) < ACK_SLACK_MS
+    if (!unattended && (s.ackedAt === s.lastRequestAt || storedAck)) {
       s.ackedAt = 0
-      await $.store.delete(ackedKey(s))
+      if (typeof acked === 'number') s.ackClaimed = acked
+      void Promise.resolve($.store.delete(ackedKey(s))).catch(() => {})
       s.coldWritePending = true
       return next(e)
     }
@@ -1300,7 +1310,7 @@ export const register: Register = (on, options) => {
     const answer = await ask($, `cache-tax: ${guardText(s, at)}${asking} ${saveText(s, at)} Send it anyway?`, send)
     // A person can take minutes to answer. If /clear or a resume moved the process to another conversation meanwhile, the
     // answer belongs to the old one: nothing is sent, scored or stored under the new id.
-    if (s.sid !== sid) return { drop: MOVED_TEXT }
+    if (s.sid !== submitSid) return { drop: MOVED_TEXT }
     if (answer === send) {
       s.coldWritePending = true
       return next(e)
@@ -1368,6 +1378,11 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const sid = s.sid
     const sessionUsage = s.sessionUsage
+    // Numbered as the turn arrives, before any wait, so completions keep their order. Dated by the last main request that
+    // reported usage, taken now before a later turn's step replaces it; without one, by the turn's start.
+    const planSeq = e.agentId ? 0 : ++s.planSeq
+    const stepAt = s.planStepAt
+    if (!e.agentId) s.planStepAt = 0
     const r = await next(e)
     if (e.agentId || s.sid !== sid || s.sessionUsage !== sessionUsage) return r
     if (e.usage) {
@@ -1429,10 +1444,7 @@ export const register: Register = (on, options) => {
       // reads of the context. The live window is the engine's figure; the sum
       // is only the fallback for a host that reports no tokens.
       const written = u.cache_creation_input_tokens
-      // Dated by the last main request that reported usage, or by the turn's start: never later than the response.
-      const planAt = s.planStepAt || now - e.durationMs
-      s.planStepAt = 0
-      const planSeq = ++s.planSeq
+      const planAt = stepAt || now - e.durationMs
       const usage = await $.session.usage()
       const live = usage.context.tokens
       if (s.sid !== sid) return r

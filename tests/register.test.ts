@@ -5040,6 +5040,133 @@ describe('guard limits', () => {
     expect(w.entered).toEqual(['hi'])
   })
 
+  // Holds the first store read of a refusal key until released; later reads pass.
+  const ackHold = () => {
+    let armed = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const gate = async (op: 'get' | 'set' | 'delete', key: string) => {
+      if (!(armed && op === 'get' && key.startsWith('acked'))) return
+      armed = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    }
+    return { gate, arm: () => { armed = true }, waiting, release: () => release() }
+  }
+
+  test('a resend is admitted without waiting on its refusal being cleared, so no wait can carry it into another conversation', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let armed = false
+    let release = () => {}
+    const w = world(on, [], { model: OPUS, rateLimits: [weekly(91)], store: new Map(), storeGate: async (op, key) => {
+      if (!(armed && op === 'delete' && key.startsWith('acked'))) return
+      armed = false
+      await new Promise<void>(resolve => { release = resolve })
+    } })
+    answering(on, null)
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Send it again to pay it/)
+    armed = true
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    expect(w.entered).toEqual(['hi'])
+    release()
+  })
+
+  for (const change of ['usage', 'model'] as const) {
+    test(`a ${change} change during the refusal read decides the send`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let limits = [weekly(20)]
+      let model = OPUS
+      const hold = ackHold()
+      const w = world(on, [], { model: () => model, rateLimits: () => limits, store: new Map(), storeGate: hold.gate })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard limits'))
+      await $.turn.complete(opusTurn())
+      await clock.advance(70 * MIN)
+      hold.arm()
+      const pending = $.prompt.submit(prompt('hi'))
+      await hold.waiting
+      if (change === 'usage') limits = [weekly(91)]
+      else model = 'claude-fable-5-2'
+      hold.release()
+      expect((await pending).drop).toMatch(change === 'usage' ? /Asking because the weekly limit is 91% used/ : /Asking because claude-fable-5-2 draws on a Fable share/)
+      expect(w.entered).toEqual([])
+    })
+  }
+
+  test('two prompts in flight cannot both pass on one refusal', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let releaseAll = () => {}
+    let holding = false
+    let held = 0
+    let bothHeld = () => {}
+    const both = new Promise<void>(resolve => { bothHeld = resolve })
+    const gateOpen = new Promise<void>(resolve => { releaseAll = resolve })
+    const w = world(on, [], { model: OPUS, rateLimits: [weekly(91)], store: new Map(), storeGate: async (op, key) => {
+      if (!(holding && op === 'get' && key.startsWith('acked'))) return
+      if (++held === 2) bothHeld()
+      await gateOpen
+    } })
+    answering(on, null)
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Send it again to pay it/)
+    holding = true
+    const first = $.prompt.submit(prompt('one'))
+    const second = $.prompt.submit(prompt('two'))
+    await both
+    holding = false
+    releaseAll()
+    const results = await Promise.all([first, second])
+    expect(results.filter(r => r.drop === undefined).length).toBe(1)
+    expect(w.entered.length).toBe(1)
+  })
+
+  test('a refusal read that fails guards the prompt instead of letting it through', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let failing = false
+    const w = world(on, [], { model: OPUS, rateLimits: [weekly(91)], store: new Map(), storeGate: async (op, key) => {
+      if (failing && op === 'get' && key.startsWith('acked')) throw new Error('store unavailable')
+    } })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    failing = true
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the weekly limit is 91% used/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a turn that finishes late cannot replace the reading of the turn after it', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let armed = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { model: OPUS, rateLimits: [weekly(20)], store: new Map(), storeGate: async (op, key) => {
+      if (!(armed && op === 'get' && key === 'always')) return
+      armed = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await clock.advance(5 * HOUR)
+    armed = true
+    const older = $.turn.complete(turn({ durationMs: 5 * HOUR, usage: usage({ model: OPUS }) }))
+    await waiting
+    await $.turn.complete(opusTurn())
+    release()
+    await older
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    expect(w.entered).toEqual(['hi'])
+  })
+
   test('a stored guard read that resolves after a newer command cannot undo it', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     let release = () => {}
