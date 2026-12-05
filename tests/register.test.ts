@@ -5189,6 +5189,53 @@ describe('guard limits', () => {
     expect(w.entered).toEqual(['hi'])
   })
 
+  test('with a dollar floor, a model switched while the clock is read is the one priced', async ($, on) => {
+    let now = START
+    let holdClock = false
+    let release = () => {}
+    let opened = () => {}
+    const held = new Promise<void>(resolve => { opened = resolve })
+    on('clock.now', async () => {
+      if (holdClock) {
+        holdClock = false
+        await new Promise<void>(resolve => { release = resolve; opened() })
+      }
+      return { value: now }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    let model = 'claude-haiku-5-5'
+    const w = world(on, [], { model: () => model, store: new Map(), storeGate: async (op, key) => {
+      if (op === 'get' && key.startsWith('acked')) holdClock = true
+    } })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard refuse 1'))
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-haiku-5-5' }) }))
+    now += 70 * MIN
+    const pending = $.prompt.submit(prompt('hi'))
+    await held
+    model = 'claude-fable-5-2'
+    release()
+    expect((await pending).drop).toMatch(/^cache-tax:/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('after a failed model lookup the question and its button carry no price', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let failing = false
+    world(on, [], { model: OPUS, rateLimits: [weekly(20)], modelGate: async () => { if (failing) throw new Error('lookup failed') } })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    failing = true
+    await $.prompt.submit(prompt('hi'))
+    expect(asked[0]?.question).toMatch(/Asking because the model is not known\./)
+    expect(asked[0]?.question).not.toMatch(/\$1\.60/)
+    expect(asked[0]?.options[0]).toBe('Send anyway')
+  })
+
   test('a stored guard read that resolves after a newer command cannot undo it', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     let release = () => {}

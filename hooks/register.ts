@@ -32,6 +32,8 @@ const KEY_ALWAYS = 'always'
 const KEEP_LABEL = "Don't send"
 const MOVED_TEXT = 'cache-tax: the conversation changed while the question was open, so this was not sent. Send it again.'
 const SEND_LABEL = 'Send anyway'
+/** What a model lookup that threw stands for: the model is unknown, unlike a host that answers with none. */
+const LOOKUP_FAILED = Symbol('lookup failed')
 
 // Prompts no person sent, so nobody could send them again after a refusal. Every
 // other origin, including sdk, unclassified and the owner's own Slack or channel
@@ -1266,18 +1268,21 @@ export const register: Register = (on, options) => {
     // Hosts that start a process per turn (claude -p) lose the in-memory ack, so the refusal is also kept in the store.
     // A read that fails proves no refusal, so the prompt is guarded as usual.
     const acked = unattended ? undefined : await Promise.resolve($.store.get(ackedKey(s))).catch(() => undefined)
-    // The decision's inputs are read last and together. The model is stale after /model, and the dollar floor decides on
-    // its price. Under limits, Claude Code's figures now: a ping or a subagent may have brought newer ones since the turn.
+    const at = await $.clock.now()
+    // The decision's inputs are read last and together, so nothing waits between them and the decision. The model is
+    // stale after /model, and the dollar floor decides on its price. Under limits, Claude Code's figures now: a ping or a
+    // subagent may have brought newer ones since the turn.
     const [model, current] = await Promise.all([
-      Promise.resolve($.session.model()).catch(() => null),
+      Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED),
       s.limits && !unattended ? Promise.resolve($.session.usage()).then(u => u.rateLimits, () => null) : null,
     ])
-    const at = await $.clock.now()
     // Nothing below waits before the prompt is sent or the question opens, so it decides on what was just read; a prompt
     // whose conversation changed during the reads gets none of it.
     if (s.sid !== submitSid) return { drop: MOVED_TEXT }
     if (!isCold(s, at) || s.ctx < BIG_TOKENS) return next(e)
-    if (model) s.lastModel = model
+    // A lookup that failed leaves the model unknown for every figure below: no price, so nothing passes on one.
+    if (model === LOOKUP_FAILED) s.lastModel = null
+    else if (typeof model === 'string' && model) s.lastModel = model
     tellUnpriced($, s)
     // A refusal grants one resend, whichever rule would also let it through, so it is used up here: claimed in memory
     // before anything waits, so a second prompt in this process cannot use it, and deleted from the store before the
@@ -1297,9 +1302,7 @@ export const register: Register = (on, options) => {
     const limits = s.limits
     const optedIn = guardLoaded && headless && sendHeadless && !explicitRefuse && !limits && e.origin.kind === 'sdk' && guard === 0
     const under = guard !== 'warn' && usd != null && usd < guard
-    // Limits decides on the model just read; a failed read leaves it unknown, which asks.
-    const liveUsd = model ? (priceOf(model, s.ctx)?.[1] ?? null) : null
-    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, current, liveUsd == null ? null : s.ctx * liveUsd / 1e6, model, at) : null
+    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, current, usd, s.lastModel, at) : null
     const roomy = verdict?.allow === true
     if (guard === 'warn' || unattended || under || optedIn || roomy) {
       const why = optedIn ? ', since Headless prompts is set to send' : unattended ? `, since this ${e.origin.kind} prompt cannot be sent again` : under ? `, since it is under your ${fmtUsd(guard)} floor`
