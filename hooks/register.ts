@@ -128,6 +128,10 @@ export type State = {
   /** Bumped by every guard command, so a startup read that resolves late cannot undo a newer setting. */
   guardGen: number
   plan: PlanReading | null
+  /** Bumped before each usage read at turn.complete, so a read that finishes late cannot replace a newer one. */
+  planSeq: number
+  /** When the last main request that reported usage this turn was sent: no later than its response, so a reading dated by it never looks younger than it is. */
+  planStepAt: number
   ackedAt: number
   coldWritePending: boolean
   misses: Miss[]
@@ -291,22 +295,27 @@ export type LimitsVerdict = { allow: true; note: string } | { allow: false; why:
  * Whether `guard limits` lets a cold send through without asking. It allows only when every reported window has more than
  * the reserve left, the reading is recent and the price is known and under the ceiling; anything it cannot tell asks.
  */
-export function limitsVerdict(limits: Limits, plan: PlanReading | null, usd: number | null, model: string | null, now: number): LimitsVerdict {
+export function limitsVerdict(limits: Limits, plan: PlanReading | null, current: unknown, usd: number | null, model: string | null, now: number): LimitsVerdict {
   const family = familyOf(model)
   if (!model) return { allow: false, why: 'the model is not known' }
-  // Fable models draw on their own share of the weekly limit, which mods cannot read; Mythos is treated the same until documented.
-  if (family.startsWith('fable') || family.startsWith('mythos')) return { allow: false, why: `${model} has a share of the weekly limit that mods cannot see` }
+  // Fable models draw on their own share of the weekly limit, which mods cannot read.
+  if (family.startsWith('fable')) return { allow: false, why: `${model} draws on a Fable share of the weekly limit that mods cannot see` }
+  if (family.startsWith('mythos')) return { allow: false, why: `the limit that applies to ${model} is not documented` }
   if (usd == null) return { allow: false, why: 'the rewrite has no price' }
   if (usd >= limits.ceilingUsd) return { allow: false, why: `the rewrite reaches your ${fmtUsd(limits.ceilingUsd)} ceiling` }
   if (!plan) return { allow: false, why: 'this process has no plan-limit reading yet' }
   if (plan.at > now) return { allow: false, why: 'the plan-limit reading is dated in the future' }
-  for (const w of plan.windows) {
+  // The host keeps the last response's figures, so what it reports now is at least as new as the dated reading, and no
+  // older than that reading's date: its values decide, and the dated reading bounds its age.
+  const live = planFrom(current, plan.at)
+  if (!live) return { allow: false, why: 'Claude Code reports no usable plan-limit figures now' }
+  for (const w of live.windows) {
     if (w.resetsAt <= now) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} window has reset since the last reading` }
     const maxAge = w.kind === 'seven_day' ? WEEKLY_READING_MS : FIVE_HOUR_READING_MS
     if (now - plan.at >= maxAge) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} reading is ${fmtDuration(now - plan.at)} old` }
     if (100 - w.percentUsed <= limits.reservePct) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} limit is ${w.percentUsed}% used` }
   }
-  return { allow: true, note: planText(plan, now) }
+  return { allow: true, note: planText(live, now) }
 }
 
 function guardLine(s: State, now: number): string {
@@ -406,6 +415,8 @@ export function resetForClear(s: State) {
   s.ackedAt = 0
   // A new conversation dates its own reading from its own first response.
   s.plan = null
+  s.planSeq++
+  s.planStepAt = 0
   s.coldWritePending = false
   s.misses = []
   s.sessionUsage = emptySessionUsage()
@@ -938,7 +949,7 @@ export function freshState(): State {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
-    resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: null, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
+    resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: null, planSeq: 0, planStepAt: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
 }
@@ -1172,7 +1183,7 @@ export const register: Register = (on, options) => {
         s.guard = 0
         s.limits = null
         explicitRefuse = false
-        await $.store.delete(KEY_GUARD)
+        await persist($, s, KEY_GUARD)
         return { text: 'guard reset to default: ask before cold sends; Headless prompts controls non-interactive SDK sends' }
       }
       if (words[1] === 'test' && !words[2]) {
@@ -1186,7 +1197,7 @@ export const register: Register = (on, options) => {
         s.guard = 0
         s.limits = limits
         explicitRefuse = false
-        await $.store.set(KEY_GUARD, { mode: 'limits', reservePercent: limits.reservePct, ceilingUsd: limits.ceilingUsd })
+        await persist($, s, KEY_GUARD, { mode: 'limits', reservePercent: limits.reservePct, ceilingUsd: limits.ceilingUsd })
         return { text: `guard set to limits: a cold send goes through with its price shown while every plan window has more than ${limits.reservePct}% left and the rewrite is under ${fmtUsd(limits.ceilingUsd)}; ` +
           `otherwise, or when this process has no recent plan-limit reading or the model is Fable or Mythos, it waits for ${SEND_LABEL} or ${KEEP_LABEL}` }
       }
@@ -1197,7 +1208,7 @@ export const register: Register = (on, options) => {
       s.limits = null
       s.guard = words[1] === 'warn' ? 'warn' : floor
       explicitRefuse = words[1] === 'refuse' && floor === 0
-      await $.store.set(KEY_GUARD, s.guard || 'refuse')
+      await persist($, s, KEY_GUARD, s.guard || 'refuse')
       return { text: s.guard === 'warn' ? 'guard set to warn: a cold send goes through with its price shown'
         : s.guard ? `guard set to ask at ${fmtUsd(s.guard)} or more: a cold send waits for ${SEND_LABEL} or ${KEEP_LABEL}, a cheaper one goes through with its price shown`
         : `guard set to ask: a cold send waits for ${SEND_LABEL} or ${KEEP_LABEL}` }
@@ -1247,39 +1258,46 @@ export const register: Register = (on, options) => {
       return next(e)
     }
     if (!isCold(s, now) || s.ctx < BIG_TOKENS) return next(e)
+    const sid = s.sid
+    const unattended = UNATTENDED.has(e.origin.kind)
     // The last turn's model is stale after /model, and the dollar floor decides on this price, so it is read again.
     const model = await $.session.model()
+    // Under limits, the figures Claude Code holds now: a ping or a subagent may have brought newer ones since the last turn.
+    const current = s.limits && !unattended ? await $.session.usage().then(u => u.rateLimits, () => null) : null
+    // Hosts that start a process per turn (claude -p) lose the in-memory ack, so the refusal is also kept in the store.
+    const acked = unattended ? undefined : await $.store.get(ackedKey(s))
+    const at = await $.clock.now()
+    // Everything below decides on what was just read: a prompt whose conversation changed meanwhile gets none of it.
+    if (s.sid !== sid) return { drop: MOVED_TEXT }
+    if (!isCold(s, at) || s.ctx < BIG_TOKENS) return next(e)
     if (model) s.lastModel = model
     tellUnpriced($, s)
-    const unattended = UNATTENDED.has(e.origin.kind)
+    // A refusal grants one resend, whichever rule would also let it through, so it is used up here.
+    if (!unattended && (s.ackedAt === s.lastRequestAt || (typeof acked === 'number' && s.lastResponseAt > 0 && Math.abs(acked - s.lastResponseAt) < ACK_SLACK_MS))) {
+      s.ackedAt = 0
+      await $.store.delete(ackedKey(s))
+      s.coldWritePending = true
+      return next(e)
+    }
     // A model with no price row has no estimate to compare, so the floor never lets it through.
     const usd = coldUsd(s)
     const guard = s.guard
     const limits = s.limits
     const optedIn = guardLoaded && headless && sendHeadless && !explicitRefuse && !limits && e.origin.kind === 'sdk' && guard === 0
     const under = guard !== 'warn' && usd != null && usd < guard
-    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, usd, s.lastModel, now) : null
+    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, current, usd, s.lastModel, at) : null
     const roomy = verdict?.allow === true
     if (guard === 'warn' || unattended || under || optedIn || roomy) {
       const why = optedIn ? ', since Headless prompts is set to send' : unattended ? `, since this ${e.origin.kind} prompt cannot be sent again` : under ? `, since it is under your ${fmtUsd(guard)} floor`
         : verdict?.allow ? `, since your plan limits have room (${verdict.note})` : ''
-      $.ui.log(`${guardText(s, now)} Sending anyway${why}; ${holdNote(s, now, false)}.`)
-      s.coldWritePending = true
-      return next(e)
-    }
-    // Hosts that start a process per turn (claude -p) lose the in-memory ack, so the refusal is also kept in the store.
-    const acked = await $.store.get(ackedKey(s))
-    if (s.ackedAt === s.lastRequestAt || (typeof acked === 'number' && s.lastResponseAt > 0 && Math.abs(acked - s.lastResponseAt) < ACK_SLACK_MS)) {
-      s.ackedAt = 0
-      await $.store.delete(ackedKey(s))
+      $.ui.log(`${guardText(s, at)} Sending anyway${why}; ${holdNote(s, at, false)}.`)
       s.coldWritePending = true
       return next(e)
     }
     // Ask before the turn starts: the button lets this very prompt through, still the user's own.
-    const sid = s.sid
     const send = sendLabel(s)
     const asking = verdict && !verdict.allow ? ` Asking because ${verdict.why}.` : ''
-    const answer = await ask($, `cache-tax: ${guardText(s, now)}${asking} ${saveText(s, now)} Send it anyway?`, send)
+    const answer = await ask($, `cache-tax: ${guardText(s, at)}${asking} ${saveText(s, at)} Send it anyway?`, send)
     // A person can take minutes to answer. If /clear or a resume moved the process to another conversation meanwhile, the
     // answer belongs to the old one: nothing is sent, scored or stored under the new id.
     if (s.sid !== sid) return { drop: MOVED_TEXT }
@@ -1292,7 +1310,7 @@ export const register: Register = (on, options) => {
     s.ackedAt = s.lastRequestAt
     if (s.lastResponseAt) await $.store.set(ackedKey(s), s.lastResponseAt)
     const override = headless && sendHeadless && (explicitRefuse || limits) && e.origin.kind === 'sdk' ? ` Headless prompts: send is overridden by guard ${limits ? 'limits' : 'refuse'}. Use /cache-tax guard default to restore the default.` : ''
-    const reason = `cache-tax: ${guardText(s, now)}${asking} Send it again to pay it, and ${holdNote(s, now, true)}. Or /clear and start from a note.${override}`
+    const reason = `cache-tax: ${guardText(s, at)}${asking} Send it again to pay it, and ${holdNote(s, at, true)}. Or /clear and start from a note.${override}`
     if (headless) $.ui.log(reason)
     return { drop: reason }
   })
@@ -1300,6 +1318,7 @@ export const register: Register = (on, options) => {
   on('turn.step', async function* ($, e, next) {
     let sid = s.sid
     let gen = s.gen
+    let requestAt = 0
     if (!e.agentId) {
       await reseat($, s)
       sid = s.sid
@@ -1317,10 +1336,12 @@ export const register: Register = (on, options) => {
         gen = s.gen
       }
       s.lastRequestAt = now
+      requestAt = now
     }
     const previous = s.ctx
     const r = yield* next(e)
     if (s.sid !== sid) return r
+    if (requestAt && r.usage) s.planStepAt = requestAt
     // Each request's write is priced at its own prompt length's tier (Haiku 5.5 changes price at 100k), not the turn's sum.
     const u = r.usage
     if (!e.agentId && u && !s.compacted) {
@@ -1408,11 +1429,15 @@ export const register: Register = (on, options) => {
       // reads of the context. The live window is the engine's figure; the sum
       // is only the fallback for a host that reports no tokens.
       const written = u.cache_creation_input_tokens
+      // Dated by the last main request that reported usage, or by the turn's start: never later than the response.
+      const planAt = s.planStepAt || now - e.durationMs
+      s.planStepAt = 0
+      const planSeq = ++s.planSeq
       const usage = await $.session.usage()
       const live = usage.context.tokens
       if (s.sid !== sid) return r
-      // The plan windows this response reported, dated by when it arrived; a response that reports none clears the old reading.
-      s.plan = planFrom(usage.rateLimits, s.lastResponseAt)
+      // A response that reports no usable weekly window clears the old reading.
+      if (planSeq === s.planSeq) s.plan = planFrom(usage.rateLimits, planAt)
       s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
       // After compaction, only the preceding requests can prove a rewrite. Summed usage cannot separate the summary.
       const writes = s.stepWrites

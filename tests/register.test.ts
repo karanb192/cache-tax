@@ -4831,7 +4831,7 @@ describe('guard limits', () => {
     })
   }
 
-  for (const [model, why] of [['some-new-model', /the rewrite has no price/], ['claude-fable-5-2', /claude-fable-5-2 has a share of the weekly limit that mods cannot see/], ['us.anthropic.claude-mythos-5-2-v1:0', /mythos-5-2-v1:0 has a share of the weekly limit/]] as const) {
+  for (const [model, why] of [['some-new-model', /the rewrite has no price/], ['claude-fable-5-2', /claude-fable-5-2 draws on a Fable share of the weekly limit that mods cannot see/], ['us.anthropic.claude-mythos-5-2-v1:0', /the limit that applies to us\.anthropic\.claude-mythos-5-2-v1:0 is not documented/]] as const) {
     test(`with room in the limits, ${model} selected just before the send asks`, async ($, on) => {
       const clock = mock.clock(on, { now: START })
       let current = OPUS
@@ -4929,6 +4929,115 @@ describe('guard limits', () => {
     await clock.advance(70 * MIN)
     expect((await $.prompt.submit({ ...prompt('hi'), origin: { kind: 'sdk' } })).drop).toMatch(/^cache-tax:/)
     expect(w.entered).toEqual([])
+  })
+
+  test('figures Claude Code holds at the send win over the reading from the last turn', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let limits = [weekly(20)]
+    const w = world(on, [], { model: OPUS, rateLimits: () => limits })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    limits = [weekly(91)]
+    expect((await $.prompt.submit(prompt('a'))).drop).toMatch(/Asking because the weekly limit is 91% used\./)
+    expect((await $.prompt.submit(prompt('a'))).drop).toBe(undefined)
+    await $.turn.complete(opusTurn())
+    limits = [weekly(20)]
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    limits = []
+    expect((await $.prompt.submit(prompt('b'))).drop).toMatch(/Asking because Claude Code reports no usable plan-limit figures now\./)
+    expect(w.entered).toEqual(['a'])
+  })
+
+  test('a reading is as old as the request behind it, not the end of a long turn', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [], { model: OPUS, rateLimits: [weekly(20)] })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await clock.advance(5 * HOUR)
+    await $.turn.complete(turn({ durationMs: 5 * HOUR, usage: usage({ model: OPUS }) }))
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the weekly reading is 6h10m old\./)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a usage read that finishes after a newer one cannot replace it', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let limits: SessionRateLimit[] = [weekly(20)]
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { model: OPUS, rateLimits: () => limits, usageGate: async () => {
+      if (!hold) return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    hold = true
+    const older = $.turn.complete(opusTurn())
+    await waiting
+    await $.turn.complete(opusTurn())
+    limits = []
+    release()
+    await older
+    limits = [weekly(20)]
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    expect(w.entered).toEqual(['hi'])
+  })
+
+  test('a prompt whose conversation changes while the model is read is not sent into the new one', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let sid = 'S1'
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { model: OPUS, sid: () => sid, rateLimits: [weekly(20)], modelGate: async () => {
+      if (!hold) return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    hold = true
+    const pending = $.prompt.submit(prompt('old'))
+    await waiting
+    await $.session.end({ sessionId: 'S1', reason: 'clear' } as never)
+    sid = 'S2'
+    await $.session.start(session)
+    await $.turn.complete(opusTurn())
+    release()
+    expect((await pending).drop).toMatch(/conversation changed while the question was open/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a dismissal grants one resend, even when the limits would let it through anyway', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let model = OPUS
+    const w = world(on, [], { model: () => model, rateLimits: [weekly(20)] })
+    const asked = answering(on, null)
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    model = 'claude-fable-5-2'
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Send it again to pay it/)
+    model = OPUS
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    // The resend's request fails before any response, so nothing replaces the refused response's time.
+    await $.turn.complete(turn({ reason: 'error', isAborted: false, durationMs: 1000, usage: undefined }))
+    await clock.advance(70 * MIN)
+    model = 'claude-fable-5-2'
+    expect((await $.prompt.submit(prompt('later'))).drop).toMatch(/Asking because claude-fable-5-2 draws on a Fable share/)
+    expect(asked.length).toBe(2)
+    expect(w.entered).toEqual(['hi'])
   })
 
   test('a stored guard read that resolves after a newer command cannot undo it', async ($, on) => {
