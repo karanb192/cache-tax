@@ -5236,6 +5236,38 @@ describe('guard limits', () => {
     expect(asked[0]?.options[0]).toBe('Send anyway')
   })
 
+  test('a lookup that names no model counts as unknown under limits, price included', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let model = OPUS
+    world(on, [], { model: () => model, rateLimits: [weekly(20)] })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    model = ''
+    await $.prompt.submit(prompt('hi'))
+    expect(asked[0]?.question).toMatch(/Asking because the model is not known\./)
+    expect(asked[0]?.options[0]).toBe('Send anyway')
+  })
+
+  test('a reading that expires while the model is read asks', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let slow = false
+    const w = world(on, [], { model: OPUS, rateLimits: [weekly(20, 70 * MIN + 1000)], modelGate: async () => {
+      if (!slow) return
+      slow = false
+      await clock.advance(2000)
+    } })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    slow = true
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the weekly window has reset since the last reading\./)
+    expect(w.entered).toEqual([])
+  })
+
   test('a stored guard read that resolves after a newer command cannot undo it', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     let release = () => {}

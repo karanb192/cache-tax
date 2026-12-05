@@ -1276,13 +1276,17 @@ export const register: Register = (on, options) => {
       Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED),
       s.limits && !unattended ? Promise.resolve($.session.usage()).then(u => u.rateLimits, () => null) : null,
     ])
+    // Limits judges how old its reading is, so it reads the clock again after the lookups; the floor keeps the model last.
+    const decideAt = s.limits && !unattended ? await $.clock.now() : at
     // Nothing below waits before the prompt is sent or the question opens, so it decides on what was just read; a prompt
     // whose conversation changed during the reads gets none of it.
     if (s.sid !== submitSid) return { drop: MOVED_TEXT }
     if (!isCold(s, at) || s.ctx < BIG_TOKENS) return next(e)
-    // A lookup that failed leaves the model unknown for every figure below: no price, so nothing passes on one.
-    if (model === LOOKUP_FAILED) s.lastModel = null
-    else if (typeof model === 'string' && model) s.lastModel = model
+    // A lookup that failed leaves the model unknown for every figure below: no price, so nothing passes on one. Under
+    // limits, a lookup that names no model counts the same.
+    const named = typeof model === 'string' && model !== ''
+    if (named) s.lastModel = model
+    else if (model === LOOKUP_FAILED || (s.limits && !unattended)) s.lastModel = null
     tellUnpriced($, s)
     // A refusal grants one resend, whichever rule would also let it through, so it is used up here: claimed in memory
     // before anything waits, so a second prompt in this process cannot use it, and deleted from the store before the
@@ -1302,7 +1306,7 @@ export const register: Register = (on, options) => {
     const limits = s.limits
     const optedIn = guardLoaded && headless && sendHeadless && !explicitRefuse && !limits && e.origin.kind === 'sdk' && guard === 0
     const under = guard !== 'warn' && usd != null && usd < guard
-    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, current, usd, s.lastModel, at) : null
+    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, current, usd, s.lastModel, decideAt) : null
     const roomy = verdict?.allow === true
     if (guard === 'warn' || unattended || under || optedIn || roomy) {
       const why = optedIn ? ', since Headless prompts is set to send' : unattended ? `, since this ${e.origin.kind} prompt cannot be sent again` : under ? `, since it is under your ${fmtUsd(guard)} floor`
