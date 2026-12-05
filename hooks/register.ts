@@ -14,6 +14,11 @@ const BIG_TOKENS = 50000
 /** A warm ping reads the prefix and writes only its own message: a write of this share of the read or more means the prefix broke. */
 const WARM_WRITE_SHARE = 0.1
 const DEFAULT_PING_FLOOR = 2
+const DEFAULT_RESERVE_PCT = 15
+const DEFAULT_CEILING_USD = 20
+/** A weekly figure moves slowly; a five-hour one does not. Readings older than these are not trusted to allow a send. */
+const WEEKLY_READING_MS = 6 * 60 * 60 * 1000
+const FIVE_HOUR_READING_MS = 30 * 60 * 1000
 const PING_PROMPT = 'Reply with the single word: warm'
 const KEY_DEADLINE = 'deadline'
 const KEY_EVERY = 'every'
@@ -82,6 +87,11 @@ type PingRecord = { at: number; read: number; write: number; input: number; outp
 type Miss = { at: number; tokens: number; usd: number | null }
 /** warn, or refuse once when the cold-write estimate is at least this many dollars; 0 refuses any. */
 type GuardMode = 'warn' | number
+/** `/cache-tax guard limits`: ask only when a plan window has the reserve or less left, or the rewrite reaches the ceiling. */
+export type Limits = { reservePct: number; ceilingUsd: number }
+type PlanWindow = { kind: 'seven_day' | 'five_hour'; percentUsed: number; resetsAt: number }
+/** The plan windows the last main response of this process reported, and when that response arrived. */
+export type PlanReading = { at: number; windows: PlanWindow[] }
 /** Where the state shows: the band above the prompt or the status entry. There is no hidden mode: pings cost tokens, so the screen always says when they run. */
 export type Display = 'band' | 'status'
 
@@ -114,6 +124,10 @@ export type State = {
   resumedAt: number
   transcript: number
   guard: GuardMode
+  limits: Limits | null
+  /** Bumped by every guard command, so a startup read that resolves late cannot undo a newer setting. */
+  guardGen: number
+  plan: PlanReading | null
   ackedAt: number
   coldWritePending: boolean
   misses: Miss[]
@@ -217,6 +231,95 @@ function coldUsd(s: State): number | null {
   return price ? s.ctx * price[1] / 1e6 : null
 }
 
+/** The guard setting a stored value names; a limits record that does not parse is null. */
+export function limitsFrom(value: unknown): Limits | null {
+  if (!value || typeof value !== 'object') return null
+  const v = value as Record<string, unknown>
+  if (v.mode !== 'limits') return null
+  const reserve = v.reservePercent
+  const ceiling = v.ceilingUsd
+  if (typeof reserve !== 'number' || !Number.isInteger(reserve) || reserve < 0 || reserve > 100) return null
+  if (typeof ceiling !== 'number' || !Number.isFinite(ceiling) || ceiling <= 0) return null
+  return { reservePct: reserve, ceilingUsd: ceiling }
+}
+
+/** Parses the words after `guard limits`: an optional reserve such as 20% and an optional ceiling such as $30, at most one of each. */
+export function parseLimits(words: string[]): Limits | null {
+  let reservePct: number | null = null
+  let ceilingUsd: number | null = null
+  for (const word of words) {
+    const pct = /^(\d{1,3})%$/.exec(word)
+    const usd = /^\$(\d+(?:\.\d+)?)$/.exec(word)
+    if (pct && reservePct == null) reservePct = Number(pct[1])
+    else if (usd && ceilingUsd == null) ceilingUsd = Number(usd[1])
+    else return null
+  }
+  const limits = { reservePct: reservePct ?? DEFAULT_RESERVE_PCT, ceilingUsd: ceilingUsd ?? DEFAULT_CEILING_USD }
+  return limits.reservePct <= 100 && limits.ceilingUsd > 0 && Number.isFinite(limits.ceilingUsd) ? limits : null
+}
+
+/**
+ * The weekly and five-hour windows of a usage read, dated by the response that carried them. Other kinds (the overage
+ * spend limit, gateway windows) are left out. A malformed entry of either kind, a missing or second weekly window, or a
+ * second five-hour window makes the whole reading unusable.
+ */
+export function planFrom(rateLimits: unknown, at: number): PlanReading | null {
+  if (!Array.isArray(rateLimits) || !(at > 0)) return null
+  const windows: PlanWindow[] = []
+  for (const w of rateLimits as unknown[]) {
+    if (!w || typeof w !== 'object') continue
+    const { kind, percentUsed, resetsAt } = w as Record<string, unknown>
+    if (kind !== 'seven_day' && kind !== 'five_hour') continue
+    const reset = typeof resetsAt === 'string' ? Date.parse(resetsAt) : NaN
+    if (typeof percentUsed !== 'number' || !Number.isFinite(percentUsed) || percentUsed < 0 || percentUsed > 100 || !Number.isFinite(reset)) return null
+    windows.push({ kind, percentUsed, resetsAt: reset })
+  }
+  const weekly = windows.filter(w => w.kind === 'seven_day').length
+  const fiveHour = windows.length - weekly
+  return weekly === 1 && fiveHour <= 1 ? { at, windows } : null
+}
+
+const WINDOW_LABEL = { seven_day: 'weekly', five_hour: '5h' } as const
+
+export function planText(plan: PlanReading, now: number): string {
+  return plan.windows.map(w => `${WINDOW_LABEL[w.kind]} ${w.percentUsed}% used, ${w.resetsAt > now ? `resets in ${fmtDuration(w.resetsAt - now)}` : 'reset since'}`).join('; ')
+}
+
+export type LimitsVerdict = { allow: true; note: string } | { allow: false; why: string }
+
+/**
+ * Whether `guard limits` lets a cold send through without asking. It allows only when every reported window has more than
+ * the reserve left, the reading is recent and the price is known and under the ceiling; anything it cannot tell asks.
+ */
+export function limitsVerdict(limits: Limits, plan: PlanReading | null, usd: number | null, model: string | null, now: number): LimitsVerdict {
+  const family = familyOf(model)
+  if (!model) return { allow: false, why: 'the model is not known' }
+  // Fable models draw on their own share of the weekly limit, which mods cannot read; Mythos is treated the same until documented.
+  if (family.startsWith('fable') || family.startsWith('mythos')) return { allow: false, why: `${model} has a share of the weekly limit that mods cannot see` }
+  if (usd == null) return { allow: false, why: 'the rewrite has no price' }
+  if (usd >= limits.ceilingUsd) return { allow: false, why: `the rewrite reaches your ${fmtUsd(limits.ceilingUsd)} ceiling` }
+  if (!plan) return { allow: false, why: 'this process has no plan-limit reading yet' }
+  if (plan.at > now) return { allow: false, why: 'the plan-limit reading is dated in the future' }
+  for (const w of plan.windows) {
+    if (w.resetsAt <= now) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} window has reset since the last reading` }
+    const maxAge = w.kind === 'seven_day' ? WEEKLY_READING_MS : FIVE_HOUR_READING_MS
+    if (now - plan.at >= maxAge) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} reading is ${fmtDuration(now - plan.at)} old` }
+    if (100 - w.percentUsed <= limits.reservePct) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} limit is ${w.percentUsed}% used` }
+  }
+  return { allow: true, note: planText(plan, now) }
+}
+
+function guardLine(s: State, now: number): string {
+  if (s.limits) {
+    const { reservePct, ceilingUsd } = s.limits
+    return `limits: ask when a plan window has ${reservePct}% or less left or the rewrite is ${fmtUsd(ceilingUsd)} or more; ` +
+      (s.plan ? planText(s.plan, now) : 'no plan-limit reading yet, so it asks')
+  }
+  return s.guard === 'warn' ? 'warn only (/cache-tax guard refuse to be asked first)'
+    : s.guard ? `ask first at ${fmtUsd(s.guard)} or more, warn below (/cache-tax guard refuse to ask at any price)`
+    : 'ask first (/cache-tax guard warn to only show the price)'
+}
+
 function warmUsd(s: State): number | null {
   const price = priceOf(s.lastModel, s.ctx)
   return price ? s.ctx * price[0] / 1e6 : null
@@ -301,6 +404,8 @@ export function resetForClear(s: State) {
   s.resumedAt = 0
   s.transcript = 0
   s.ackedAt = 0
+  // A new conversation dates its own reading from its own first response.
+  s.plan = null
   s.coldWritePending = false
   s.misses = []
   s.sessionUsage = emptySessionUsage()
@@ -388,6 +493,7 @@ export function statusOf(s: State, now: number): CacheTaxStatus {
     autoWarm,
     guard: s.guard === 'warn' ? 'warn' : 'refuse',
     guardFloorUsd: s.guard === 'warn' || !s.guard ? null : s.guard,
+    guardLimits: s.limits ? { reservePercent: s.limits.reservePct, ceilingUsd: s.limits.ceilingUsd } : null,
     cold: known ? isCold(s, now) : null,
     stopped: s.stopped,
     coldWrites: s.misses.length,
@@ -813,9 +919,7 @@ function card(s: State, now: number): string {
   lines.push(`keepwarm    ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
   const pings = breakEvenPings(s)
   if (pings != null) lines.push(`break-even  up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * s.every)} of idle at one ping per ${fmtDuration(s.every)}`)
-  lines.push(`guard       ${s.guard === 'warn' ? 'warn only (/cache-tax guard refuse to be asked first)'
-    : s.guard ? `ask first at ${fmtUsd(s.guard)} or more, warn below (/cache-tax guard refuse to ask at any price)`
-    : 'ask first (/cache-tax guard warn to only show the price)'}`)
+  lines.push(`guard       ${guardLine(s, now)}`)
   const priced = s.misses.filter(m => m.usd != null)
   const unpriced = s.misses.length - priced.length
   const paid = priced.reduce((a, m) => a + (m.usd ?? 0), 0)
@@ -834,7 +938,7 @@ export function freshState(): State {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
-    resumedAt: 0, transcript: 0, guard: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
+    resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: null, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
 }
@@ -909,10 +1013,16 @@ export const register: Register = (on, options) => {
     await prune($, s, now)
     const saved = await $.store.get(`${KEY_DEADLINE}:${sid}`)
     const savedEvery = await $.store.get(`${KEY_EVERY}:${sid}`)
+    const guardGen = s.guardGen
     const savedGuard = await $.store.get(KEY_GUARD)
-    // A number is refuse with a dollar floor; a release before 2.4.0 reads it as plain refuse.
-    s.guard = savedGuard === 'warn' ? 'warn' : typeof savedGuard === 'number' && savedGuard > 0 ? savedGuard : 0
-    explicitRefuse = savedGuard === 'refuse'
+    if (s.guardGen === guardGen) {
+      // A number is refuse with a dollar floor; a release before 2.4.0 reads it as plain refuse, and one before limits
+      // reads a limits record as the default guard. A limits record that does not parse asks, as an explicit refuse does.
+      const limitsRecord = Boolean(savedGuard) && typeof savedGuard === 'object'
+      s.limits = limitsFrom(savedGuard)
+      s.guard = savedGuard === 'warn' ? 'warn' : typeof savedGuard === 'number' && savedGuard > 0 ? savedGuard : 0
+      explicitRefuse = savedGuard === 'refuse' || (limitsRecord && !s.limits)
+    }
     guardLoaded = true
     const stored = alwaysWindow(await $.store.get(KEY_ALWAYS))
     if (s.commandGen === commandGen && s.windowGen === windowGen && s.sid === sid) {
@@ -931,8 +1041,8 @@ export const register: Register = (on, options) => {
     })
     await $.command.register({
       name: 'cache-tax',
-      description: 'Prompt cache state, cold price and this session\'s cold writes; guard default|warn|refuse|test (cache-tax, the Mod)',
-      argumentHint: '[status | guard default | guard warn | guard refuse [dollars] | guard test]',
+      description: 'Prompt cache state, cold price and this session\'s cold writes; guard default|warn|refuse|limits|test (cache-tax, the Mod)',
+      argumentHint: '[status | guard default | guard warn | guard refuse [dollars] | guard limits [15%] [$20] | guard test]',
       immediate: true,
     })
     // The hook form of cache-tax ships a /cache-tax:status skill; both installed means two guards.
@@ -1058,7 +1168,9 @@ export const register: Register = (on, options) => {
     const now = await $.clock.now()
     if (words[0] === 'guard') {
       if (words[1] === 'default' && !words[2]) {
+        s.guardGen++
         s.guard = 0
+        s.limits = null
         explicitRefuse = false
         await $.store.delete(KEY_GUARD)
         return { text: 'guard reset to default: ask before cold sends; Headless prompts controls non-interactive SDK sends' }
@@ -1067,9 +1179,22 @@ export const register: Register = (on, options) => {
         s.testOnce = true
         return { text: 'the next prompt you send asks as if the cache were cold, priced at this session\'s context; the test scores nothing, though a send into a cache that really is cold is scored as usual' }
       }
+      if (words[1] === 'limits') {
+        const limits = parseLimits(words.slice(2))
+        if (!limits) return { text: '/cache-tax guard limits takes an optional reserve and ceiling, such as guard limits 20% $30 (defaults 15% and $20)' }
+        s.guardGen++
+        s.guard = 0
+        s.limits = limits
+        explicitRefuse = false
+        await $.store.set(KEY_GUARD, { mode: 'limits', reservePercent: limits.reservePct, ceilingUsd: limits.ceilingUsd })
+        return { text: `guard set to limits: a cold send goes through with its price shown while every plan window has more than ${limits.reservePct}% left and the rewrite is under ${fmtUsd(limits.ceilingUsd)}; ` +
+          `otherwise, or when this process has no recent plan-limit reading or the model is Fable or Mythos, it waits for ${SEND_LABEL} or ${KEEP_LABEL}` }
+      }
       const floor = words[1] === 'refuse' && words[2] ? Number(words[2].replace(/^\$/, '')) : 0
       const valid = words[1] === 'warn' ? !words[2] : words[1] === 'refuse' && words.length <= 3 && (!words[2] || (floor > 0 && Number.isFinite(floor)))
-      if (!valid) return { text: '/cache-tax guard takes default, warn, refuse, refuse with a dollar floor such as refuse 5, or test' }
+      if (!valid) return { text: '/cache-tax guard takes default, warn, refuse, refuse with a dollar floor such as refuse 5, limits, or test' }
+      s.guardGen++
+      s.limits = null
       s.guard = words[1] === 'warn' ? 'warn' : floor
       explicitRefuse = words[1] === 'refuse' && floor === 0
       await $.store.set(KEY_GUARD, s.guard || 'refuse')
@@ -1130,10 +1255,14 @@ export const register: Register = (on, options) => {
     // A model with no price row has no estimate to compare, so the floor never lets it through.
     const usd = coldUsd(s)
     const guard = s.guard
-    const optedIn = guardLoaded && headless && sendHeadless && !explicitRefuse && e.origin.kind === 'sdk' && guard === 0
+    const limits = s.limits
+    const optedIn = guardLoaded && headless && sendHeadless && !explicitRefuse && !limits && e.origin.kind === 'sdk' && guard === 0
     const under = guard !== 'warn' && usd != null && usd < guard
-    if (guard === 'warn' || unattended || under || optedIn) {
-      const why = optedIn ? ', since Headless prompts is set to send' : unattended ? `, since this ${e.origin.kind} prompt cannot be sent again` : under ? `, since it is under your ${fmtUsd(guard)} floor` : ''
+    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, usd, s.lastModel, now) : null
+    const roomy = verdict?.allow === true
+    if (guard === 'warn' || unattended || under || optedIn || roomy) {
+      const why = optedIn ? ', since Headless prompts is set to send' : unattended ? `, since this ${e.origin.kind} prompt cannot be sent again` : under ? `, since it is under your ${fmtUsd(guard)} floor`
+        : verdict?.allow ? `, since your plan limits have room (${verdict.note})` : ''
       $.ui.log(`${guardText(s, now)} Sending anyway${why}; ${holdNote(s, now, false)}.`)
       s.coldWritePending = true
       return next(e)
@@ -1149,7 +1278,8 @@ export const register: Register = (on, options) => {
     // Ask before the turn starts: the button lets this very prompt through, still the user's own.
     const sid = s.sid
     const send = sendLabel(s)
-    const answer = await ask($, `cache-tax: ${guardText(s, now)} ${saveText(s, now)} Send it anyway?`, send)
+    const asking = verdict && !verdict.allow ? ` Asking because ${verdict.why}.` : ''
+    const answer = await ask($, `cache-tax: ${guardText(s, now)}${asking} ${saveText(s, now)} Send it anyway?`, send)
     // A person can take minutes to answer. If /clear or a resume moved the process to another conversation meanwhile, the
     // answer belongs to the old one: nothing is sent, scored or stored under the new id.
     if (s.sid !== sid) return { drop: MOVED_TEXT }
@@ -1161,8 +1291,8 @@ export const register: Register = (on, options) => {
     // No dialog to answer (dismissed, or a run with no one to ask): refuse once, the resend pays.
     s.ackedAt = s.lastRequestAt
     if (s.lastResponseAt) await $.store.set(ackedKey(s), s.lastResponseAt)
-    const override = headless && sendHeadless && explicitRefuse && e.origin.kind === 'sdk' ? ' Headless prompts: send is overridden by guard refuse. Use /cache-tax guard default to restore the default.' : ''
-    const reason = `cache-tax: ${guardText(s, now)} Send it again to pay it, and ${holdNote(s, now, true)}. Or /clear and start from a note.${override}`
+    const override = headless && sendHeadless && (explicitRefuse || limits) && e.origin.kind === 'sdk' ? ` Headless prompts: send is overridden by guard ${limits ? 'limits' : 'refuse'}. Use /cache-tax guard default to restore the default.` : ''
+    const reason = `cache-tax: ${guardText(s, now)}${asking} Send it again to pay it, and ${holdNote(s, now, true)}. Or /clear and start from a note.${override}`
     if (headless) $.ui.log(reason)
     return { drop: reason }
   })
@@ -1278,8 +1408,11 @@ export const register: Register = (on, options) => {
       // reads of the context. The live window is the engine's figure; the sum
       // is only the fallback for a host that reports no tokens.
       const written = u.cache_creation_input_tokens
-      const live = (await $.session.usage()).context.tokens
+      const usage = await $.session.usage()
+      const live = usage.context.tokens
       if (s.sid !== sid) return r
+      // The plan windows this response reported, dated by when it arrived; a response that reports none clears the old reading.
+      s.plan = planFrom(usage.rateLimits, s.lastResponseAt)
       s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
       // After compaction, only the preceding requests can prove a rewrite. Summed usage cannot separate the summary.
       const writes = s.stepWrites
