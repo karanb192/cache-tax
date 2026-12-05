@@ -5054,14 +5054,17 @@ describe('guard limits', () => {
     return { gate, arm: () => { armed = true }, waiting, release: () => release() }
   }
 
-  test('a resend is admitted without waiting on its refusal being cleared, so no wait can carry it into another conversation', async ($, on) => {
+  test('a resend waits until its refusal is deleted, and is not sent if the conversation changed meanwhile', async ($, on) => {
     const clock = mock.clock(on, { now: START })
+    let sid = 'S1'
     let armed = false
     let release = () => {}
-    const w = world(on, [], { model: OPUS, rateLimits: [weekly(91)], store: new Map(), storeGate: async (op, key) => {
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { model: OPUS, sid: () => sid, rateLimits: [weekly(91)], store: new Map(), storeGate: async (op, key) => {
       if (!(armed && op === 'delete' && key.startsWith('acked'))) return
       armed = false
-      await new Promise<void>(resolve => { release = resolve })
+      await new Promise<void>(resolve => { release = resolve; opened() })
     } })
     answering(on, null)
     await $.session.start(session)
@@ -5070,9 +5073,28 @@ describe('guard limits', () => {
     await clock.advance(70 * MIN)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Send it again to pay it/)
     armed = true
-    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-    expect(w.entered).toEqual(['hi'])
+    const pending = $.prompt.submit(prompt('hi'))
+    await waiting
+    expect(w.entered).toEqual([])
+    await $.session.end({ sessionId: 'S1', reason: 'clear' } as never)
+    sid = 'S2'
+    await $.session.start(session)
     release()
+    expect((await pending).drop).toMatch(/conversation changed/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a model lookup that fails leaves the model unknown, so limits asks', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let failing = false
+    const w = world(on, [], { model: OPUS, rateLimits: [weekly(20)], modelGate: async () => { if (failing) throw new Error('lookup failed') } })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    failing = true
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the model is not known\./)
+    expect(w.entered).toEqual([])
   })
 
   for (const change of ['usage', 'model'] as const) {

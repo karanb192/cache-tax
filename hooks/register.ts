@@ -1279,13 +1279,15 @@ export const register: Register = (on, options) => {
     if (!isCold(s, at) || s.ctx < BIG_TOKENS) return next(e)
     if (model) s.lastModel = model
     tellUnpriced($, s)
-    // A refusal grants one resend, whichever rule would also let it through, so it is used up here, claimed before
-    // anything waits so a second prompt in flight cannot use it too.
+    // A refusal grants one resend, whichever rule would also let it through, so it is used up here: claimed in memory
+    // before anything waits, so a second prompt in this process cannot use it, and deleted from the store before the
+    // send, so another process cannot either. The conversation is checked again after that wait.
     const storedAck = typeof acked === 'number' && acked !== s.ackClaimed && s.lastResponseAt > 0 && Math.abs(acked - s.lastResponseAt) < ACK_SLACK_MS
     if (!unattended && (s.ackedAt === s.lastRequestAt || storedAck)) {
       s.ackedAt = 0
       if (typeof acked === 'number') s.ackClaimed = acked
-      void Promise.resolve($.store.delete(ackedKey(s))).catch(() => {})
+      await $.store.delete(ackedKey(s))
+      if (s.sid !== submitSid) return { drop: MOVED_TEXT }
       s.coldWritePending = true
       return next(e)
     }
@@ -1295,7 +1297,9 @@ export const register: Register = (on, options) => {
     const limits = s.limits
     const optedIn = guardLoaded && headless && sendHeadless && !explicitRefuse && !limits && e.origin.kind === 'sdk' && guard === 0
     const under = guard !== 'warn' && usd != null && usd < guard
-    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, current, usd, s.lastModel, at) : null
+    // Limits decides on the model just read; a failed read leaves it unknown, which asks.
+    const liveUsd = model ? (priceOf(model, s.ctx)?.[1] ?? null) : null
+    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, current, liveUsd == null ? null : s.ctx * liveUsd / 1e6, model, at) : null
     const roomy = verdict?.allow === true
     if (guard === 'warn' || unattended || under || optedIn || roomy) {
       const why = optedIn ? ', since Headless prompts is set to send' : unattended ? `, since this ${e.origin.kind} prompt cannot be sent again` : under ? `, since it is under your ${fmtUsd(guard)} floor`
