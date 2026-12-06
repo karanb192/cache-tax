@@ -309,15 +309,14 @@ export function planAfter(held: PlanWindow[], rateLimits: unknown, at: number, s
 }
 
 /**
- * What the figures held say at `now`, one line per kind: of the figures whose window still runs, the highest from the
- * read that began last; when none runs, the one that reset last, so the line can say the window has reset.
+ * The latest report of each kind, for printing and for judging whether there is room: the figures of the read that
+ * began last, and of those the highest whose window still runs at `now`, or else the one that reset last.
  */
 export function planNow(plan: PlanWindow[], now: number): PlanWindow[] {
   return (['seven_day', 'five_hour'] as const).flatMap(kind => {
     const ofKind = plan.filter(w => w.kind === kind)
-    const running = ofKind.filter(w => w.resetsAt > now)
-    const newest = Math.max(...running.map(w => w.seq))
-    return running.filter(w => w.seq === newest).sort((a, b) => b.percentUsed - a.percentUsed)[0] ?? ofKind.sort((a, b) => b.resetsAt - a.resetsAt)[0] ?? []
+    const latest = ofKind.filter(w => w.seq === Math.max(...ofKind.map(x => x.seq)))
+    return latest.filter(w => w.resetsAt > now).sort((a, b) => b.percentUsed - a.percentUsed)[0] ?? latest.sort((a, b) => b.resetsAt - a.resetsAt)[0] ?? []
   })
 }
 
@@ -329,9 +328,11 @@ function closeFigure(plan: PlanWindow[], reservePct: number, now: number): PlanW
 }
 
 /** Says that a figure older than the one shown is what asks, so the card and the question never seem to disagree. */
-function earlierText(close: PlanWindow, shown: PlanWindow[]): string {
+function earlierText(close: PlanWindow, shown: PlanWindow[], now: number): string {
   const latest = shown.find(w => w.kind === close.kind)
-  return `${latest ? `the latest ${WINDOW_LABEL[close.kind]} reading is ${latest.percentUsed}% used, but ` : ''}an earlier ${WINDOW_LABEL[close.kind]} reading of ${close.percentUsed}% still counts until its window resets`
+  const label = WINDOW_LABEL[close.kind]
+  const first = !latest ? '' : latest.resetsAt > now ? `the latest ${label} reading is ${latest.percentUsed}% used, but ` : `the latest ${label} reading, ${latest.percentUsed}% used, was for a window that has since reset, but `
+  return `${first}an earlier ${label} reading of ${close.percentUsed}% still counts until its window resets`
 }
 
 export function planText(windows: PlanWindow[], now: number): string {
@@ -358,7 +359,7 @@ export function limitsVerdict(limits: Limits, plan: PlanWindow[], usd: number | 
   // no figure is picked over another, so neither the order of a response's entries nor of the reads matters.
   const windows = planNow(plan, now)
   const close = closeFigure(plan, limits.reservePct, now)
-  if (close) return { allow: false, why: windows.includes(close) ? `the ${WINDOW_LABEL[close.kind]} limit is ${close.percentUsed}% used` : earlierText(close, windows) }
+  if (close) return { allow: false, why: windows.includes(close) ? `the ${WINDOW_LABEL[close.kind]} limit is ${close.percentUsed}% used` : earlierText(close, windows, now) }
   let unknown = windows.some(w => w.kind === 'seven_day') ? '' : windows.length ? 'Claude Code reports no weekly figure' : 'this process has no plan-limit reading yet'
   for (const w of unknown ? [] : windows) {
     const maxAge = w.kind === 'seven_day' ? WEEKLY_READING_MS : FIVE_HOUR_READING_MS
@@ -376,7 +377,7 @@ export function limitsVerdict(limits: Limits, plan: PlanWindow[], usd: number | 
 function earlierNote(plan: PlanWindow[], reservePct: number, now: number): string {
   const close = closeFigure(plan, reservePct, now)
   const shown = planNow(plan, now)
-  return close && !shown.includes(close) ? `; ${earlierText(close, [])}` : ''
+  return close && !shown.includes(close) ? `; ${earlierText(close, [], now)}` : ''
 }
 
 function guardLine(s: State, now: number): string {

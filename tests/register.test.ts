@@ -5585,7 +5585,7 @@ describe('guard limits', () => {
         await $.turn.complete(opusTurn())
       }
       await clock.advance(70 * MIN)
-      expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the weekly limit is 85% used\./)
+      expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(second ? /Asking because the latest weekly reading, 100% used, was for a window that has since reset, but an earlier weekly reading of 85% still counts until its window resets\./ : /Asking because the weekly limit is 85% used\./)
       expect(w.entered).toEqual([])
     })
   }
@@ -5706,6 +5706,23 @@ describe('guard limits', () => {
       expect(w.entered).toEqual(asks ? [] : ['hi'])
     })
   }
+
+  test('when the latest reading is for a window that has reset, the card and the question say so and name the older figure that asks', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let limits: SessionRateLimit[] = [weekly(95)]
+    const w = world(on, [], { model: OPUS, rateLimits: () => limits })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    limits = [weekly(60, 3 * DAY)]
+    await $.turn.complete(opusTurn())
+    limits = [weekly(20, 80 * MIN)]
+    await $.turn.complete(opusTurn())
+    await clock.advance(90 * MIN)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/guard       limits: .*; weekly 20% used, reset since; an earlier weekly reading of 95% still counts until its window resets/)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the latest weekly reading, 20% used, was for a window that has since reset, but an earlier weekly reading of 95% still counts until its window resets\./)
+    expect(w.entered).toEqual([])
+  })
 
   test('a window used past its limit counts as close', async ($, on) => {
     const clock = mock.clock(on, { now: START })
