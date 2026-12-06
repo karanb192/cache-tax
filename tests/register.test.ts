@@ -6280,31 +6280,30 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(w.entered).toEqual([])
   })
 
-  test('a turn\'s read landing after a cold send\'s does not bring back the smaller context it saw', async ($, on) => {
+  test('a cold send while a turn\'s read is out does not keep that turn\'s context size from landing', async ($, on) => {
     const clock = mock.clock(on, { now: START })
-    const live = { tokens: 200000 }
     let hold = false
     let release = () => {}
     let opened = () => {}
     const waiting = new Promise<void>(resolve => { opened = resolve })
-    const w = world(on, [], { live, usageGate: async () => {
+    // No live figure here: the send's own read brings no context size, and the turn supplies its usage as the fallback.
+    const w = world(on, [], { usageGate: async () => {
       if (!hold) return
       hold = false
       await new Promise<void>(resolve => { release = resolve; opened() })
-      live.tokens = 30000
     } })
     await $.session.start(session)
-    await $.turn.complete(turn())
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 60000 }) }))
+    expect(await card($)).toMatch(/^context     60,502 tokens$/m)
     await clock.advance(70 * MIN)
     hold = true
     // A turn longer than the gap since the last request leaves the cache clock where it was, so the send below is cold.
-    const older = $.turn.complete(turn({ durationMs: 2 * HOUR }))
+    const pending = $.turn.complete(turn({ durationMs: 2 * HOUR, usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
     await waiting
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/^cache-tax:/)
     release()
-    await older
-    live.tokens = 200000
-    expect(await card($)).toMatch(/^context     200,000 tokens$/m)
+    await pending
+    expect(await card($)).toMatch(/^context     200,002 tokens$/m)
     expect(w.entered).toEqual([])
   })
 
@@ -6422,51 +6421,17 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(await card($)).toMatch(/^state       warm, 50m left$/m)
   })
 
-  test('a report a cold send read for a conversation that ended meanwhile does not reach the next one', async ($, on) => {
-    const clock = mock.clock(on, { now: START })
-    let sid = 'S1'
-    let current: PromptCacheFixture | undefined
-    let late: PromptCacheFixture | null = null
-    let hold = false
-    let release = () => {}
-    let opened = () => {}
-    const waiting = new Promise<void>(resolve => { opened = resolve })
-    const w = world(on, [], { ...big, sid: () => sid, promptCache: () => { const read = late ?? current; late = null; return read }, usageGate: async () => {
-      if (!hold) return
-      hold = false
-      await new Promise<void>(resolve => { release = resolve; opened() })
-      late = fiveMin(START + 75 * MIN)
-    } })
-    await $.session.start(session)
-    await $.turn.complete(turn())
-    await clock.advance(70 * MIN)
-    hold = true
-    const sending = $.prompt.submit(prompt('hi'))
-    await waiting
-    sid = 'S2'
-    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
-    release()
-    expect((await sending).drop).toMatch(/the conversation changed/)
-    expect(w.entered).toEqual([])
-    await $.turn.complete(turn())
-    await clock.advance(10 * MIN)
-    expect(await card($)).toMatch(/^state       warm, 50m left$/m)
-  })
-
-  test('a cold send whose read shows the cache held by a request this mod never timed goes through', async ($, on) => {
+  test('a cold send is judged on what the last turn reported, not on a report read at the send', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     let current: PromptCacheFixture | undefined
     const w = world(on, [], { ...big, promptCache: () => current })
     await $.session.start(session)
     await $.turn.complete(turn())
     await clock.advance(70 * MIN)
+    // Something this mod never timed, another mod's fork or another model's turn, holds a cache until minute 100.
     current = hour(START + 100 * MIN)
-    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-    expect(w.entered).toEqual(['hi'])
-    current = { isWarm: false, ttl: '1h', expiresAt: START + 100 * MIN }
-    await clock.advance(30 * MIN)
-    expect((await $.prompt.submit(prompt('again'))).drop).toMatch(/went cold 0m ago/)
-    expect(w.entered).toEqual(['hi'])
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 10m ago/)
+    expect(w.entered).toEqual([])
   })
 
   describe('on resume, before any report', () => {

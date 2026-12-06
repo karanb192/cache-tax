@@ -128,7 +128,11 @@ export type State = {
    * the one-hour clock.
    */
   cache: CacheReport | null
-  /** Bumped as each usage read begins. A read that began before one that has already landed publishes nothing: not its cache report, not its context size (see newestRead). */
+  /**
+   * Bumped as the startup read and each turn's read begin; `usageLanded` is the number of the last one that landed
+   * with a context size. A read that began before it is older news and publishes nothing: not its cache report, not
+   * its context size. A read that brings no context size does not move it, so it cannot silence a turn's own figures.
+   */
   usageSeq: number
   usageLanded: number
   /** When the last main turn's response ended: what a resumed process's seconds_since_last_response counts from. */
@@ -496,20 +500,9 @@ export function cacheReport(usage: unknown, asOf: number): CacheReport | null {
 }
 
 /**
- * Whether this usage read is the newest to land, by the number it took as it began; it is then marked landed. Claude
- * Code's figures are taken when a read begins, so one that began earlier and lands later is older news: every writer
- * of what a read brings (the cache report, the context size) asks here first.
- */
-function newestRead(s: State, seq: number): boolean {
-  if (seq < s.usageLanded) return false
-  s.usageLanded = seq
-  return true
-}
-
-/**
  * Keeps the report of a usage read, whole or not at all. `asOf` is the cache clock taken as the read began: a request
  * since then leaves the report its lifetime but not its expiry (see expiryOf). A read with no readable report changes
- * nothing. Call only for the newest read of this conversation.
+ * nothing. Call only for a read that began after every one that has landed (State.usageLanded), in its own conversation.
  */
 function keepCacheReport(s: State, usage: unknown, asOf: number) {
   const report = cacheReport(usage, asOf)
@@ -871,9 +864,12 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   const cacheSeq = ++s.usageSeq
   const cacheAsOf = s.lastRequestAt
   const usage = await $.session.usage()
-  if (newestRead(s, cacheSeq)) {
+  if (cacheSeq >= s.usageLanded) {
     keepCacheReport(s, usage, cacheAsOf)
-    if (usage.context.tokens) s.ctx = usage.context.tokens
+    if (usage.context.tokens) {
+      s.usageLanded = cacheSeq
+      s.ctx = usage.context.tokens
+    }
   }
   const now = await $.clock.now()
   // A resumed transcript's last response came somewhere between its first launch and now; only the resume fields say where.
@@ -1516,17 +1512,10 @@ export const register: Register = (on, options) => {
       // Kept the moment the read returns and whatever becomes of this prompt, so another prompt deciding meanwhile, or
       // this one declined and tried again, has what it saw. The read carries no date of its own.
       const planSeq = ++s.planSeq
-      const cacheSeq = ++s.usageSeq
-      const cacheAsOf = s.lastRequestAt
-      const current = await Promise.resolve($.session.usage()).catch(() => null)
-      s.plan = planAfter(s.plan, current?.rateLimits ?? null, 0, planSeq)
-      // The engine counts requests this mod never timed, another mod's fork among them, so its report can show the
-      // cache still warm; the check below then lets the prompt through. The report and the context size are this
-      // conversation's alone, and the newest read's: a turn's own read landing after this one brings older figures.
-      if (current && s.sid === submitSid && newestRead(s, cacheSeq)) {
-        keepCacheReport(s, current, cacheAsOf)
-        if (current.context.tokens) s.ctx = current.context.tokens
-      }
+      // Only the plan figures are taken here. The cache report this read carries is left alone: the guard decides on
+      // what the last turn reported, so nothing read at the send can make it quieter than the turn left it.
+      const current = await Promise.resolve($.session.usage()).then(u => u.rateLimits, () => null)
+      s.plan = planAfter(s.plan, current, 0, planSeq)
     }
     const model = await Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED)
     // Nothing below waits before the prompt is sent or the question opens, so it decides on what was just read; a prompt
@@ -1732,9 +1721,10 @@ export const register: Register = (on, options) => {
       if (s.sid !== sid) return r
       // An older turn's read landing after a newer one's must not bring back the report or the smaller context it
       // saw: the guard stays quiet under 50,000 tokens. Its own write is still scored, at the lifetime its own read named.
-      const newest = newestRead(s, cacheSeq)
+      const newest = cacheSeq >= s.usageLanded
       const turnTtl = cacheReport(usage, cacheAsOf)?.ttlMs ?? ttlOf(s)
       if (newest) {
+        s.usageLanded = cacheSeq
         keepCacheReport(s, usage, cacheAsOf)
         s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
       }
