@@ -92,8 +92,8 @@ type GuardMode = 'warn' | number
 /** `/cache-tax guard limits`: ask only when a plan window has the reserve or less left, or the rewrite reaches the ceiling. */
 export type Limits = { reservePct: number; ceilingUsd: number; fableMythos: boolean }
 /**
- * One plan window's newest figure in this process: dated by the request behind it (0 when it has no date) and numbered
- * by when its read began, so a read that finishes late cannot replace a newer figure for the same window.
+ * One plan-limit figure a usage read reported: dated by the request behind it (0 when it has no date) and numbered by
+ * when its read began, so a read that finishes late cannot displace a newer one.
  */
 export type PlanWindow = { kind: 'seven_day' | 'five_hour'; percentUsed: number; resetsAt: number; at: number; seq: number }
 /** Where the state shows: the band above the prompt or the status entry. There is no hidden mode: pings cost tokens, so the screen always says when they run. */
@@ -131,7 +131,7 @@ export type State = {
   limits: Limits | null
   /** Bumped by every guard command, so a startup read that resolves late cannot undo a newer setting. */
   guardGen: number
-  /** At most one window of each kind. */
+  /** Every plan-limit figure read and not yet displaced by a newer one (see planAfter). */
   plan: PlanWindow[]
   /** Bumped as each usage read begins, at turn.complete and at a cold send; a window's figure carries the number of its read. */
   planSeq: number
@@ -290,38 +290,41 @@ function windowFrom(w: unknown, at: number, seq: number): PlanWindow | undefined
   return { kind, percentUsed, resetsAt: reset, at, seq }
 }
 
-/** Two reset times this close are one window: a weekly or five-hour window cannot follow another within minutes. */
-const SAME_WINDOW_MS = 5 * 60 * 1000
-
-/** Whether `a` should be held rather than `b`: the window that resets later is the newer window, and within one window the figure whose read began later. */
-const newerWindow = (a: PlanWindow, b: PlanWindow) => Math.abs(a.resetsAt - b.resetsAt) <= SAME_WINDOW_MS ? a.seq > b.seq : a.resetsAt > b.resetsAt
-
 /**
- * The plan windows held after a usage read, at most one of each kind. Each window is kept on its own: a well-formed
- * weekly or five-hour entry of the read replaces the figure held for its kind when it is for a later window, or for the
- * same window from a read that began later, and a kind the read does not report keeps the one held. Use only grows
- * within a window, so a read that fails, reports nothing or carries a malformed entry takes no figure away, and an
- * entry for a window that has ended never stands in for the one running: no clock is asked, since the later reset time
- * says which is which. Other kinds (the overage spend limit, gateway windows) are left out, and of two entries for one
- * window the higher is kept.
+ * The plan-limit figures held after a usage read. Nothing is chosen here: every well-formed weekly or five-hour entry
+ * of the read is added, and a figure already held goes only when a read that began later reports the same kind with a
+ * reset time at least as late, which covers every moment the older figure could speak for. So a read that fails,
+ * reports nothing, leaves a kind out, carries a malformed entry or reports a window that has ended takes no running
+ * figure away, in whatever order entries or reads arrive. Which figures still run is asked at the send, with its clock.
+ * Other kinds (the overage spend limit, gateway windows) are left out.
  *
  * Claude Code holds the last response's figures, so a read is at least as new as the newest date held here: its
  * figures are dated `at` or that date, whichever is later.
  */
 export function planAfter(held: PlanWindow[], rateLimits: unknown, at: number, seq: number): PlanWindow[] {
   const date = Math.max(at, ...held.map(w => w.at))
-  const seen = Array.isArray(rateLimits) ? (rateLimits as unknown[]).map(w => windowFrom(w, date, seq)).filter(w => w != null) : []
+  const read = Array.isArray(rateLimits) ? (rateLimits as unknown[]).map(w => windowFrom(w, date, seq)).filter(w => w != null) : []
+  const all = [...held, ...read]
+  return all.filter(w => !all.some(newer => newer.kind === w.kind && newer.seq > w.seq && newer.resetsAt >= w.resetsAt))
+}
+
+/**
+ * What the figures held say at `now`, one line per kind: of the figures whose window still runs, the highest from the
+ * read that began last; when none runs, the one that reset last, so the line can say the window has reset.
+ */
+export function planNow(plan: PlanWindow[], now: number): PlanWindow[] {
   return (['seven_day', 'five_hour'] as const).flatMap(kind => {
-    const read = seen.filter(w => w.kind === kind).sort((a, b) => Math.abs(a.resetsAt - b.resetsAt) <= SAME_WINDOW_MS ? b.percentUsed - a.percentUsed : b.resetsAt - a.resetsAt)[0]
-    const kept = held.find(w => w.kind === kind)
-    return (read && (!kept || newerWindow(read, kept)) ? read : kept) ?? []
+    const ofKind = plan.filter(w => w.kind === kind)
+    const running = ofKind.filter(w => w.resetsAt > now)
+    const newest = Math.max(...running.map(w => w.seq))
+    return running.filter(w => w.seq === newest).sort((a, b) => b.percentUsed - a.percentUsed)[0] ?? ofKind.sort((a, b) => b.resetsAt - a.resetsAt)[0] ?? []
   })
 }
 
 const WINDOW_LABEL = { seven_day: 'weekly', five_hour: '5h' } as const
 
-export function planText(plan: PlanWindow[], now: number): string {
-  return plan.map(w => `${WINDOW_LABEL[w.kind]} ${w.percentUsed}% used, ${w.resetsAt > now ? `resets in ${fmtDuration(w.resetsAt - now)}` : 'reset since'}`).join('; ')
+export function planText(windows: PlanWindow[], now: number): string {
+  return windows.map(w => `${WINDOW_LABEL[w.kind]} ${w.percentUsed}% used, ${w.resetsAt > now ? `resets in ${fmtDuration(w.resetsAt - now)}` : 'reset since'}`).join('; ')
 }
 
 export type LimitsVerdict = { allow: true; because: string } | { allow: false; why: string }
@@ -331,7 +334,7 @@ export type LimitsVerdict = { allow: true; because: string } | { allow: false; w
  * the ceiling, or a window with the reserve or less left. Where it cannot tell (no weekly figure, one too old to show
  * room, a window that has reset) the ceiling alone decides, and the line it logs says so.
  */
-export function limitsVerdict(limits: Limits, windows: PlanWindow[], usd: number | null, model: string | null, now: number): LimitsVerdict {
+export function limitsVerdict(limits: Limits, plan: PlanWindow[], usd: number | null, model: string | null, now: number): LimitsVerdict {
   const family = familyOf(model)
   if (!model) return { allow: false, why: 'the model is not known' }
   if (usd == null) return { allow: false, why: 'the rewrite has no price' }
@@ -340,10 +343,11 @@ export function limitsVerdict(limits: Limits, windows: PlanWindow[], usd: number
   const unseen = family.startsWith('fable') ? 'the Fable share of the weekly limit is not reported to mods'
     : family.startsWith('mythos') ? 'which share of the weekly limit Mythos draws on is not documented' : ''
   if (unseen && !limits.fableMythos) return { allow: false, why: 'guard limits is set to ask on Fable and Mythos models' }
-  // A figure that shows a window close is evidence at any age until that window resets.
-  for (const w of windows) {
-    if (w.resetsAt > now && 100 - w.percentUsed <= limits.reservePct) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} limit is ${w.percentUsed}% used` }
-  }
+  // A figure that shows a window close is evidence at any age until that window resets, and any one held is enough:
+  // no figure is picked over another, so neither the order of a response's entries nor of the reads matters.
+  const close = plan.filter(w => w.resetsAt > now && 100 - w.percentUsed <= limits.reservePct).sort((a, b) => b.percentUsed - a.percentUsed)[0]
+  if (close) return { allow: false, why: `the ${WINDOW_LABEL[close.kind]} limit is ${close.percentUsed}% used` }
+  const windows = planNow(plan, now)
   let unknown = windows.some(w => w.kind === 'seven_day') ? '' : windows.length ? 'Claude Code reports no weekly figure' : 'this process has no plan-limit reading yet'
   for (const w of unknown ? [] : windows) {
     const maxAge = w.kind === 'seven_day' ? WEEKLY_READING_MS : FIVE_HOUR_READING_MS
@@ -362,7 +366,7 @@ function guardLine(s: State, now: number): string {
   if (s.limits) {
     const { reservePct, ceilingUsd, fableMythos } = s.limits
     return `limits: ask when a plan window has ${reservePct}% or less left or the rewrite is ${fmtUsd(ceilingUsd)} or more${fableMythos ? '' : ', and on Fable and Mythos models'}; ` +
-      (s.plan.length ? planText(s.plan, now) : 'no plan-limit reading yet, so the ceiling alone decides')
+      (s.plan.length ? planText(planNow(s.plan, now), now) : 'no plan-limit reading yet, so the ceiling alone decides')
   }
   return s.guard === 'warn' ? 'warn only (/cache-tax guard refuse to be asked first)'
     : s.guard ? `ask first at ${fmtUsd(s.guard)} or more, warn below (/cache-tax guard refuse to ask at any price)`

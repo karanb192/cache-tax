@@ -5648,6 +5648,41 @@ describe('guard limits', () => {
     expect(w.entered).toEqual([])
   })
 
+  test('a close figure counts though its reset time is reported six minutes before the one held', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let limits: SessionRateLimit[] = [weekly(20)]
+    const w = world(on, [], { model: OPUS, rateLimits: () => limits })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    await clock.advance(70 * MIN)
+    limits = [weekly(90, 4 * 24 * HOUR - 6 * MIN)]
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the weekly limit is 90% used\./)
+    expect(w.entered).toEqual([])
+  })
+
+  const DAY = 24 * HOUR
+  for (const [name, entries] of [
+    ['one ended a second ago and one running for a second more', [weekly(85, 70 * MIN - 1000), weekly(85, 70 * MIN + 1000)]],
+    ['three with resets four minutes apart', [weekly(10, DAY), weekly(85, DAY + 4 * MIN), weekly(20, DAY + 8 * MIN)]],
+  ] as const) {
+    for (const turns of [0, 1, 2]) {
+      test(`the order of a response's entries does not change the answer: ${name}, rotated ${turns}`, async ($, on) => {
+        const clock = mock.clock(on, { now: START })
+        let limits: SessionRateLimit[] = [weekly(20)]
+        const w = world(on, [], { model: OPUS, rateLimits: () => limits })
+        await $.session.start(session)
+        await $.command.run(run('cache-tax', 'guard limits'))
+        await $.turn.complete(opusTurn())
+        await clock.advance(70 * MIN)
+        const k = turns % entries.length
+        limits = [...entries.slice(k), ...entries.slice(0, k)] as SessionRateLimit[]
+        expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the weekly limit is 85% used\./)
+        expect(w.entered).toEqual([])
+      })
+    }
+  }
+
   test('a window used past its limit counts as close', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, [], { model: OPUS, rateLimits: [weekly(104)] })
