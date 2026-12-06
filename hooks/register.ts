@@ -285,7 +285,8 @@ function windowFrom(w: unknown, at: number, seq: number): PlanWindow | undefined
   const { kind, percentUsed, resetsAt } = w as Record<string, unknown>
   if (kind !== 'seven_day' && kind !== 'five_hour') return undefined
   const reset = typeof resetsAt === 'string' ? Date.parse(resetsAt) : NaN
-  if (typeof percentUsed !== 'number' || !Number.isFinite(percentUsed) || percentUsed < 0 || percentUsed > 100 || !Number.isFinite(reset)) return undefined
+  // A figure over 100 is a window used past its limit, not a malformed one.
+  if (typeof percentUsed !== 'number' || !Number.isFinite(percentUsed) || percentUsed < 0 || !Number.isFinite(reset)) return undefined
   return { kind, percentUsed, resetsAt: reset, at, seq }
 }
 
@@ -293,15 +294,21 @@ function windowFrom(w: unknown, at: number, seq: number): PlanWindow | undefined
  * The plan windows held after a usage read. Each window is kept on its own: a well-formed weekly or five-hour entry of
  * the read replaces the figure held for its kind unless that figure came from a read that began later, and a kind the
  * read does not report keeps the one held until that window resets. Use only grows within a window, so a read that
- * fails, reports nothing or carries a malformed entry takes no figure away. Other kinds (the overage spend limit,
- * gateway windows) are left out, and of two entries of one kind the higher is kept.
+ * fails, reports nothing or carries a malformed entry takes no figure away, and an entry whose window has already reset
+ * never stands in for one still running. Other kinds (the overage spend limit, gateway windows) are left out, and of
+ * two running entries of one kind the higher is kept.
+ *
+ * Claude Code holds the last response's figures, so a read is at least as new as the newest date held here: its
+ * figures are dated `at` or that date, whichever is later.
  */
 export function planAfter(held: PlanWindow[], rateLimits: unknown, at: number, seq: number, now: number): PlanWindow[] {
-  const seen = Array.isArray(rateLimits) ? (rateLimits as unknown[]).map(w => windowFrom(w, at, seq)).filter(w => w != null) : []
+  const date = Math.max(at, ...held.map(w => w.at))
+  const seen = Array.isArray(rateLimits) ? (rateLimits as unknown[]).map(w => windowFrom(w, date, seq)).filter(w => w != null) : []
   return (['seven_day', 'five_hour'] as const).flatMap(kind => {
-    const read = seen.filter(w => w.kind === kind).sort((a, b) => b.percentUsed - a.percentUsed)[0]
+    const read = seen.filter(w => w.kind === kind).sort((a, b) => b.percentUsed - a.percentUsed)
+    const running = read.find(w => w.resetsAt > now)
     const kept = held.find(w => w.kind === kind && w.resetsAt > now)
-    return (read && (!kept || read.seq > kept.seq) ? read : kept) ?? []
+    return (running && (!kept || running.seq > kept.seq) ? running : kept) ?? read[0] ?? []
   })
 }
 
@@ -1317,13 +1324,14 @@ export const register: Register = (on, options) => {
     // depend on it: whichever mode is in force when they return has what it decides on. Claude Code's plan figures now,
     // since a ping or a subagent may have brought newer ones than the turn's, then the model, which is stale after
     // /model and prices the rewrite, so it is read last and nothing waits between it and the decision.
-    const planSeq = unattended ? 0 : ++s.planSeq
-    const current = unattended ? null : await Promise.resolve($.session.usage()).then(u => u.rateLimits, () => null)
+    if (!unattended) {
+      // Kept the moment the read returns and whatever becomes of this prompt, so another prompt deciding meanwhile, or
+      // this one declined and tried again, has what it saw. The read carries no date of its own.
+      const planSeq = ++s.planSeq
+      const current = await Promise.resolve($.session.usage()).then(u => u.rateLimits, () => null)
+      s.plan = planAfter(s.plan, current, 0, planSeq, at)
+    }
     const model = await Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED)
-    // Claude Code keeps the last response's figures, so what it holds now is at least as new as the newest dated figure
-    // here: that date bounds their age. They are kept whatever becomes of this prompt, so a send that is declined and
-    // tried again does not forget what this one saw.
-    if (!unattended) s.plan = planAfter(s.plan, current, Math.max(0, ...s.plan.map(w => w.at)), planSeq, at)
     // Nothing below waits before the prompt is sent or the question opens, so it decides on what was just read; a prompt
     // whose conversation changed during the reads gets none of it.
     if (s.sid !== submitSid) return { drop: MOVED_TEXT }
@@ -1435,12 +1443,19 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const sid = s.sid
     const sessionUsage = s.sessionUsage
-    // Numbered as the turn arrives, before any wait, so completions keep their order. Dated by the last main request that
-    // reported usage, taken now before a later turn's step replaces it; without one, by the turn's start.
-    const planSeq = e.agentId ? 0 : ++s.planSeq
+    // The plan figures are dated by the last main request that reported usage, taken now before a later turn's step
+    // replaces it; without one, by the turn's start.
     const stepAt = s.planStepAt
     if (!e.agentId) s.planStepAt = 0
     const r = await next(e)
+    // The plan figures are the account's, so they are taken before anything that depends on the conversation: a /clear
+    // while this turn finishes would otherwise leave them unread. The read below dates them.
+    if (!e.agentId && e.usage) {
+      const readAt = await $.clock.now()
+      const planSeq = ++s.planSeq
+      const early = await Promise.resolve($.session.usage()).then(u => u.rateLimits, () => null)
+      s.plan = planAfter(s.plan, early, 0, planSeq, readAt)
+    }
     if (e.agentId || s.sid !== sid || s.sessionUsage !== sessionUsage) return r
     if (e.usage) {
       sessionUsage.read += e.usage.cache_read_input_tokens
@@ -1502,10 +1517,13 @@ export const register: Register = (on, options) => {
       // is only the fallback for a host that reports no tokens.
       const written = u.cache_creation_input_tokens
       const planAt = stepAt || now - e.durationMs
+      // A read is numbered as it begins, since that is when Claude Code's figures are taken, and its figures are kept
+      // the moment it returns: they are the account's, so a conversation that changed meanwhile still keeps them.
+      const planSeq = ++s.planSeq
       const usage = await $.session.usage()
+      s.plan = planAfter(s.plan, usage.rateLimits, planAt, planSeq, now)
       const live = usage.context.tokens
       if (s.sid !== sid) return r
-      s.plan = planAfter(s.plan, usage.rateLimits, planAt, planSeq, now)
       s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
       // After compaction, only the preceding requests can prove a rewrite. Summed usage cannot separate the summary.
       const writes = s.stepWrites
