@@ -6252,6 +6252,99 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(w.entered).toEqual([])
   })
 
+  test('the startup read landing after a turn\'s does not bring back the smaller context it saw', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const live = { tokens: 200000 }
+    let current = fiveMin(START + 5 * MIN)
+    let late: PromptCacheFixture | null = null
+    let hold = true
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { live, promptCache: () => { const read = late ?? current; late = null; return read }, usageGate: async () => {
+      if (!hold) return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+      late = hour(START + HOUR)
+      live.tokens = 30000
+    } })
+    const starting = $.session.start(session)
+    await waiting
+    await $.turn.complete(turn())
+    release()
+    await starting
+    live.tokens = 200000
+    await clock.advance(6 * MIN)
+    expect(await card($)).toMatch(/^context     200,000 tokens$/m)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1m ago/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a turn\'s read landing after a cold send\'s does not bring back the smaller context it saw', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const live = { tokens: 200000 }
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { live, usageGate: async () => {
+      if (!hold) return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+      live.tokens = 30000
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(70 * MIN)
+    hold = true
+    // A turn longer than the gap since the last request leaves the cache clock where it was, so the send below is cold.
+    const older = $.turn.complete(turn({ durationMs: 2 * HOUR }))
+    await waiting
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/^cache-tax:/)
+    release()
+    await older
+    live.tokens = 200000
+    expect(await card($)).toMatch(/^context     200,000 tokens$/m)
+    expect(w.entered).toEqual([])
+  })
+
+  for (const perRequest of [false, true]) {
+    test(`${perRequest ? 'per-request' : 'aggregate'}: a rewrite whose turn lands after the next one is scored once, at its own lifetime, and opens no window`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = hour(START + HOUR)
+      let late: PromptCacheFixture | null = null
+      let hold = false
+      let release = () => {}
+      let opened = () => {}
+      const waiting = new Promise<void>(resolve => { opened = resolve })
+      const rewrite = usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 })
+      const step = async (turnId: string) => { for await (const c of $.turn.step({ turnId, index: 0, model: 'claude-fable-5-1', messageCount: 4 })) void c }
+      world(on, [], { ...big, steps: perRequest ? [rewrite, usage()] : [], promptCache: () => { const read = late ?? current; late = null; return read }, usageGate: async () => {
+        if (!hold) return
+        hold = false
+        await new Promise<void>(resolve => { release = resolve; opened() })
+        // The rewrite's own turn ended on the five-minute cache.
+        late = fiveMin(START + 3 * HOUR + 5 * MIN)
+      } })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await clock.advance(3 * HOUR)
+      await $.prompt.submit(prompt('hi'))
+      await $.prompt.submit(prompt('hi'))
+      if (perRequest) await step('rewrite')
+      hold = true
+      const rewriting = $.turn.complete(turn({ usage: rewrite }))
+      await waiting
+      // The next turn reads the cache the rewrite left and ends on the hour.
+      if (perRequest) await step('hit')
+      await $.turn.complete(turn())
+      release()
+      await rewriting
+      expect(await card($)).toMatch(/^session     1 cold write paid, \$2\.50$/m)
+      expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+    })
+  }
+
   for (const perRequest of [false, true]) {
     test(`${perRequest ? 'per-request' : 'aggregate'}: a write on the turn that moves from the hour to five minutes is priced at five minutes`, async ($, on) => {
       const clock = mock.clock(on, { now: START })
@@ -6271,12 +6364,29 @@ describe('the cache lifetime Claude Code reports', () => {
     })
   }
 
+  test('the turn after a paid cold send is an ordinary one again', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [warm], big)
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    await $.prompt.submit(prompt('hi'))
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00$/m)
+    const said = w.logs.length
+    // The cold send is spent by its own turn: the warm turn after it is neither scored nor reported as a cold send that found the cache.
+    await $.turn.complete(turn())
+    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00$/m)
+    expect(w.logs.slice(said).filter(line => /cold rewrite|cold write/.test(line))).toEqual([])
+  })
+
   test('the band names no ping when the reported expiry comes before one is due', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, [warm], { ...big, promptCache: hour(START + 40 * MIN) })
     await $.session.start(session)
     await $.turn.complete(turn())
-    await $.command.run(run('keepwarm', '6h'))
+    expect((await $.command.run(run('keepwarm', '6h'))).text).toBe('keepwarm on for 6h00m. The cache lapses in 40m, before a ping is due, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit')
     expect(w.status.at(-1)).toBe('keepwarm 6h00m left · the cache lapses in 40m, before a ping is due · 200k tokens · 1h rewrite up to $4.00')
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(0)

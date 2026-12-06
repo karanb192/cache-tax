@@ -128,10 +128,9 @@ export type State = {
    * the one-hour clock.
    */
   cache: CacheReport | null
-  /** Bumped as each usage read begins; a read that began before the one last kept gives neither its cache report nor its context size. */
+  /** Bumped as each usage read begins. A read that began before one that has already landed publishes nothing: not its cache report, not its context size (see newestRead). */
   usageSeq: number
-  cacheKept: number
-  ctxKept: number
+  usageLanded: number
   /** When the last main turn's response ended: what a resumed process's seconds_since_last_response counts from. */
   lastResponseAt: number
   build: string
@@ -256,11 +255,11 @@ function tellUnpriced($: EngineInterface, s: State) {
 
 /**
  * The rate a response's cache write was billed at: by the one-hour part its usage names, the rest at the five-minute
- * rate as /cost prices it, and by the conversation's reported lifetime where the usage names no parts.
+ * rate as /cost prices it, and by the lifetime given (the one the turn's own report named) where the usage names no parts.
  */
-function paidWriteRate(s: State, price: Price, u: { cache_creation_input_tokens: number; ephemeral_1h_input_tokens?: number }): number {
+function paidWriteRate(ttlMs: number, price: Price, u: { cache_creation_input_tokens: number; ephemeral_1h_input_tokens?: number }): number {
   const hour = u.ephemeral_1h_input_tokens
-  if (typeof hour !== 'number' || !(u.cache_creation_input_tokens > 0)) return writeRate(price, ttlOf(s))
+  if (typeof hour !== 'number' || !(u.cache_creation_input_tokens > 0)) return writeRate(price, ttlMs)
   const hourShare = Math.min(1, Math.max(0, hour / u.cache_creation_input_tokens))
   return price[1] * (hourShare + (1 - hourShare) * SHORT_WRITE_SHARE)
 }
@@ -462,7 +461,8 @@ function expiryOf(s: State): number {
   if (!s.lastRequestAt) return 0
   if (s.cache && s.cache.asOf === s.lastRequestAt) {
     if (s.cache.expiresAt) return s.cache.expiresAt
-    // Nothing was cached by that request, so the next one pays for the whole context: cold from the request on.
+    // Nothing was cached by that request, so the next one has no cache to read: cold from the request on. The price
+    // quoted for it assumes it writes the cache again, which a session with prompt caching off never does.
     if (s.cache.empty) return s.lastRequestAt
   }
   return s.lastRequestAt + ttlOf(s)
@@ -471,6 +471,11 @@ function expiryOf(s: State): number {
 /** Whether pings at this period can hold the cache at all: one that lives five minutes outlasts no 50-minute period. */
 function pingsHold(s: State, every = s.every): boolean {
   return every < ttlOf(s)
+}
+
+/** Whether the cache, by its reported expiry, is gone before the next ping would be sent: the scheduler then sends none. */
+function lapsesFirst(s: State): boolean {
+  return expiryOf(s) <= s.lastRequestAt + s.every
 }
 
 /** Why no ping goes out to a cache that lives a shorter time than the ping period. */
@@ -491,16 +496,24 @@ export function cacheReport(usage: unknown, asOf: number): CacheReport | null {
 }
 
 /**
- * Keeps the report of a usage read, whole or not at all. `seq` and `asOf` are the read's number and the cache clock
- * taken as the read began: a read that began before the one last kept is dropped, and a request since then leaves the
- * report its lifetime but not its expiry (see expiryOf). A read with no readable report changes nothing.
+ * Whether this usage read is the newest to land, by the number it took as it began; it is then marked landed. Claude
+ * Code's figures are taken when a read begins, so one that began earlier and lands later is older news: every writer
+ * of what a read brings (the cache report, the context size) asks here first.
  */
-function keepCacheReport(s: State, usage: unknown, seq: number, asOf: number) {
-  if (seq < s.cacheKept) return
+function newestRead(s: State, seq: number): boolean {
+  if (seq < s.usageLanded) return false
+  s.usageLanded = seq
+  return true
+}
+
+/**
+ * Keeps the report of a usage read, whole or not at all. `asOf` is the cache clock taken as the read began: a request
+ * since then leaves the report its lifetime but not its expiry (see expiryOf). A read with no readable report changes
+ * nothing. Call only for the newest read of this conversation.
+ */
+function keepCacheReport(s: State, usage: unknown, asOf: number) {
   const report = cacheReport(usage, asOf)
-  if (!report) return
-  s.cacheKept = seq
-  s.cache = report
+  if (report) s.cache = report
 }
 
 function isCold(s: State, now: number): boolean {
@@ -664,7 +677,7 @@ function statusText(s: State, now: number): string | undefined {
     : s.waitForTurn ? ' · nothing to fork yet, first ping after the next turn'
     : s.skipping ? ` · ping skipped, idle budget ${fmtUsd(coldUsd(s) == null ? null : coldUsd(s)! / pingFloor)} reached`
     : s.retries ? ` · API busy, ping retry ${s.retries} of ${MAX_RETRIES}`
-    : expiryOf(s) <= s.lastRequestAt + s.every ? ` · the cache lapses in ${fmtDuration(expiryOf(s) - now)}, before a ping is due`
+    : lapsesFirst(s) ? ` · the cache lapses in ${fmtDuration(expiryOf(s) - now)}, before a ping is due`
     : ` · ping in ${fmtDuration(s.lastRequestAt + s.every - now)}`
   return `keepwarm ${fmtDuration(s.deadline - now)} left${nextText}${pingText}`
 }
@@ -858,9 +871,11 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   const cacheSeq = ++s.usageSeq
   const cacheAsOf = s.lastRequestAt
   const usage = await $.session.usage()
-  keepCacheReport(s, usage, cacheSeq, cacheAsOf)
+  if (newestRead(s, cacheSeq)) {
+    keepCacheReport(s, usage, cacheAsOf)
+    if (usage.context.tokens) s.ctx = usage.context.tokens
+  }
   const now = await $.clock.now()
-  if (usage.context.tokens) s.ctx = usage.context.tokens
   // A resumed transcript's last response came somewhere between its first launch and now; only the resume fields say where.
   s.resumedAt = !s.lastRequestAt && usage.context.tokens ? usage.startedAt : 0
   return now
@@ -1089,6 +1104,7 @@ function armedText(s: State, now: number, windowMs: number): string {
   const delay = s.lastRequestAt && !awaitingPrefix(s) && !isCold(s, now) ? Math.max(1000, s.lastRequestAt + s.every - now) : every
   if (windowMs <= delay) return `keepwarm on for ${fmtDuration(windowMs)}. At the current timing, the window ends before a ping is due; use a longer window or a shorter every period`
   if (isCold(s, now)) return `keepwarm on for ${fmtDuration(windowMs)}. The cache is cold now, so the first ping comes ${fmtDuration(every)} after the next turn` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
+  if (s.lastRequestAt && !awaitingPrefix(s) && lapsesFirst(s)) return `keepwarm on for ${fmtDuration(windowMs)}. The cache lapses in ${fmtDuration(expiryOf(s) - now)}, before a ping is due, so the first ping comes ${fmtDuration(every)} after the next turn` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
   return `keepwarm on for ${fmtDuration(windowMs)}, a ping ${fmtDuration(every)} after each idle stretch keeps the cache read, not re-written` +
     (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
 }
@@ -1150,7 +1166,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, cacheKept: 0, ctxKept: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, usageLanded: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -1505,8 +1521,12 @@ export const register: Register = (on, options) => {
       const current = await Promise.resolve($.session.usage()).catch(() => null)
       s.plan = planAfter(s.plan, current?.rateLimits ?? null, 0, planSeq)
       // The engine counts requests this mod never timed, another mod's fork among them, so its report can show the
-      // cache still warm; the check below then lets the prompt through. The report is this conversation's alone.
-      if (s.sid === submitSid) keepCacheReport(s, current, cacheSeq, cacheAsOf)
+      // cache still warm; the check below then lets the prompt through. The report and the context size are this
+      // conversation's alone, and the newest read's: a turn's own read landing after this one brings older figures.
+      if (current && s.sid === submitSid && newestRead(s, cacheSeq)) {
+        keepCacheReport(s, current, cacheAsOf)
+        if (current.context.tokens) s.ctx = current.context.tokens
+      }
     }
     const model = await Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED)
     // Nothing below waits before the prompt is sent or the question opens, so it decides on what was just read; a prompt
@@ -1603,7 +1623,7 @@ export const register: Register = (on, options) => {
       const named = typeof u.ephemeral_1h_input_tokens === 'number' && u.cache_creation_input_tokens > 0
       s.stepWrites = {
         tokens: was.tokens + rewritten,
-        usd: was.usd + (price && named ? rewritten * paidWriteRate(s, price, u) / 1e6 : 0),
+        usd: was.usd + (price && named ? rewritten * paidWriteRate(TTL_MS, price, u) / 1e6 : 0),
         plainUsd: was.plainUsd + (price && !named ? rewritten * price[1] / 1e6 : 0),
         priced: was.priced && (rewritten === 0 || price != null),
         largest: Math.max(was.largest, rewritten),
@@ -1627,6 +1647,14 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const sid = s.sid
     const sessionUsage = s.sessionUsage
+    // What this turn's own requests left is taken now, before anything waits: a turn that completes while this one
+    // reads the engine would otherwise score these receipts, or find them cleared.
+    const writes = e.agentId ? null : s.stepWrites
+    const sentCold = !e.agentId && s.coldWritePending
+    if (!e.agentId) {
+      s.stepWrites = null
+      s.coldWritePending = false
+    }
     // The plan figures are dated by the last main request that reported usage, taken now before a later turn's step
     // replaces it; without one, by the turn's start.
     const stepAt = s.planStepAt
@@ -1702,37 +1730,36 @@ export const register: Register = (on, options) => {
       s.plan = planAfter(s.plan, usage.rateLimits, planAt, planSeq)
       const live = usage.context.tokens
       if (s.sid !== sid) return r
-      keepCacheReport(s, usage, cacheSeq, cacheAsOf)
-      // An older turn's read landing after a newer one's must not bring back the smaller context it saw: the guard
-      // stays quiet under 50,000 tokens.
-      if (cacheSeq >= s.ctxKept) {
-        s.ctxKept = cacheSeq
+      // An older turn's read landing after a newer one's must not bring back the report or the smaller context it
+      // saw: the guard stays quiet under 50,000 tokens. Its own write is still scored, at the lifetime its own read named.
+      const newest = newestRead(s, cacheSeq)
+      const turnTtl = cacheReport(usage, cacheAsOf)?.ttlMs ?? ttlOf(s)
+      if (newest) {
+        keepCacheReport(s, usage, cacheAsOf)
         s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
       }
       // After compaction, only the preceding requests can prove a rewrite. Summed usage cannot separate the summary.
-      const writes = s.stepWrites
       const write = writes ? writes.tokens : compacted ? 0 : rewrittenTokens(prev, u.cache_read_input_tokens, written)
       // With no per-request receipts this is a conservative estimate: later reads can hide an earlier rewrite.
       const rewrote = writes ? writes.largest : write
       const full = prev > 20000 && rewrote >= 0.5 * prev
-      if (full || (s.coldWritePending && write > 0)) {
+      if (full || (sentCold && write > 0)) {
         // Priced per request when the steps reported usage; otherwise at the tier of the context the comeback re-sent.
         const price = priceOf(s.lastModel, prev || s.ctx)
-        const usd = writes ? writes.priced ? writes.usd + writes.plainUsd * (ttlOf(s) === SHORT_TTL_MS ? SHORT_WRITE_SHARE : 1) : null : price ? write * paidWriteRate(s, price, u) / 1e6 : null
+        const usd = writes ? writes.priced ? writes.usd + writes.plainUsd * (turnTtl === SHORT_TTL_MS ? SHORT_WRITE_SHARE : 1) : null : price ? write * paidWriteRate(turnTtl, price, u) / 1e6 : null
         s.misses.push({ at: now, tokens: write, usd })
         // With always on, its own window governs renewal, shorter than three hours or not; the guard promised that one.
         // A window that could send no ping is not opened: the report just kept names the lifetime this turn wrote.
-        const wanted = autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs
+        // A turn whose read landed after a newer one's says nothing about the cache now, so it opens none.
+        const wanted = newest && autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs
         const extend = wanted && pingsHold(s)
         if (extend) await startWindow($, s, AUTO_WARM_MS, s.every, offs, s.alwaysGen, sid)
         if (s.sid !== sid) return r
         $.ui.log(`cold write of ${fmtTok(write)} tokens paid (${fmtUsd(usd)}).` +
           (wanted && !extend ? ` Keepwarm was not armed: ${shortLifeText(s)}.` : '') +
           (extend ? pingFloor > 0 ? ` Keepwarm armed for up to ${fmtDuration(AUTO_WARM_MS)}` + (coldUsd(s) == null ? '' : '; pings may stop sooner at the idle spending limit') + '. /keepwarm off to stop.' : ` Keeping the cache warm for ${fmtDuration(AUTO_WARM_MS)} so it is not paid again today; /keepwarm off to stop.` : ''))
-      } else if (s.coldWritePending && write === 0) $.ui.log(noRewriteText(s, now))
+      } else if (sentCold && write === 0) $.ui.log(noRewriteText(s, now))
     }
-    s.coldWritePending = false
-    s.stepWrites = null
     await arm($, s)
     return r
   })
