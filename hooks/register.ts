@@ -163,6 +163,8 @@ export type State = {
   offs: number
   turnOffs: number | null
   inFlight: boolean
+  /** What the ping now out was sent for: its reply counts only while the conversation and the cache clock are still these. */
+  flight: { gen: number; sentAt: number } | null
   stepWrites: StepWrites | null
   endingSid: string
   /** The model already named in the no-price notice, so it is said once per model. */
@@ -543,9 +545,14 @@ function statusText(s: State, now: number): string | undefined {
   if (s.stopped) return `keepwarm stopped: ${s.stopped}`
   if (!s.deadline) return undefined
   const pingText = s.last ? ` · last ping read ${fmtTok(s.last.read)} ${fmtUsd(s.last.usd)}` : ''
+  // Nothing is sent to a cold cache, and a countdown leading the line reads as warming in progress. A ping of this
+  // conversation already out when the hour passes can still come back warm and be followed by another, so that
+  // state promises nothing.
+  const pingOut = s.flight !== null && s.flight.gen === s.gen && s.flight.sentAt === s.lastRequestAt
+  if (isCold(s, now) && !pingOut) return `keepwarm paused · cold now, no pings until the next turn · window ends in ${fmtDuration(s.deadline - now)}${pingText}`
   const nextText = !s.lastRequestAt ? ' · waiting for the first turn'
     : awaitingPrefix(s) ? ' · waiting for the first turn after compaction'
-    : isCold(s, now) ? ` · cold now, first ping ${fmtDuration(s.every)} after the next turn`
+    : isCold(s, now) ? ' · ping sent, waiting for its reply'
     : s.waitForTurn ? ' · nothing to fork yet, first ping after the next turn'
     : s.skipping ? ` · ping skipped, idle budget ${fmtUsd(coldUsd(s) == null ? null : coldUsd(s)! / pingFloor)} reached`
     : s.retries ? ` · API busy, ping retry ${s.retries} of ${MAX_RETRIES}`
@@ -811,9 +818,11 @@ async function ping($: EngineInterface, s: State) {
   const idleGen = s.idleGen
   const sessionUsage = s.sessionUsage
   s.inFlight = true
+  s.flight = { gen, sentAt }
   const sent = await $.model.fork({ prompt: PING_PROMPT }).then(reply => ({ reply }), (err: unknown) => ({ err }))
   const at = await $.clock.now()
   s.inFlight = false
+  s.flight = null
   // Stopping a timer cannot refund an already-sent request. Only a new break or conversation drops its spend.
   if (s.sid === sid && s.sessionUsage === sessionUsage && 'reply' in sent && sent.reply && 'usage' in sent.reply) {
     const u = sent.reply.usage
@@ -1011,7 +1020,7 @@ export function freshState(): State {
     sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
-    waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
+    waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
 }
 

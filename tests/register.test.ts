@@ -1147,13 +1147,13 @@ describe('keepwarm', () => {
     await clock.advance(15 * 24 * HOUR)
     const r = await $.command.run(run('keepwarm', ''))
     expect(r.text).toBe('keepwarm on for 6h00m. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit')
-    expect(w.status.at(-1)).toBe('keepwarm 6h00m left · cold now, first ping 50m after the next turn · 201k tokens · 1h rewrite up to $4.01')
+    expect(w.status.at(-1)).toBe('keepwarm paused · cold now, no pings until the next turn · window ends in 6h00m · 201k tokens · 1h rewrite up to $4.01')
     await clock.advance(1 * MIN)
     expect(w.forks.length).toBe(0)
     await clock.advance(60 * MIN)
     expect(w.forks.length).toBe(0)
     const card = await $.command.run(run('cache-tax', ''))
-    expect(card.text).toMatch(/keepwarm    on, 4h59m left · cold now, first ping 50m after the next turn/)
+    expect(card.text).toMatch(/keepwarm    on, paused · cold now, no pings until the next turn · window ends in 4h59m/)
     await $.turn.complete(turn())
     expect(w.status.at(-1)).toBe('keepwarm 4h59m left · ping in 50m · 201k tokens · 1h rewrite up to $4.01')
     await clock.advance(49 * MIN)
@@ -1173,7 +1173,7 @@ describe('keepwarm', () => {
     // The test kit cannot raise classic.SessionStart, so the cold state comes from the turn above and a second start arms the switch over it.
     store.set('always', true)
     await $.session.start(session)
-    expect(w.status.at(-1)).toBe('keepwarm 6h00m left · cold now, first ping 50m after the next turn · 201k tokens · 1h rewrite up to $4.01')
+    expect(w.status.at(-1)).toBe('keepwarm paused · cold now, no pings until the next turn · window ends in 6h00m · 201k tokens · 1h rewrite up to $4.01')
     await clock.advance(1 * MIN)
     expect(w.forks.length).toBe(0)
     const r = await $.command.run(run('keepwarm', 'always'))
@@ -1706,6 +1706,22 @@ describe('keepwarm input', () => {
     })
   }
 
+  test('a ping still out when the hour passes is not called paused, and its warm reply schedules the next', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let release = () => {}
+    const w = world(on, [warm, warm], { gate: async () => { if (w.forks.length === 1) await new Promise<void>(r => { release = r }) } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '3h every 59m'))
+    await clock.advance(59 * MIN)
+    expect(w.forks.length).toBe(1)
+    await clock.advance(1 * MIN)
+    expect(w.status.at(-1)).toBe('keepwarm 2h00m left · ping sent, waiting for its reply · 201k tokens · 1h rewrite up to $4.01')
+    release()
+    await clock.advance(59 * MIN)
+    expect(w.forks.length).toBe(2)
+  })
+
   test('every 59m pings before the cache goes cold', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, [warm])
@@ -2033,6 +2049,25 @@ describe('stale and late ping results', () => {
     await clock.advance(5 * MIN)
     expect(w.forks.length).toBe(1)
     expect(w.status.at(-1)).toBe('keepwarm 2h05m left · waiting for the first turn after compaction')
+  })
+
+  test('a ping still out for another conversation does not show as sent in a cold one resumed meanwhile', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['always', true]])
+    let sid = 'S1'
+    let release = () => {}
+    const w = world(on, [warm], { store, sid: () => sid, gate: async () => { if (w.forks.length === 1) await new Promise<void>(r => { release = r }) } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    sid = 'S2'
+    await $.classic.SessionStart({ session_id: 'S2', source: 'resume', seconds_since_last_response: 62 * 60, context_tokens: 52000, prompt_cache_likely_expired: true })
+    expect(w.status.at(-1)).toMatch(/^keepwarm paused · cold now, no pings until the next turn · window ends in 6h00m/)
+    release()
+    await settle()
+    expect(w.status.at(-1)).toMatch(/^keepwarm paused · cold now, no pings until the next turn · window ends in 6h00m/)
+    expect(w.forks.length).toBe(1)
   })
 
   test('a 429 that lands after /clear with always on leaves the new window alone', async ($, on) => {
@@ -4424,7 +4459,7 @@ describe('limiting ping spend during an idle break', () => {
     expect(w.status.at(-1)).toBe('keepwarm 4h20m left · ping skipped, idle budget $0.20 reached · last ping read 20k $0.26 · 20k tokens · 1h rewrite up to $0.40')
     // The skip waits for the cold mark, an hour after the last ping, and sends nothing on the way.
     await clock.advance(10 * MIN)
-    expect(w.status.at(-1)).toMatch(/· cold now, first ping 50m after the next turn/)
+    expect(w.status.at(-1)).toMatch(/^keepwarm paused · cold now, no pings until the next turn · window ends in /)
     await clock.advance(3 * HOUR)
     expect(w.forks.length).toBe(1)
     await $.turn.complete(turn())
