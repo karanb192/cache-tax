@@ -63,7 +63,7 @@
           <li><code>/cache-tax guard limits</code>: on a subscription, ask only when your plan is close to a limit. It asks when a plan window Claude Code reports has 15% or less left, when the rewrite is $20 or more, or when the model has no price. Every other cold send goes through with its price shown. Where it cannot tell how much of your plan is left, such as a session you just resumed or one that sat overnight, the $20 ceiling alone decides. Fable and Mythos models are included; <code>/cache-tax guard limits no-fable</code> asks on them instead. Set your own reserve and ceiling with <code>/cache-tax guard limits 20% $30</code>.</li>
           <li><code>/cache-tax guard warn</code>: never ask; show the price and send.</li>
         </ul>
-        <p class="fine-print">The plan figures come from each session’s own last reply. The guard mode is one setting for every session, and an open session picks up a change at its next cold send. Messages nobody typed, such as a background task’s notification, are sent with their price logged, since nobody is there to answer.</p>
+        <p class="fine-print">The plan figures come from each session’s own last reply. A resumed session that cannot tell how old its cache is shows the possible price once and sends, in every mode. The guard mode is one setting for every session, and an open session picks up a change at its next cold send. Messages nobody typed, such as a background task’s notification, are sent with their price logged, since nobody is there to answer.</p>
       </section>
       <section aria-labelledby="proof">
         <h2 id="proof">Recorded in real sessions</h2>

@@ -257,8 +257,9 @@ export function limitsFrom(value: unknown): Limits | null {
 /**
  * Parses the words after `guard limits`: an optional reserve such as 20%, an optional ceiling such as $30 and an optional
  * no-fable, which asks on Fable and Mythos models (fable, the default, judges them like any other), at most one of each.
+ * `current` is the limits setting in force, if any.
  */
-export function parseLimits(words: string[]): Limits | null {
+export function parseLimits(words: string[], current: Limits | null = null): Limits | null {
   let reservePct: number | null = null
   let ceilingUsd: number | null = null
   let fableMythos: boolean | null = null
@@ -270,8 +271,30 @@ export function parseLimits(words: string[]): Limits | null {
     else if ((word === 'fable' || word === 'no-fable') && fableMythos == null) fableMythos = word === 'fable'
     else return null
   }
-  const limits = { reservePct: reservePct ?? DEFAULT_RESERVE_PCT, ceilingUsd: ceilingUsd ?? DEFAULT_CEILING_USD, fableMythos: fableMythos ?? true }
+  // The switch stays as it is until it is named, so changing a threshold cannot bring Fable back in; a command that
+  // names only the switch leaves the thresholds alone. Otherwise a threshold left out goes back to its default.
+  const kept = reservePct == null && ceilingUsd == null && fableMythos != null ? current : null
+  const limits = {
+    reservePct: reservePct ?? kept?.reservePct ?? DEFAULT_RESERVE_PCT,
+    ceilingUsd: ceilingUsd ?? kept?.ceilingUsd ?? DEFAULT_CEILING_USD,
+    fableMythos: fableMythos ?? current?.fableMythos ?? true,
+  }
   return limits.reservePct <= 100 && limits.ceilingUsd > 0 && Number.isFinite(limits.ceilingUsd) ? limits : null
+}
+
+/** One entry of a usage read: its window when it is a well-formed weekly or five-hour one, null when it is one of those and malformed, undefined for any other kind. */
+function windowFrom(w: unknown): PlanWindow | null | undefined {
+  if (!w || typeof w !== 'object') return undefined
+  const { kind, percentUsed, resetsAt } = w as Record<string, unknown>
+  if (kind !== 'seven_day' && kind !== 'five_hour') return undefined
+  const reset = typeof resetsAt === 'string' ? Date.parse(resetsAt) : NaN
+  if (typeof percentUsed !== 'number' || !Number.isFinite(percentUsed) || percentUsed < 0 || percentUsed > 100 || !Number.isFinite(reset)) return null
+  return { kind, percentUsed, resetsAt: reset }
+}
+
+/** Every well-formed weekly or five-hour window of a usage read, whatever else the read holds. */
+export function planWindows(rateLimits: unknown): PlanWindow[] {
+  return Array.isArray(rateLimits) ? (rateLimits as unknown[]).map(windowFrom).filter(w => w != null) : []
 }
 
 /**
@@ -282,13 +305,10 @@ export function parseLimits(words: string[]): Limits | null {
 export function planFrom(rateLimits: unknown, at: number): PlanReading | null {
   if (!Array.isArray(rateLimits) || !(at > 0)) return null
   const windows: PlanWindow[] = []
-  for (const w of rateLimits as unknown[]) {
-    if (!w || typeof w !== 'object') continue
-    const { kind, percentUsed, resetsAt } = w as Record<string, unknown>
-    if (kind !== 'seven_day' && kind !== 'five_hour') continue
-    const reset = typeof resetsAt === 'string' ? Date.parse(resetsAt) : NaN
-    if (typeof percentUsed !== 'number' || !Number.isFinite(percentUsed) || percentUsed < 0 || percentUsed > 100 || !Number.isFinite(reset)) return null
-    windows.push({ kind, percentUsed, resetsAt: reset })
+  for (const entry of rateLimits as unknown[]) {
+    const w = windowFrom(entry)
+    if (w === null) return null
+    if (w) windows.push(w)
   }
   const weekly = windows.filter(w => w.kind === 'seven_day').length
   const fiveHour = windows.length - weekly
@@ -320,8 +340,11 @@ export function limitsVerdict(limits: Limits, plan: PlanReading | null, current:
   // The host keeps the last response's figures, so what it reports now is at least as new as the dated reading: its
   // values decide, and the dated reading bounds their age.
   const held = planFrom(current, 1)?.windows
-  // A window's use only grows until it resets, so figures that show it close are evidence at any age.
-  for (const w of held ?? []) {
+  // A window's use only grows until it resets, so a figure that shows it close is evidence at any age, and on its own:
+  // each well-formed window counts, whatever else the read holds. When the host holds none now (a lookup that failed,
+  // an empty read), the windows this process last read still stand.
+  const seen = planWindows(current)
+  for (const w of seen.length ? seen : plan?.windows ?? []) {
     if (w.resetsAt > now && 100 - w.percentUsed <= limits.reservePct) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} limit is ${w.percentUsed}% used` }
   }
   let unknown = ''
@@ -334,7 +357,7 @@ export function limitsVerdict(limits: Limits, plan: PlanReading | null, current:
     else if (now - plan.at >= maxAge) unknown = `the ${WINDOW_LABEL[w.kind]} reading is ${fmtDuration(now - plan.at)} old`
     if (unknown) break
   }
-  if (unknown || !held) return { allow: true, because: `since it is under your ${fmtUsd(limits.ceilingUsd)} ceiling and ${unknown}` }
+  if (unknown || !held) return { allow: true, because: `since it is under your ${fmtUsd(limits.ceilingUsd)} ceiling and ${unknown}${unseen && `; ${unseen}`}` }
   const text = planText({ at: now, windows: held }, now)
   return { allow: true, because: unseen ? `since the reported plan limits have room (${text}); ${unseen}` : `since your plan limits have room (${text})` }
 }
@@ -992,15 +1015,19 @@ export const register: Register = (on, options) => {
     explicitRefuse = saved === 'refuse' || (limitsRecord && !s.limits)
   }
   // The guard mode is one setting for every session, so a pane reads it again before it decides or shows it: another
-  // pane may have changed it since this one started. A read that fails, or one a command here overtook or has not
-  // finished storing, changes nothing.
-  // Taking it counts as a change, so a read that started earlier and resolves later, the startup read included, is dropped.
-  const adoptFresh = (saved: unknown, guardGen: number) => {
-    if (saved === LOOKUP_FAILED || s.guardGen !== guardGen || s.storeWrites.has(KEY_GUARD)) return
-    s.guardGen++
+  // pane may have changed it since this one started. Reads are numbered as they start and the newest started wins,
+  // so one that resolves late cannot bring back an older mode. A read changes nothing when it failed, when a guard
+  // command here ran after it started, or when that command's write was still on its way at either end of the read.
+  let guardReads = 0
+  let guardTaken = 0
+  const guardRead = () => ({ seq: ++guardReads, gen: s.guardGen, writing: s.storeWrites.has(KEY_GUARD) })
+  const adoptFresh = (saved: unknown, read: { seq: number; gen: number; writing: boolean }) => {
+    if (saved === LOOKUP_FAILED || read.writing || s.storeWrites.has(KEY_GUARD) || s.guardGen !== read.gen || read.seq < guardTaken) return
+    guardTaken = read.seq
     adoptGuard(saved)
     guardLoaded = true
   }
+  const modeKey = () => JSON.stringify([s.guard, explicitRefuse, s.limits])
   const sendHeadless = options.headless === 'send'
   let light = false
   let noColor = false
@@ -1063,9 +1090,8 @@ export const register: Register = (on, options) => {
     await prune($, s, now)
     const saved = await $.store.get(`${KEY_DEADLINE}:${sid}`)
     const savedEvery = await $.store.get(`${KEY_EVERY}:${sid}`)
-    const guardGen = s.guardGen
-    const savedGuard = await $.store.get(KEY_GUARD)
-    if (s.guardGen === guardGen) adoptGuard(savedGuard)
+    const guardStart = guardRead()
+    adoptFresh(await $.store.get(KEY_GUARD), guardStart)
     guardLoaded = true
     const stored = alwaysWindow(await $.store.get(KEY_ALWAYS))
     if (s.commandGen === commandGen && s.windowGen === windowGen && s.sid === sid) {
@@ -1223,7 +1249,7 @@ export const register: Register = (on, options) => {
         return { text: 'the next prompt you send asks as if the cache were cold, priced at this session\'s context; the test scores nothing, though a send into a cache that really is cold is scored as usual' }
       }
       if (words[1] === 'limits') {
-        const limits = parseLimits(words.slice(2))
+        const limits = parseLimits(words.slice(2), s.limits)
         if (!limits) return { text: '/cache-tax guard limits takes an optional reserve, ceiling and no-fable, such as guard limits 20% $30 no-fable (defaults 15% and $20, with Fable and Mythos models included)' }
         s.guardGen++
         s.guard = 0
@@ -1247,8 +1273,8 @@ export const register: Register = (on, options) => {
         : s.guard ? `guard set to ask at ${fmtUsd(s.guard)} or more: a cold send waits for ${SEND_LABEL} or ${KEEP_LABEL}, a cheaper one goes through with its price shown`
         : `guard set to ask: a cold send waits for ${SEND_LABEL} or ${KEEP_LABEL}` }
     }
-    const guardGen = s.guardGen
-    adoptFresh(await Promise.resolve($.store.get(KEY_GUARD)).catch(() => LOOKUP_FAILED), guardGen)
+    const guardStart = guardRead()
+    adoptFresh(await Promise.resolve($.store.get(KEY_GUARD)).catch(() => LOOKUP_FAILED), guardStart)
     return { text: card(s, await $.clock.now()) }
   })
 
@@ -1299,12 +1325,15 @@ export const register: Register = (on, options) => {
     const unattended = UNATTENDED.has(e.origin.kind)
     // Hosts that start a process per turn (claude -p) lose the in-memory ack, so the refusal is also kept in the store.
     // A read that fails proves no refusal, so the prompt is guarded as usual.
-    const guardGen = s.guardGen
+    const guardStart = guardRead()
     const [acked, savedGuard] = unattended ? [undefined, LOOKUP_FAILED] : await Promise.all([
       Promise.resolve($.store.get(ackedKey(s))).catch(() => undefined),
       Promise.resolve($.store.get(KEY_GUARD)).catch(() => LOOKUP_FAILED),
     ])
-    adoptFresh(savedGuard, guardGen)
+    adoptFresh(savedGuard, guardStart)
+    // The reads below are chosen by the mode in force now. A command or another read can change it while they wait, and
+    // a mode that was not the one they were gathered for has no figures to decide on, so that send asks.
+    const mode = modeKey()
     const at = await $.clock.now()
     // The decision's inputs are read last and together, so nothing waits between them and the decision. The model is
     // stale after /model, and the dollar floor decides on its price. Under limits, Claude Code's figures now: a ping or a
@@ -1343,9 +1372,10 @@ export const register: Register = (on, options) => {
     const limits = s.limits
     const optedIn = guardLoaded && headless && sendHeadless && !explicitRefuse && !limits && e.origin.kind === 'sdk' && guard === 0
     const under = guard !== 'warn' && usd != null && usd < guard
-    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, current, usd, s.lastModel, decideAt) : null
+    const changed = modeKey() !== mode
+    const verdict = limits && !unattended && !changed ? limitsVerdict(limits, s.plan, current, usd, s.lastModel, decideAt) : null
     const roomy = verdict?.allow === true
-    if (guard === 'warn' || unattended || under || optedIn || roomy) {
+    if (unattended || (!changed && (guard === 'warn' || under || optedIn || roomy))) {
       const why = optedIn ? ', since Headless prompts is set to send' : unattended ? `, since this ${e.origin.kind} prompt cannot be sent again` : under ? `, since it is under your ${fmtUsd(guard)} floor`
         : verdict?.allow ? `, ${verdict.because}` : ''
       $.ui.log(`${guardText(s, at)} Sending anyway${why}; ${holdNote(s, at, false)}.`)
@@ -1354,7 +1384,7 @@ export const register: Register = (on, options) => {
     }
     // Ask before the turn starts: the button lets this very prompt through, still the user's own.
     const send = sendLabel(s)
-    const asking = verdict && !verdict.allow ? ` Asking because ${verdict.why}.` : ''
+    const asking = changed ? ' Asking because the guard setting changed while this send was being checked.' : verdict && !verdict.allow ? ` Asking because ${verdict.why}.` : ''
     const answer = await ask($, `cache-tax: ${guardText(s, at)}${asking} ${saveText(s, at)} Send it anyway?`, send)
     // A person can take minutes to answer. If /clear or a resume moved the process to another conversation meanwhile, the
     // answer belongs to the old one: nothing is sent, scored or stored under the new id.
