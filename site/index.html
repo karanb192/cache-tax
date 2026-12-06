@@ -60,7 +60,7 @@
         <ul>
           <li><strong>Default:</strong> ask before every cold send of a large context.</li>
           <li><code>/cache-tax guard refuse 5</code>: ask only when the rewrite costs $5 or more, or has no price; cheaper sends show their price and go.</li>
-          <li><code>/cache-tax guard limits</code>: on a subscription, ask only when your plan is close to a limit. A cold send goes through with its price shown while every plan window Claude Code reports has more than 15% left and the rewrite is under $20. It asks when a window is at 85% or more, at $20 or more, and whenever it cannot tell: a Fable or Mythos model (their share of the weekly limit is not visible to mods) or a session with no recent reading. Set your own with <code>/cache-tax guard limits 20% $30</code>.</li>
+          <li><code>/cache-tax guard limits</code>: on a subscription, ask only when your plan is close to a limit. A cold send goes through with its price shown while every plan window Claude Code reports has more than 15% left and the rewrite is under $20. It asks when a window is at 85% or more, at $20 or more, and whenever it cannot tell: a model with no price or a session with no recent reading. Set your own with <code>/cache-tax guard limits 20% $30</code>.</li>
           <li><code>/cache-tax guard warn</code>: never ask; show the price and send.</li>
         </ul>
         <p class="fine-print">Limits mode helps most on a plan without a five-hour window, such as a verified Ultra account, in a session left open: the weekly figure from its last reply counts for six hours. A newly started or resumed session asks until its first reply, and plans with a five-hour window see no fewer questions yet. Messages nobody typed, such as a background task’s notification, are sent with their price logged, since nobody is there to answer.</p>
@@ -95,7 +95,7 @@ claude plugin install cache-tax@claude-code-mods</code></pre>
         <h2>Know what you are paying for.</h2>
         <ul>
           <li>A ping bills reads, writes, uncached input and output. Fork output is uncapped. The displayed dollars are API-equivalent estimates, not additional subscription charges. Quota savings have not been measured.</li>
-          <li>Limits mode reads only the plan figures Claude Code gives mods, as of the last reply: it cannot see use in other sessions or apps since then, which is what the reserve is for. How cache writes count against plan limits is not documented.</li>
+          <li>Limits mode reads only the plan figures Claude Code gives mods, as of the last reply: it cannot see use in other sessions or apps since then, which is what the reserve is for. On a Fable model it goes by the weekly figure alone, because the Fable share of that limit is not reported to mods. How cache writes count against plan limits is not documented.</li>
           <li>Prefix changes can break the cache before its timer expires. A warm read proves that ping hit the cache; it does not guarantee your next message will.</li>
           <li>The mod makes model requests over your session and stores its settings. The <a href="https://github.com/karanb192/cache-tax#what-it-can-reach">README lists its hooks, engine calls and threat model</a>, and the <a href="https://mods.aidojo.si/mods/karanb192--cache-tax--cache-tax/">Claude Code mods catalogue shows the same scan</a>.</li>
         </ul>

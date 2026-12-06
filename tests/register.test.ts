@@ -4831,7 +4831,37 @@ describe('guard limits', () => {
     })
   }
 
-  for (const [model, why] of [['some-new-model', /the rewrite has no price/], ['claude-fable-5-2', /claude-fable-5-2 draws on a Fable share of the weekly limit that mods cannot see/], ['us.anthropic.claude-mythos-5-2-v1:0', /the limit that applies to us\.anthropic\.claude-mythos-5-2-v1:0 is not documented/]] as const) {
+  for (const [model, note] of [['claude-fable-5-2', /weekly 10% used, resets in [^;]+; the Fable share of the weekly limit is not reported to mods\)/], ['us.anthropic.claude-mythos-5-2-v1:0', /weekly 10% used, resets in [^;]+; a separate share for Mythos, if one applies, is not reported to mods\)/]] as const) {
+    test(`with room in the limits, ${model} selected just before the send goes through and names what the figure leaves out`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = OPUS
+      const w = world(on, [], { model: () => current, rateLimits: [weekly(10)] })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard limits'))
+      await $.turn.complete(opusTurn())
+      current = model
+      await clock.advance(70 * MIN)
+      expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+      expect(w.logs.at(-1)).toMatch(/= \$3\.21.* Sending anyway, since your plan limits have room \(/)
+      expect(w.logs.at(-1)).toMatch(note)
+      expect(w.entered).toEqual(['hi'])
+    })
+  }
+
+  test('a Fable model is held to the reserve like any other', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let current = OPUS
+    const w = world(on, [], { model: () => current, rateLimits: [weekly(85)] })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    current = 'claude-fable-5-2'
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the weekly limit is 85% used\./)
+    expect(w.entered).toEqual([])
+  })
+
+  for (const [model, why] of [['some-new-model', /the rewrite has no price/]] as const) {
     test(`with room in the limits, ${model} selected just before the send asks`, async ($, on) => {
       const clock = mock.clock(on, { now: START })
       let current = OPUS
@@ -5027,15 +5057,15 @@ describe('guard limits', () => {
     await $.command.run(run('cache-tax', 'guard limits'))
     await $.turn.complete(opusTurn())
     await clock.advance(70 * MIN)
-    model = 'claude-fable-5-2'
+    model = 'some-new-model'
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Send it again to pay it/)
     model = OPUS
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
     // The resend's request fails before any response, so nothing replaces the refused response's time.
     await $.turn.complete(turn({ reason: 'error', isAborted: false, durationMs: 1000, usage: undefined }))
     await clock.advance(70 * MIN)
-    model = 'claude-fable-5-2'
-    expect((await $.prompt.submit(prompt('later'))).drop).toMatch(/Asking because claude-fable-5-2 draws on a Fable share/)
+    model = 'some-new-model'
+    expect((await $.prompt.submit(prompt('later'))).drop).toMatch(/Asking because the rewrite has no price/)
     expect(asked.length).toBe(2)
     expect(w.entered).toEqual(['hi'])
   })
@@ -5112,9 +5142,9 @@ describe('guard limits', () => {
       const pending = $.prompt.submit(prompt('hi'))
       await hold.waiting
       if (change === 'usage') limits = [weekly(91)]
-      else model = 'claude-fable-5-2'
+      else model = 'some-new-model'
       hold.release()
-      expect((await pending).drop).toMatch(change === 'usage' ? /Asking because the weekly limit is 91% used/ : /Asking because claude-fable-5-2 draws on a Fable share/)
+      expect((await pending).drop).toMatch(change === 'usage' ? /Asking because the weekly limit is 91% used/ : /Asking because the rewrite has no price/)
       expect(w.entered).toEqual([])
     })
   }

@@ -302,9 +302,6 @@ export type LimitsVerdict = { allow: true; note: string } | { allow: false; why:
 export function limitsVerdict(limits: Limits, plan: PlanReading | null, current: unknown, usd: number | null, model: string | null, now: number): LimitsVerdict {
   const family = familyOf(model)
   if (!model) return { allow: false, why: 'the model is not known' }
-  // Fable models draw on their own share of the weekly limit, which mods cannot read.
-  if (family.startsWith('fable')) return { allow: false, why: `${model} draws on a Fable share of the weekly limit that mods cannot see` }
-  if (family.startsWith('mythos')) return { allow: false, why: `the limit that applies to ${model} is not documented` }
   if (usd == null) return { allow: false, why: 'the rewrite has no price' }
   if (usd >= limits.ceilingUsd) return { allow: false, why: `the rewrite reaches your ${fmtUsd(limits.ceilingUsd)} ceiling` }
   if (!plan) return { allow: false, why: 'this process has no plan-limit reading yet' }
@@ -319,7 +316,11 @@ export function limitsVerdict(limits: Limits, plan: PlanReading | null, current:
     if (now - plan.at >= maxAge) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} reading is ${fmtDuration(now - plan.at)} old` }
     if (100 - w.percentUsed <= limits.reservePct) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} limit is ${w.percentUsed}% used` }
   }
-  return { allow: true, note: planText(live, now) }
+  // Fable draws on its own share of the weekly limit, which Claude Code does not report to mods. Asking on every
+  // Fable send made the mode useless there, so the weekly figure decides and the note names what it leaves out.
+  const unseen = family.startsWith('fable') ? '; the Fable share of the weekly limit is not reported to mods'
+    : family.startsWith('mythos') ? '; a separate share for Mythos, if one applies, is not reported to mods' : ''
+  return { allow: true, note: planText(live, now) + unseen }
 }
 
 function guardLine(s: State, now: number): string {
@@ -1203,7 +1204,7 @@ export const register: Register = (on, options) => {
         explicitRefuse = false
         await persist($, s, KEY_GUARD, { mode: 'limits', reservePercent: limits.reservePct, ceilingUsd: limits.ceilingUsd })
         return { text: `guard set to limits: a cold send goes through with its price shown while every plan window has more than ${limits.reservePct}% left and the rewrite is under ${fmtUsd(limits.ceilingUsd)}; ` +
-          `otherwise, or when this process has no recent plan-limit reading or the model is Fable or Mythos, it waits for ${SEND_LABEL} or ${KEEP_LABEL}` }
+          `otherwise, or when this process has no recent plan-limit reading, it waits for ${SEND_LABEL} or ${KEEP_LABEL}` }
       }
       const floor = words[1] === 'refuse' && words[2] ? Number(words[2].replace(/^\$/, '')) : 0
       const valid = words[1] === 'warn' ? !words[2] : words[1] === 'refuse' && words.length <= 3 && (!words[2] || (floor > 0 && Number.isFinite(floor)))
