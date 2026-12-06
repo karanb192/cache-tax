@@ -90,10 +90,12 @@ type Miss = { at: number; tokens: number; usd: number | null }
 /** warn, or refuse once when the cold-write estimate is at least this many dollars; 0 refuses any. */
 type GuardMode = 'warn' | number
 /** `/cache-tax guard limits`: ask only when a plan window has the reserve or less left, or the rewrite reaches the ceiling. */
-export type Limits = { reservePct: number; ceilingUsd: number }
-type PlanWindow = { kind: 'seven_day' | 'five_hour'; percentUsed: number; resetsAt: number }
-/** The plan windows the last main response of this process reported, and when that response arrived. */
-export type PlanReading = { at: number; windows: PlanWindow[] }
+export type Limits = { reservePct: number; ceilingUsd: number; fableMythos: boolean }
+/**
+ * One plan-limit figure a usage read reported: dated by the request behind it (0 when it has no date) and numbered by
+ * when its read began, so a read that finishes late cannot displace a newer one.
+ */
+export type PlanWindow = { kind: 'seven_day' | 'five_hour'; percentUsed: number; resetsAt: number; at: number; seq: number }
 /** Where the state shows: the band above the prompt or the status entry. There is no hidden mode: pings cost tokens, so the screen always says when they run. */
 export type Display = 'band' | 'status'
 
@@ -129,8 +131,9 @@ export type State = {
   limits: Limits | null
   /** Bumped by every guard command, so a startup read that resolves late cannot undo a newer setting. */
   guardGen: number
-  plan: PlanReading | null
-  /** Bumped before each usage read at turn.complete, so a read that finishes late cannot replace a newer one. */
+  /** Every plan-limit figure read and not yet displaced by a newer one (see planAfter). */
+  plan: PlanWindow[]
+  /** Bumped as each usage read begins, at turn.complete and at a cold send; a window's figure carries the number of its read. */
   planSeq: number
   /** When the last main request that reported usage this turn was sent: no later than its response, so a reading dated by it never looks younger than it is. */
   planStepAt: number
@@ -248,85 +251,140 @@ export function limitsFrom(value: unknown): Limits | null {
   const ceiling = v.ceilingUsd
   if (typeof reserve !== 'number' || !Number.isInteger(reserve) || reserve < 0 || reserve > 100) return null
   if (typeof ceiling !== 'number' || !Number.isFinite(ceiling) || ceiling <= 0) return null
-  return { reservePct: reserve, ceilingUsd: ceiling }
+  // A record written before the switch existed has no such field and includes these models.
+  const fableMythos = v.fableAndMythos ?? true
+  if (typeof fableMythos !== 'boolean') return null
+  return { reservePct: reserve, ceilingUsd: ceiling, fableMythos }
 }
 
-/** Parses the words after `guard limits`: an optional reserve such as 20% and an optional ceiling such as $30, at most one of each. */
+/**
+ * Parses the words after `guard limits`: an optional reserve such as 20%, an optional ceiling such as $30 and an optional
+ * no-fable, which asks on Fable and Mythos models (fable, the default, judges them like any other), at most one of each.
+ * Whatever is left out takes its default.
+ */
 export function parseLimits(words: string[]): Limits | null {
   let reservePct: number | null = null
   let ceilingUsd: number | null = null
+  let fableMythos: boolean | null = null
   for (const word of words) {
     const pct = /^(\d{1,3})%$/.exec(word)
     const usd = /^\$(\d+(?:\.\d+)?)$/.exec(word)
     if (pct && reservePct == null) reservePct = Number(pct[1])
     else if (usd && ceilingUsd == null) ceilingUsd = Number(usd[1])
+    else if ((word === 'fable' || word === 'no-fable') && fableMythos == null) fableMythos = word === 'fable'
     else return null
   }
-  const limits = { reservePct: reservePct ?? DEFAULT_RESERVE_PCT, ceilingUsd: ceilingUsd ?? DEFAULT_CEILING_USD }
+  // Every command sets all three, so it never depends on a setting another pane may have changed since this one read it.
+  const limits = { reservePct: reservePct ?? DEFAULT_RESERVE_PCT, ceilingUsd: ceilingUsd ?? DEFAULT_CEILING_USD, fableMythos: fableMythos ?? true }
   return limits.reservePct <= 100 && limits.ceilingUsd > 0 && Number.isFinite(limits.ceilingUsd) ? limits : null
 }
 
+/** One entry of a usage read: its window when it is a well-formed weekly or five-hour one, undefined otherwise. */
+function windowFrom(w: unknown, at: number, seq: number): PlanWindow | undefined {
+  if (!w || typeof w !== 'object') return undefined
+  const { kind, percentUsed, resetsAt } = w as Record<string, unknown>
+  if (kind !== 'seven_day' && kind !== 'five_hour') return undefined
+  const reset = typeof resetsAt === 'string' ? Date.parse(resetsAt) : NaN
+  // A figure over 100 is a window used past its limit, not a malformed one.
+  if (typeof percentUsed !== 'number' || !Number.isFinite(percentUsed) || percentUsed < 0 || !Number.isFinite(reset)) return undefined
+  return { kind, percentUsed, resetsAt: reset, at, seq }
+}
+
 /**
- * The weekly and five-hour windows of a usage read, dated by the response that carried them. Other kinds (the overage
- * spend limit, gateway windows) are left out. A malformed entry of either kind, a missing or second weekly window, or a
- * second five-hour window makes the whole reading unusable.
+ * The plan-limit figures held after a usage read. Nothing is chosen here: every well-formed weekly or five-hour entry
+ * of the read is added, and a figure already held goes only when a read that began later reports the same kind with a
+ * reset time at least as late, which covers every moment the older figure could speak for. So a read that fails,
+ * reports nothing, leaves a kind out, carries a malformed entry or reports a window that has ended takes no running
+ * figure away, in whatever order entries or reads arrive. Which figures still run is asked at the send, with its clock.
+ * Other kinds (the overage spend limit, gateway windows) are left out.
+ *
+ * Claude Code holds the last response's figures, so a read is at least as new as the newest date held here: its
+ * figures are dated `at` or that date, whichever is later.
  */
-export function planFrom(rateLimits: unknown, at: number): PlanReading | null {
-  if (!Array.isArray(rateLimits) || !(at > 0)) return null
-  const windows: PlanWindow[] = []
-  for (const w of rateLimits as unknown[]) {
-    if (!w || typeof w !== 'object') continue
-    const { kind, percentUsed, resetsAt } = w as Record<string, unknown>
-    if (kind !== 'seven_day' && kind !== 'five_hour') continue
-    const reset = typeof resetsAt === 'string' ? Date.parse(resetsAt) : NaN
-    if (typeof percentUsed !== 'number' || !Number.isFinite(percentUsed) || percentUsed < 0 || percentUsed > 100 || !Number.isFinite(reset)) return null
-    windows.push({ kind, percentUsed, resetsAt: reset })
-  }
-  const weekly = windows.filter(w => w.kind === 'seven_day').length
-  const fiveHour = windows.length - weekly
-  return weekly === 1 && fiveHour <= 1 ? { at, windows } : null
+export function planAfter(held: PlanWindow[], rateLimits: unknown, at: number, seq: number): PlanWindow[] {
+  const date = Math.max(at, ...held.map(w => w.at))
+  const read = Array.isArray(rateLimits) ? (rateLimits as unknown[]).map(w => windowFrom(w, date, seq)).filter(w => w != null) : []
+  const all = [...held, ...read]
+  return all.filter(w => !all.some(newer => newer.kind === w.kind && newer.seq > w.seq && newer.resetsAt >= w.resetsAt))
+}
+
+/**
+ * The latest report of each kind, for printing and for judging whether there is room: the figures of the read that
+ * began last, and of those the highest whose window still runs at `now`, or else the one that reset last.
+ */
+export function planNow(plan: PlanWindow[], now: number): PlanWindow[] {
+  return (['seven_day', 'five_hour'] as const).flatMap(kind => {
+    const ofKind = plan.filter(w => w.kind === kind)
+    const latest = ofKind.filter(w => w.seq === Math.max(...ofKind.map(x => x.seq)))
+    return latest.filter(w => w.resetsAt > now).sort((a, b) => b.percentUsed - a.percentUsed)[0] ?? latest.sort((a, b) => b.resetsAt - a.resetsAt)[0] ?? []
+  })
 }
 
 const WINDOW_LABEL = { seven_day: 'weekly', five_hour: '5h' } as const
 
-export function planText(plan: PlanReading, now: number): string {
-  return plan.windows.map(w => `${WINDOW_LABEL[w.kind]} ${w.percentUsed}% used, ${w.resetsAt > now ? `resets in ${fmtDuration(w.resetsAt - now)}` : 'reset since'}`).join('; ')
+/** The held figure that makes limits ask at `now`: the highest whose window still runs with the reserve or less left. */
+function closeFigure(plan: PlanWindow[], reservePct: number, now: number): PlanWindow | undefined {
+  return plan.filter(w => w.resetsAt > now && 100 - w.percentUsed <= reservePct).sort((a, b) => b.percentUsed - a.percentUsed)[0]
 }
 
-export type LimitsVerdict = { allow: true; note: string } | { allow: false; why: string }
+/** Says that a figure older than the one shown is what asks, so the card and the question never seem to disagree. */
+function earlierText(close: PlanWindow, shown: PlanWindow[], now: number): string {
+  const latest = shown.find(w => w.kind === close.kind)
+  const label = WINDOW_LABEL[close.kind]
+  const first = !latest ? '' : latest.resetsAt > now ? `the latest ${label} reading is ${latest.percentUsed}% used, but ` : `the latest ${label} reading, ${latest.percentUsed}% used, was for a window that has since reset, but `
+  return `${first}an earlier ${label} reading of ${close.percentUsed}% still counts until its window resets`
+}
+
+export function planText(windows: PlanWindow[], now: number): string {
+  return windows.map(w => `${WINDOW_LABEL[w.kind]} ${w.percentUsed}% used, ${w.resetsAt > now ? `resets in ${fmtDuration(w.resetsAt - now)}` : 'reset since'}`).join('; ')
+}
+
+export type LimitsVerdict = { allow: true; because: string } | { allow: false; why: string }
 
 /**
- * Whether `guard limits` lets a cold send through without asking. It allows only when every reported window has more than
- * the reserve left, the reading is recent and the price is known and under the ceiling; anything it cannot tell asks.
+ * Whether `guard limits` lets a cold send through without asking. It asks on evidence: a rewrite with no price or at
+ * the ceiling, or a window with the reserve or less left. Where it cannot tell (no weekly figure, one too old to show
+ * room, a window that has reset) the ceiling alone decides, and the line it logs says so.
  */
-export function limitsVerdict(limits: Limits, plan: PlanReading | null, current: unknown, usd: number | null, model: string | null, now: number): LimitsVerdict {
+export function limitsVerdict(limits: Limits, plan: PlanWindow[], usd: number | null, model: string | null, now: number): LimitsVerdict {
   const family = familyOf(model)
   if (!model) return { allow: false, why: 'the model is not known' }
-  // Fable models draw on their own share of the weekly limit, which mods cannot read.
-  if (family.startsWith('fable')) return { allow: false, why: `${model} draws on a Fable share of the weekly limit that mods cannot see` }
-  if (family.startsWith('mythos')) return { allow: false, why: `the limit that applies to ${model} is not documented` }
   if (usd == null) return { allow: false, why: 'the rewrite has no price' }
   if (usd >= limits.ceilingUsd) return { allow: false, why: `the rewrite reaches your ${fmtUsd(limits.ceilingUsd)} ceiling` }
-  if (!plan) return { allow: false, why: 'this process has no plan-limit reading yet' }
-  if (plan.at > now) return { allow: false, why: 'the plan-limit reading is dated in the future' }
-  // The host keeps the last response's figures, so what it reports now is at least as new as the dated reading, and no
-  // older than that reading's date: its values decide, and the dated reading bounds its age.
-  const live = planFrom(current, plan.at)
-  if (!live) return { allow: false, why: 'Claude Code reports no usable plan-limit figures now' }
-  for (const w of live.windows) {
-    if (w.resetsAt <= now) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} window has reset since the last reading` }
+  // Fable draws on its own share of the weekly limit, which Claude Code does not report to mods.
+  const unseen = family.startsWith('fable') ? 'the Fable share of the weekly limit is not reported to mods'
+    : family.startsWith('mythos') ? 'which share of the weekly limit Mythos draws on is not documented' : ''
+  if (unseen && !limits.fableMythos) return { allow: false, why: 'guard limits is set to ask on Fable and Mythos models' }
+  // A figure that shows a window close is evidence at any age until that window resets, and any one held is enough:
+  // no figure is picked over another, so neither the order of a response's entries nor of the reads matters.
+  const windows = planNow(plan, now)
+  const close = closeFigure(plan, limits.reservePct, now)
+  if (close) return { allow: false, why: windows.includes(close) ? `the ${WINDOW_LABEL[close.kind]} limit is ${close.percentUsed}% used` : earlierText(close, windows, now) }
+  let unknown = windows.some(w => w.kind === 'seven_day') ? '' : windows.length ? 'Claude Code reports no weekly figure' : 'this process has no plan-limit reading yet'
+  for (const w of unknown ? [] : windows) {
     const maxAge = w.kind === 'seven_day' ? WEEKLY_READING_MS : FIVE_HOUR_READING_MS
-    if (now - plan.at >= maxAge) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} reading is ${fmtDuration(now - plan.at)} old` }
-    if (100 - w.percentUsed <= limits.reservePct) return { allow: false, why: `the ${WINDOW_LABEL[w.kind]} limit is ${w.percentUsed}% used` }
+    if (w.resetsAt <= now) unknown = `the ${WINDOW_LABEL[w.kind]} window has reset since the last reading`
+    else if (!w.at) unknown = 'this process has no plan-limit reading yet'
+    else if (w.at > now) unknown = 'the plan-limit reading is dated in the future'
+    else if (now - w.at >= maxAge) unknown = `the ${WINDOW_LABEL[w.kind]} reading is ${fmtDuration(now - w.at)} old`
+    if (unknown) break
   }
-  return { allow: true, note: planText(live, now) }
+  if (unknown) return { allow: true, because: `since it is under your ${fmtUsd(limits.ceilingUsd)} ceiling and ${unknown}${unseen && `; ${unseen}`}` }
+  const text = planText(windows, now)
+  return { allow: true, because: unseen ? `since the reported plan limits have room (${text}); ${unseen}` : `since your plan limits have room (${text})` }
+}
+
+function earlierNote(plan: PlanWindow[], reservePct: number, now: number): string {
+  const close = closeFigure(plan, reservePct, now)
+  const shown = planNow(plan, now)
+  return close && !shown.includes(close) ? `; ${earlierText(close, [], now)}` : ''
 }
 
 function guardLine(s: State, now: number): string {
   if (s.limits) {
-    const { reservePct, ceilingUsd } = s.limits
-    return `limits: ask when a plan window has ${reservePct}% or less left or the rewrite is ${fmtUsd(ceilingUsd)} or more; ` +
-      (s.plan ? planText(s.plan, now) : 'no plan-limit reading yet, so it asks')
+    const { reservePct, ceilingUsd, fableMythos } = s.limits
+    return `limits: ask when a plan window has ${reservePct}% or less left or the rewrite is ${fmtUsd(ceilingUsd)} or more${fableMythos ? '' : ', and on Fable and Mythos models'}; ` +
+      (s.plan.length ? planText(planNow(s.plan, now), now) + earlierNote(s.plan, reservePct, now) : 'no plan-limit reading yet, so the ceiling alone decides')
   }
   return s.guard === 'warn' ? 'warn only (/cache-tax guard refuse to be asked first)'
     : s.guard ? `ask first at ${fmtUsd(s.guard)} or more, warn below (/cache-tax guard refuse to ask at any price)`
@@ -417,9 +475,8 @@ export function resetForClear(s: State) {
   s.resumedAt = 0
   s.transcript = 0
   s.ackedAt = 0
-  // A new conversation dates its own reading from its own first response.
-  s.plan = null
-  s.planSeq++
+  // The plan figures are the account's, not the conversation's, so they stay; a step of the old conversation does not
+  // date the new one's reading.
   s.planStepAt = 0
   s.coldWritePending = false
   s.misses = []
@@ -508,7 +565,7 @@ export function statusOf(s: State, now: number): CacheTaxStatus {
     autoWarm,
     guard: s.guard === 'warn' ? 'warn' : 'refuse',
     guardFloorUsd: s.guard === 'warn' || !s.guard ? null : s.guard,
-    guardLimits: s.limits ? { reservePercent: s.limits.reservePct, ceilingUsd: s.limits.ceilingUsd } : null,
+    guardLimits: s.limits ? { reservePercent: s.limits.reservePct, ceilingUsd: s.limits.ceilingUsd, fableAndMythos: s.limits.fableMythos } : null,
     cold: known ? isCold(s, now) : null,
     stopped: s.stopped,
     coldWrites: s.misses.length,
@@ -953,7 +1010,7 @@ export function freshState(): State {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
-    resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: null, planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
+    resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
 }
@@ -966,6 +1023,27 @@ export const register: Register = (on, options) => {
   let headless = false
   let explicitRefuse = false
   let guardLoaded = false
+  // A number is refuse with a dollar floor; a release before 2.4.0 reads it as plain refuse, and one before limits
+  // reads a limits record as the default guard. A limits record that does not parse asks, as an explicit refuse does.
+  const adoptGuard = (saved: unknown) => {
+    const limitsRecord = Boolean(saved) && typeof saved === 'object'
+    s.limits = limitsFrom(saved)
+    s.guard = saved === 'warn' ? 'warn' : typeof saved === 'number' && saved > 0 ? saved : 0
+    explicitRefuse = saved === 'refuse' || (limitsRecord && !s.limits)
+  }
+  // The guard mode is one setting for every session, so a pane reads it again before it decides or shows it: another
+  // pane may have changed it since this one started. Reads are numbered as they start and the newest started wins,
+  // so one that resolves late cannot bring back an older mode. A read changes nothing when it failed, when a guard
+  // command here ran after it started, or when that command's write was still on its way at either end of the read.
+  let guardReads = 0
+  let guardTaken = 0
+  const guardRead = () => ({ seq: ++guardReads, gen: s.guardGen, writing: s.storeWrites.has(KEY_GUARD) })
+  const adoptFresh = (saved: unknown, read: { seq: number; gen: number; writing: boolean }) => {
+    if (saved === LOOKUP_FAILED || read.writing || s.storeWrites.has(KEY_GUARD) || s.guardGen !== read.gen || read.seq < guardTaken) return
+    guardTaken = read.seq
+    adoptGuard(saved)
+    guardLoaded = true
+  }
   const sendHeadless = options.headless === 'send'
   let light = false
   let noColor = false
@@ -1028,16 +1106,8 @@ export const register: Register = (on, options) => {
     await prune($, s, now)
     const saved = await $.store.get(`${KEY_DEADLINE}:${sid}`)
     const savedEvery = await $.store.get(`${KEY_EVERY}:${sid}`)
-    const guardGen = s.guardGen
-    const savedGuard = await $.store.get(KEY_GUARD)
-    if (s.guardGen === guardGen) {
-      // A number is refuse with a dollar floor; a release before 2.4.0 reads it as plain refuse, and one before limits
-      // reads a limits record as the default guard. A limits record that does not parse asks, as an explicit refuse does.
-      const limitsRecord = Boolean(savedGuard) && typeof savedGuard === 'object'
-      s.limits = limitsFrom(savedGuard)
-      s.guard = savedGuard === 'warn' ? 'warn' : typeof savedGuard === 'number' && savedGuard > 0 ? savedGuard : 0
-      explicitRefuse = savedGuard === 'refuse' || (limitsRecord && !s.limits)
-    }
+    const guardStart = guardRead()
+    adoptFresh(await $.store.get(KEY_GUARD), guardStart)
     guardLoaded = true
     const stored = alwaysWindow(await $.store.get(KEY_ALWAYS))
     if (s.commandGen === commandGen && s.windowGen === windowGen && s.sid === sid) {
@@ -1057,7 +1127,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: 'cache-tax',
       description: 'Prompt cache state, cold price and this session\'s cold writes; guard default|warn|refuse|limits|test (cache-tax, the Mod)',
-      argumentHint: '[status | guard default | guard warn | guard refuse [dollars] | guard limits [15%] [$20] | guard test]',
+      argumentHint: '[status | guard default | guard warn | guard refuse [dollars] | guard limits [15%] [$20] [no-fable] | guard test]',
       immediate: true,
     })
     // The hook form of cache-tax ships a /cache-tax:status skill; both installed means two guards.
@@ -1196,14 +1266,16 @@ export const register: Register = (on, options) => {
       }
       if (words[1] === 'limits') {
         const limits = parseLimits(words.slice(2))
-        if (!limits) return { text: '/cache-tax guard limits takes an optional reserve and ceiling, such as guard limits 20% $30 (defaults 15% and $20)' }
+        if (!limits) return { text: '/cache-tax guard limits takes an optional reserve, ceiling and no-fable, such as guard limits 20% $30 no-fable; whatever is left out takes its default (15%, $20, Fable and Mythos models included)' }
         s.guardGen++
         s.guard = 0
         s.limits = limits
         explicitRefuse = false
-        await persist($, s, KEY_GUARD, { mode: 'limits', reservePercent: limits.reservePct, ceilingUsd: limits.ceilingUsd })
-        return { text: `guard set to limits: a cold send goes through with its price shown while every plan window has more than ${limits.reservePct}% left and the rewrite is under ${fmtUsd(limits.ceilingUsd)}; ` +
-          `otherwise, or when this process has no recent plan-limit reading or the model is Fable or Mythos, it waits for ${SEND_LABEL} or ${KEEP_LABEL}` }
+        await persist($, s, KEY_GUARD, { mode: 'limits', reservePercent: limits.reservePct, ceilingUsd: limits.ceilingUsd, fableAndMythos: limits.fableMythos })
+        return { text: `guard set to limits: a cold send waits for ${SEND_LABEL} or ${KEEP_LABEL} when a reported plan window has ${limits.reservePct}% or less left or the rewrite is ${fmtUsd(limits.ceilingUsd)} or more; ` +
+          `otherwise it goes through with its price shown, on the ceiling alone when there is no recent plan-limit reading. ` +
+          (limits.fableMythos ? 'Fable and Mythos models are judged the same way, though their share of the weekly limit is not reported to mods; add no-fable to ask on them instead'
+            : 'Fable and Mythos models always ask') + '. Each guard limits command sets all three, so name the ones you want to keep' }
       }
       const floor = words[1] === 'refuse' && words[2] ? Number(words[2].replace(/^\$/, '')) : 0
       const valid = words[1] === 'warn' ? !words[2] : words[1] === 'refuse' && words.length <= 3 && (!words[2] || (floor > 0 && Number.isFinite(floor)))
@@ -1217,7 +1289,9 @@ export const register: Register = (on, options) => {
         : s.guard ? `guard set to ask at ${fmtUsd(s.guard)} or more: a cold send waits for ${SEND_LABEL} or ${KEEP_LABEL}, a cheaper one goes through with its price shown`
         : `guard set to ask: a cold send waits for ${SEND_LABEL} or ${KEEP_LABEL}` }
     }
-    return { text: card(s, now) }
+    const guardStart = guardRead()
+    adoptFresh(await Promise.resolve($.store.get(KEY_GUARD)).catch(() => LOOKUP_FAILED), guardStart)
+    return { text: card(s, await $.clock.now()) }
   })
 
   // The message that pays. Only its first character is read.
@@ -1267,17 +1341,25 @@ export const register: Register = (on, options) => {
     const unattended = UNATTENDED.has(e.origin.kind)
     // Hosts that start a process per turn (claude -p) lose the in-memory ack, so the refusal is also kept in the store.
     // A read that fails proves no refusal, so the prompt is guarded as usual.
-    const acked = unattended ? undefined : await Promise.resolve($.store.get(ackedKey(s))).catch(() => undefined)
-    const at = await $.clock.now()
-    // The decision's inputs are read last and together, so nothing waits between them and the decision. The model is
-    // stale after /model, and the dollar floor decides on its price. Under limits, Claude Code's figures now: a ping or a
-    // subagent may have brought newer ones since the turn.
-    const [model, current] = await Promise.all([
-      Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED),
-      s.limits && !unattended ? Promise.resolve($.session.usage()).then(u => u.rateLimits, () => null) : null,
+    const guardStart = guardRead()
+    const [acked, savedGuard] = unattended ? [undefined, LOOKUP_FAILED] : await Promise.all([
+      Promise.resolve($.store.get(ackedKey(s))).catch(() => undefined),
+      Promise.resolve($.store.get(KEY_GUARD)).catch(() => LOOKUP_FAILED),
     ])
-    // Limits judges how old its reading is, so it reads the clock again after the lookups; the floor keeps the model last.
-    const decideAt = s.limits && !unattended ? await $.clock.now() : at
+    adoptFresh(savedGuard, guardStart)
+    const at = await $.clock.now()
+    // The guard mode can change while these reads wait, by a command here or a read of the stored one, so they do not
+    // depend on it: whichever mode is in force when they return has what it decides on. Claude Code's plan figures now,
+    // since a ping or a subagent may have brought newer ones than the turn's, then the model, which is stale after
+    // /model and prices the rewrite, so it is read last and nothing waits between it and the decision.
+    if (!unattended) {
+      // Kept the moment the read returns and whatever becomes of this prompt, so another prompt deciding meanwhile, or
+      // this one declined and tried again, has what it saw. The read carries no date of its own.
+      const planSeq = ++s.planSeq
+      const current = await Promise.resolve($.session.usage()).then(u => u.rateLimits, () => null)
+      s.plan = planAfter(s.plan, current, 0, planSeq)
+    }
+    const model = await Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED)
     // Nothing below waits before the prompt is sent or the question opens, so it decides on what was just read; a prompt
     // whose conversation changed during the reads gets none of it.
     if (s.sid !== submitSid) return { drop: MOVED_TEXT }
@@ -1306,11 +1388,11 @@ export const register: Register = (on, options) => {
     const limits = s.limits
     const optedIn = guardLoaded && headless && sendHeadless && !explicitRefuse && !limits && e.origin.kind === 'sdk' && guard === 0
     const under = guard !== 'warn' && usd != null && usd < guard
-    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, current, usd, s.lastModel, decideAt) : null
+    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, usd, s.lastModel, at) : null
     const roomy = verdict?.allow === true
     if (guard === 'warn' || unattended || under || optedIn || roomy) {
       const why = optedIn ? ', since Headless prompts is set to send' : unattended ? `, since this ${e.origin.kind} prompt cannot be sent again` : under ? `, since it is under your ${fmtUsd(guard)} floor`
-        : verdict?.allow ? `, since your plan limits have room (${verdict.note})` : ''
+        : verdict?.allow ? `, ${verdict.because}` : ''
       $.ui.log(`${guardText(s, at)} Sending anyway${why}; ${holdNote(s, at, false)}.`)
       s.coldWritePending = true
       return next(e)
@@ -1389,9 +1471,8 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const sid = s.sid
     const sessionUsage = s.sessionUsage
-    // Numbered as the turn arrives, before any wait, so completions keep their order. Dated by the last main request that
-    // reported usage, taken now before a later turn's step replaces it; without one, by the turn's start.
-    const planSeq = e.agentId ? 0 : ++s.planSeq
+    // The plan figures are dated by the last main request that reported usage, taken now before a later turn's step
+    // replaces it; without one, by the turn's start.
     const stepAt = s.planStepAt
     if (!e.agentId) s.planStepAt = 0
     const r = await next(e)
@@ -1456,11 +1537,13 @@ export const register: Register = (on, options) => {
       // is only the fallback for a host that reports no tokens.
       const written = u.cache_creation_input_tokens
       const planAt = stepAt || now - e.durationMs
+      // A read is numbered as it begins, since that is when Claude Code's figures are taken, and its figures are kept
+      // the moment it returns: they are the account's, so a conversation that changed meanwhile still keeps them.
+      const planSeq = ++s.planSeq
       const usage = await $.session.usage()
+      s.plan = planAfter(s.plan, usage.rateLimits, planAt, planSeq)
       const live = usage.context.tokens
       if (s.sid !== sid) return r
-      // A response that reports no usable weekly window clears the old reading.
-      if (planSeq === s.planSeq) s.plan = planFrom(usage.rateLimits, planAt)
       s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
       // After compaction, only the preceding requests can prove a rewrite. Summed usage cannot separate the summary.
       const writes = s.stepWrites
