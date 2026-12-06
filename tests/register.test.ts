@@ -4973,7 +4973,7 @@ describe('guard limits', () => {
     })
   }
 
-  test('no reading, a reading over six hours old and a window that has reset leave the ceiling to decide; a newer empty read takes no figure away', async ($, on) => {
+  test('no reading and a reading over six hours old leave the ceiling to decide; a newer empty read takes no figure away', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     let limits: SessionRateLimit[] = []
     const w = world(on, [], { model: OPUS, rateLimits: () => limits })
@@ -4988,19 +4988,14 @@ describe('guard limits', () => {
     await clock.advance(6 * HOUR)
     expect((await $.prompt.submit(prompt('b'))).drop).toBe(undefined)
     expect(w.logs.at(-1)).toMatch(/under your \$20\.00 ceiling and the weekly reading is 6h00m old;/)
-    limits = [weekly(10, 7 * HOUR + 40 * MIN)]
-    await $.turn.complete(opusTurn())
-    await clock.advance(70 * MIN)
-    expect((await $.prompt.submit(prompt('c'))).drop).toBe(undefined)
-    expect(w.logs.at(-1)).toMatch(/under your \$20\.00 ceiling and the weekly window has reset since the last reading;/)
     limits = [weekly(10)]
     await $.turn.complete(opusTurn())
     limits = []
     await $.turn.complete(opusTurn())
     await clock.advance(70 * MIN)
-    expect((await $.prompt.submit(prompt('d'))).drop).toBe(undefined)
+    expect((await $.prompt.submit(prompt('c'))).drop).toBe(undefined)
     expect(w.logs.at(-1)).toMatch(/since your plan limits have room \(weekly 10% used, /)
-    expect(w.entered).toEqual(['a', 'b', 'c', 'd'])
+    expect(w.entered).toEqual(['a', 'b', 'c'])
   })
 
   test('/clear keeps the plan figures, which are the account\'s and not the conversation\'s', async ($, on) => {
@@ -5594,15 +5589,14 @@ describe('guard limits', () => {
     })
   }
 
-  test('/clear while a finished turn waits on the store does not leave its plan figures unread', async ($, on) => {
+  test('a reset that passes while a finished turn waits on the store does not let the ended window stand in', async ($, on) => {
     const clock = mock.clock(on, { now: START })
-    let limits: SessionRateLimit[] = [weekly(95)]
-    let sid = 'S1'
+    let limits: SessionRateLimit[] = []
     let hold = false
     let release = () => {}
     let opened = () => {}
     const waiting = new Promise<void>(resolve => { opened = resolve })
-    const w = world(on, [], { model: OPUS, sid: () => sid, store: new Map(), rateLimits: () => limits, storeGate: async (op, key) => {
+    const w = world(on, [], { model: OPUS, store: new Map(), rateLimits: () => limits, storeGate: async (op, key) => {
       if (!hold || op !== 'get' || key !== 'always') return
       hold = false
       await new Promise<void>(resolve => { release = resolve; opened() })
@@ -5610,17 +5604,47 @@ describe('guard limits', () => {
     await $.session.start(session)
     await $.command.run(run('cache-tax', 'guard limits'))
     hold = true
-    const late = $.turn.complete(opusTurn())
+    const turnDone = $.turn.complete(opusTurn())
     await waiting
-    limits = []
-    await $.session.end({ sessionId: 'S1', reason: 'clear' } as never)
-    sid = 'S2'
-    await $.session.start(session)
+    await clock.advance(2 * MIN)
+    limits = [weekly(100, MIN), weekly(85)]
     release()
-    await late
-    await $.turn.complete(opusTurn())
+    await turnDone
+    limits = []
     await clock.advance(70 * MIN)
-    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the weekly limit is 95% used\./)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the weekly limit is 85% used\./)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a newer figure for the same window counts though its reset time is reported a second earlier', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let limits: SessionRateLimit[] = [weekly(20)]
+    const w = world(on, [], { model: OPUS, rateLimits: () => limits })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits'))
+    await $.turn.complete(opusTurn())
+    limits = [weekly(90, 4 * 24 * HOUR - 1000)]
+    await $.turn.complete(opusTurn())
+    limits = []
+    await clock.advance(70 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the weekly limit is 90% used\./)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a slow usage read at the end of a turn does not move the time the cache was last used', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let slow = false
+    const w = world(on, [], { model: OPUS, rateLimits: [weekly(10)], usageGate: async () => {
+      if (!slow) return
+      slow = false
+      await clock.advance(40 * MIN)
+    } })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard refuse'))
+    slow = true
+    await $.turn.complete(opusTurn())
+    await clock.advance(21 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/^cache-tax:/)
     expect(w.entered).toEqual([])
   })
 
@@ -5645,7 +5669,7 @@ describe('guard limits', () => {
     limits = []
     await clock.advance(3 * HOUR)
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-    expect(w.logs.at(-1)).toMatch(/under your \$20\.00 ceiling and this process has no plan-limit reading yet;/)
+    expect(w.logs.at(-1)).toMatch(/under your \$20\.00 ceiling and the weekly window has reset since the last reading;/)
     expect(w.entered).toEqual(['hi'])
   })
 

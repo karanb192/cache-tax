@@ -290,25 +290,31 @@ function windowFrom(w: unknown, at: number, seq: number): PlanWindow | undefined
   return { kind, percentUsed, resetsAt: reset, at, seq }
 }
 
+/** Two reset times this close are one window: a weekly or five-hour window cannot follow another within minutes. */
+const SAME_WINDOW_MS = 5 * 60 * 1000
+
+/** Whether `a` should be held rather than `b`: the window that resets later is the newer window, and within one window the figure whose read began later. */
+const newerWindow = (a: PlanWindow, b: PlanWindow) => Math.abs(a.resetsAt - b.resetsAt) <= SAME_WINDOW_MS ? a.seq > b.seq : a.resetsAt > b.resetsAt
+
 /**
- * The plan windows held after a usage read. Each window is kept on its own: a well-formed weekly or five-hour entry of
- * the read replaces the figure held for its kind unless that figure came from a read that began later, and a kind the
- * read does not report keeps the one held until that window resets. Use only grows within a window, so a read that
- * fails, reports nothing or carries a malformed entry takes no figure away, and an entry whose window has already reset
- * never stands in for one still running. Other kinds (the overage spend limit, gateway windows) are left out, and of
- * two running entries of one kind the higher is kept.
+ * The plan windows held after a usage read, at most one of each kind. Each window is kept on its own: a well-formed
+ * weekly or five-hour entry of the read replaces the figure held for its kind when it is for a later window, or for the
+ * same window from a read that began later, and a kind the read does not report keeps the one held. Use only grows
+ * within a window, so a read that fails, reports nothing or carries a malformed entry takes no figure away, and an
+ * entry for a window that has ended never stands in for the one running: no clock is asked, since the later reset time
+ * says which is which. Other kinds (the overage spend limit, gateway windows) are left out, and of two entries for one
+ * window the higher is kept.
  *
  * Claude Code holds the last response's figures, so a read is at least as new as the newest date held here: its
  * figures are dated `at` or that date, whichever is later.
  */
-export function planAfter(held: PlanWindow[], rateLimits: unknown, at: number, seq: number, now: number): PlanWindow[] {
+export function planAfter(held: PlanWindow[], rateLimits: unknown, at: number, seq: number): PlanWindow[] {
   const date = Math.max(at, ...held.map(w => w.at))
   const seen = Array.isArray(rateLimits) ? (rateLimits as unknown[]).map(w => windowFrom(w, date, seq)).filter(w => w != null) : []
   return (['seven_day', 'five_hour'] as const).flatMap(kind => {
-    const read = seen.filter(w => w.kind === kind).sort((a, b) => b.percentUsed - a.percentUsed)
-    const running = read.find(w => w.resetsAt > now)
-    const kept = held.find(w => w.kind === kind && w.resetsAt > now)
-    return (running && (!kept || running.seq > kept.seq) ? running : kept) ?? read[0] ?? []
+    const read = seen.filter(w => w.kind === kind).sort((a, b) => Math.abs(a.resetsAt - b.resetsAt) <= SAME_WINDOW_MS ? b.percentUsed - a.percentUsed : b.resetsAt - a.resetsAt)[0]
+    const kept = held.find(w => w.kind === kind)
+    return (read && (!kept || newerWindow(read, kept)) ? read : kept) ?? []
   })
 }
 
@@ -1329,7 +1335,7 @@ export const register: Register = (on, options) => {
       // this one declined and tried again, has what it saw. The read carries no date of its own.
       const planSeq = ++s.planSeq
       const current = await Promise.resolve($.session.usage()).then(u => u.rateLimits, () => null)
-      s.plan = planAfter(s.plan, current, 0, planSeq, at)
+      s.plan = planAfter(s.plan, current, 0, planSeq)
     }
     const model = await Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED)
     // Nothing below waits before the prompt is sent or the question opens, so it decides on what was just read; a prompt
@@ -1448,14 +1454,6 @@ export const register: Register = (on, options) => {
     const stepAt = s.planStepAt
     if (!e.agentId) s.planStepAt = 0
     const r = await next(e)
-    // The plan figures are the account's, so they are taken before anything that depends on the conversation: a /clear
-    // while this turn finishes would otherwise leave them unread. The read below dates them.
-    if (!e.agentId && e.usage) {
-      const readAt = await $.clock.now()
-      const planSeq = ++s.planSeq
-      const early = await Promise.resolve($.session.usage()).then(u => u.rateLimits, () => null)
-      s.plan = planAfter(s.plan, early, 0, planSeq, readAt)
-    }
     if (e.agentId || s.sid !== sid || s.sessionUsage !== sessionUsage) return r
     if (e.usage) {
       sessionUsage.read += e.usage.cache_read_input_tokens
@@ -1521,7 +1519,7 @@ export const register: Register = (on, options) => {
       // the moment it returns: they are the account's, so a conversation that changed meanwhile still keeps them.
       const planSeq = ++s.planSeq
       const usage = await $.session.usage()
-      s.plan = planAfter(s.plan, usage.rateLimits, planAt, planSeq, now)
+      s.plan = planAfter(s.plan, usage.rateLimits, planAt, planSeq)
       const live = usage.context.tokens
       if (s.sid !== sid) return r
       s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
