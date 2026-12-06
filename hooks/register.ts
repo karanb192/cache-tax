@@ -543,9 +543,10 @@ function statusText(s: State, now: number): string | undefined {
   if (s.stopped) return `keepwarm stopped: ${s.stopped}`
   if (!s.deadline) return undefined
   const pingText = s.last ? ` · last ping read ${fmtTok(s.last.read)} ${fmtUsd(s.last.usd)}` : ''
+  // Nothing is sent to a cold cache, and a countdown leading the line reads as warming in progress.
+  if (isCold(s, now)) return `keepwarm paused · cold now, no pings until the next turn · window ends in ${fmtDuration(s.deadline - now)}${pingText}`
   const nextText = !s.lastRequestAt ? ' · waiting for the first turn'
     : awaitingPrefix(s) ? ' · waiting for the first turn after compaction'
-    : isCold(s, now) ? ` · cold now, first ping ${fmtDuration(s.every)} after the next turn`
     : s.waitForTurn ? ' · nothing to fork yet, first ping after the next turn'
     : s.skipping ? ` · ping skipped, idle budget ${fmtUsd(coldUsd(s) == null ? null : coldUsd(s)! / pingFloor)} reached`
     : s.retries ? ` · API busy, ping retry ${s.retries} of ${MAX_RETRIES}`
