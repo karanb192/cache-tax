@@ -30,7 +30,7 @@
   <div class="page">
     <nav aria-label="Main navigation">
       <a class="wordmark" href="./" aria-label="Cache Tax home"><img src="favicon.svg" width="36" height="36" alt="">cache tax</a>
-      <div class="nav-links"><a href="#install">Install</a><a href="#proof">Live receipts</a><a class="github-link" href="https://github.com/karanb192/cache-tax"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 2.78 5.63L21 9.54l-4.5 4.39 1.06 6.2L12 17.2l-5.56 2.93 1.06-6.2L3 9.54l6.22-.91Z"/></svg>Star on GitHub</a></div>
+      <div class="nav-links"><a href="#install">Install</a><a href="#ask">When it asks</a><a href="#proof">Live receipts</a><a class="github-link" href="https://github.com/karanb192/cache-tax"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 2.78 5.63L21 9.54l-4.5 4.39 1.06 6.2L12 17.2l-5.56 2.93 1.06-6.2L3 9.54l6.22-.91Z"/></svg>Star on GitHub</a></div>
     </nav>
     <main id="main">
       <header>
@@ -45,13 +45,25 @@
             <h2>Before your break</h2>
             <p>Run <code>/keepwarm 90m</code> for a 90-minute window. After 50 idle minutes, Cache Tax sends a model request over the session to refresh its cache.</p>
             <p>Each ping checks its usage. No cache reads, or writes reaching 10% of reads, stop the loop. The idle spending limit can skip further pings before the window ends, leaving the cache to go cold. <code>/keepwarm off</code> stops it too. An already-cold session waits for your next turn before pinging.</p>
+            <p><code>/keepwarm always</code> keeps every session warm until six hours after its last turn, so any break up to six hours stays warm. Pings cost tokens in every session it covers, including ones you never come back to.</p>
           </div>
           <div>
             <h2>When you return cold</h2>
             <p>For a context of at least 50,000 tokens, the guard asks before your ordinary message goes out when its one-hour clock says cold. You see the estimated rewrite cost, then choose Send anyway or Don't send. Where nobody can answer, it stops the message once and the resend goes through.</p>
-            <p>By default, a detected cold write automatically arms a keepwarm window of at least three hours; pings may stop sooner at the idle spending limit. The Auto keepwarm option in <code>/config</code> turns automatic warming off. Run <code>/cache-tax</code> to see the window and this session’s cold-write tally.</p>
+            <p>By default, a detected cold write automatically arms a keepwarm window of at least three hours; pings may stop sooner at the idle spending limit. The Auto keepwarm option in <code>/config</code> turns automatic warming off.</p>
+            <p>While keepwarm is armed, a row above the prompt shows warm or cold, the countdown, the rewrite estimate and the last ping. <code>/cache-tax</code> shows the full card: context size, cold cost, guard setting, this session’s cold writes, cache reads and writes, and warming spend.</p>
           </div>
         </div>
+      </section>
+      <section aria-labelledby="ask">
+        <h2 id="ask">Choose when it asks.</h2>
+        <ul>
+          <li><strong>Default:</strong> ask before every cold send of a large context.</li>
+          <li><code>/cache-tax guard refuse 5</code>: ask only when the rewrite costs $5 or more, or has no price; cheaper sends show their price and go.</li>
+          <li><code>/cache-tax guard limits</code>: on a subscription, ask only when your plan is close to a limit. A cold send goes through with its price shown while every plan window Claude Code reports has more than 15% left and the rewrite is under $20. It asks when a window is at 85% or more, at $20 or more, and whenever it cannot tell: a Fable or Mythos model (their share of the weekly limit is not visible to mods) or a session with no recent reading. Set your own with <code>/cache-tax guard limits 20% $30</code>.</li>
+          <li><code>/cache-tax guard warn</code>: never ask; show the price and send.</li>
+        </ul>
+        <p class="fine-print">Limits mode helps most on a plan without a five-hour window, such as a verified Ultra account, in a session left open: the weekly figure from its last reply counts for six hours. A newly started or resumed session asks until its first reply, and plans with a five-hour window see no fewer questions yet. Messages nobody typed, such as a background task’s notification, are sent with their price logged, since nobody is there to answer.</p>
       </section>
       <section aria-labelledby="proof">
         <h2 id="proof">Recorded in real sessions</h2>
@@ -75,6 +87,7 @@
 claude plugin install cache-tax@claude-code-mods</code></pre>
         <div class="copy-row"><button type="button" data-copy="commands">Copy install commands</button><span id="copy-status" role="status" class="fine-print"></span></div>
         <p>Restart Claude Code or run <code>/reload-plugins</code> in an open session. Then run <code>/keepwarm 90m</code> before your break. Plain <code>/keepwarm</code> arms six hours.</p>
+        <p><strong>Already installed?</strong> Run <code>claude plugin update cache-tax@claude-code-mods</code>, then restart your sessions. The <a href="https://github.com/karanb192/cache-tax/releases">release notes</a> list what changed.</p>
         <p><strong>Check your cache lifetime.</strong> Warming uses a 50-minute timer. If your main cache defaults to five minutes, set <a href="https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself"><code>promptCacheTtl</code> to <code>"1h"</code></a> first.</p>
         <p class="fine-print">Prefer a settings hook? The <a href="https://github.com/karanb192/claude-code-hooks/tree/main/plugins/cache-tax">hook version</a> warns by default, can refuse a cold send once, and provides a standalone status-line countdown. Warming is part of this mod.</p>
       </section>
@@ -82,6 +95,7 @@ claude plugin install cache-tax@claude-code-mods</code></pre>
         <h2>Know what you are paying for.</h2>
         <ul>
           <li>A ping bills reads, writes, uncached input and output. Fork output is uncapped. The displayed dollars are API-equivalent estimates, not additional subscription charges. Quota savings have not been measured.</li>
+          <li>Limits mode reads only the plan figures Claude Code gives mods, as of the last reply: it cannot see use in other sessions or apps since then, which is what the reserve is for. How cache writes count against plan limits is not documented.</li>
           <li>Prefix changes can break the cache before its timer expires. A warm read proves that ping hit the cache; it does not guarantee your next message will.</li>
           <li>The mod makes model requests over your session and stores its settings. The <a href="https://github.com/karanb192/cache-tax#what-it-can-reach">README lists its hooks, engine calls and threat model</a>, and the <a href="https://mods.aidojo.si/mods/karanb192--cache-tax--cache-tax/">Claude Code mods catalogue shows the same scan</a>.</li>
         </ul>
