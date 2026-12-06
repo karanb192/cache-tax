@@ -88,7 +88,7 @@ const LONG_PRICES: Record<string, Price> = {
   'haiku-5-5': [0.05, 1, 2.5],
 }
 
-export type CacheReport = { ttlMs: number; expiresAt: number; asOf: number }
+export type CacheReport = { ttlMs: number; expiresAt: number; asOf: number; empty?: boolean }
 type PingRecord = { at: number; read: number; write: number; input: number; output: number; usd: number | null; warm: boolean }
 type Miss = { at: number; tokens: number; usd: number | null }
 /** warn, or refuse once when the cold-write estimate is at least this many dollars; 0 refuses any. */
@@ -121,14 +121,17 @@ export type State = {
   storeWrites: Map<string, Promise<void>>
   lastRequestAt: number
   /**
-   * The engine's last report of this conversation's cache, kept whole: its lifetime, and its expiry (0 when the report
-   * named none) for the cache clock the report was read at. A request or ping after that moves the clock, and the
-   * expiry is then counted from it at the reported lifetime. Null until a report arrives: the one-hour clock.
+   * The engine's last report of this conversation's cache, kept whole: its lifetime, and its expiry for the cache
+   * clock the report was read at. `empty` is the engine saying that request left nothing cached; an expiry of 0
+   * without it is a lifetime known with no expiry (a resume, a restored receipt). A request or ping after the report
+   * moves the clock, and the expiry is then counted from it at the reported lifetime. Null until a report arrives:
+   * the one-hour clock.
    */
   cache: CacheReport | null
-  /** Bumped as each usage read begins; the report of a read that began before the one last kept is dropped. */
-  cacheSeq: number
+  /** Bumped as each usage read begins; a read that began before the one last kept gives neither its cache report nor its context size. */
+  usageSeq: number
   cacheKept: number
+  ctxKept: number
   /** When the last main turn's response ended: what a resumed process's seconds_since_last_response counts from. */
   lastResponseAt: number
   build: string
@@ -183,7 +186,8 @@ export type State = {
 }
 
 /** Rewrites of the preceding turn's context before compaction, priced per request, and the largest one. */
-type StepWrites = { tokens: number; usd: number; priced: boolean; largest: number }
+/** `usd` covers writes whose usage named their lifetimes; `plainUsd` prices the rest at the one-hour rate until the turn's report says which lifetime they had. */
+type StepWrites = { tokens: number; usd: number; plainUsd: number; priced: boolean; largest: number }
 
 function emptySessionUsage() {
   return { read: 0, written: 0, pings: 0, pingUsd: 0, unpriced: 0 }
@@ -456,7 +460,11 @@ function ttlLabel(s: State): string {
  */
 function expiryOf(s: State): number {
   if (!s.lastRequestAt) return 0
-  if (s.cache && s.cache.expiresAt && s.cache.asOf === s.lastRequestAt) return s.cache.expiresAt
+  if (s.cache && s.cache.asOf === s.lastRequestAt) {
+    if (s.cache.expiresAt) return s.cache.expiresAt
+    // Nothing was cached by that request, so the next one pays for the whole context: cold from the request on.
+    if (s.cache.empty) return s.lastRequestAt
+  }
   return s.lastRequestAt + ttlOf(s)
 }
 
@@ -479,7 +487,7 @@ export function cacheReport(usage: unknown, asOf: number): CacheReport | null {
   const ttlMs = ttl === '5m' ? SHORT_TTL_MS : ttl === '1h' ? TTL_MS : 0
   if (!ttlMs) return null
   if (expiresAt !== undefined && !(typeof expiresAt === 'number' && Number.isFinite(expiresAt) && expiresAt > 0)) return null
-  return { ttlMs, expiresAt: expiresAt ?? 0, asOf }
+  return expiresAt === undefined ? { ttlMs, expiresAt: 0, asOf, empty: true } : { ttlMs, expiresAt, asOf }
 }
 
 /**
@@ -591,7 +599,9 @@ function resumedCache(s: State, e: ResumeFields, now: number): CacheReport | nul
   const row = priceOf(s.lastModel, s.ctx)
   const hourUsd = row && s.ctx > 0 ? s.ctx * row[1] / 1e6 : 0
   const share = hourUsd && typeof e.estimated_cache_write_usd === 'number' ? e.estimated_cache_write_usd / hourUsd : 0
-  const short = (expired && now - s.lastRequestAt < TTL_MS) || Math.abs(share - SHORT_WRITE_SHARE) < 0.03
+  // A cache the engine calls live five minutes on is the one-hour one, whatever a managed price makes the estimate look like.
+  const liveLong = e.prompt_cache_likely_expired === false && now - s.lastRequestAt >= SHORT_TTL_MS
+  const short = (expired && now - s.lastRequestAt < TTL_MS) || (!liveLong && Math.abs(share - SHORT_WRITE_SHARE) < 0.03)
   if (!short) return null
   return { ttlMs: SHORT_TTL_MS, expiresAt: expired ? Math.min(now, s.lastRequestAt + SHORT_TTL_MS) : 0, asOf: s.lastRequestAt }
 }
@@ -635,7 +645,7 @@ function markCompacted($: EngineInterface, s: State) {
   s.compacted = true
   s.prefixReady = false
   // The report described the prefix that was summarized away; its lifetime still holds for the next one.
-  if (s.cache) s.cache = { ...s.cache, expiresAt: 0 }
+  if (s.cache) s.cache = { ttlMs: s.cache.ttlMs, expiresAt: 0, asOf: 0 }
   s.transcript = 0
   s.ackedAt = 0
   s.restoredPingAt = 0
@@ -654,6 +664,7 @@ function statusText(s: State, now: number): string | undefined {
     : s.waitForTurn ? ' · nothing to fork yet, first ping after the next turn'
     : s.skipping ? ` · ping skipped, idle budget ${fmtUsd(coldUsd(s) == null ? null : coldUsd(s)! / pingFloor)} reached`
     : s.retries ? ` · API busy, ping retry ${s.retries} of ${MAX_RETRIES}`
+    : expiryOf(s) <= s.lastRequestAt + s.every ? ` · the cache lapses in ${fmtDuration(expiryOf(s) - now)}, before a ping is due`
     : ` · ping in ${fmtDuration(s.lastRequestAt + s.every - now)}`
   return `keepwarm ${fmtDuration(s.deadline - now)} left${nextText}${pingText}`
 }
@@ -844,7 +855,7 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   s.sid = id ?? await $.session.id()
   s.endingSid = ''
   s.lastModel = await $.session.model()
-  const cacheSeq = ++s.cacheSeq
+  const cacheSeq = ++s.usageSeq
   const cacheAsOf = s.lastRequestAt
   const usage = await $.session.usage()
   keepCacheReport(s, usage, cacheSeq, cacheAsOf)
@@ -1073,7 +1084,7 @@ function noRewriteText(s: State, now: number): string {
 }
 
 function armedText(s: State, now: number, windowMs: number): string {
-  if (!pingsHold(s)) return `keepwarm on for ${fmtDuration(windowMs)}, but no ping will go out: ${shortLifeText(s)}. A period under ${ttlLabel(s)} does, such as /keepwarm ${fmtDuration(windowMs)} every 4m`
+  if (!pingsHold(s)) return `keepwarm on for ${fmtDuration(windowMs)}, but no ping will go out: ${shortLifeText(s)}. A period under ${ttlLabel(s)} does, such as /keepwarm 30m every 4m`
   const every = s.every
   const delay = s.lastRequestAt && !awaitingPrefix(s) && !isCold(s, now) ? Math.max(1000, s.lastRequestAt + s.every - now) : every
   if (windowMs <= delay) return `keepwarm on for ${fmtDuration(windowMs)}. At the current timing, the window ends before a ping is due; use a longer window or a shorter every period`
@@ -1139,7 +1150,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, cacheSeq: 0, cacheKept: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, cacheKept: 0, ctxKept: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -1489,7 +1500,7 @@ export const register: Register = (on, options) => {
       // Kept the moment the read returns and whatever becomes of this prompt, so another prompt deciding meanwhile, or
       // this one declined and tried again, has what it saw. The read carries no date of its own.
       const planSeq = ++s.planSeq
-      const cacheSeq = ++s.cacheSeq
+      const cacheSeq = ++s.usageSeq
       const cacheAsOf = s.lastRequestAt
       const current = await Promise.resolve($.session.usage()).catch(() => null)
       s.plan = planAfter(s.plan, current?.rateLimits ?? null, 0, planSeq)
@@ -1588,8 +1599,15 @@ export const register: Register = (on, options) => {
     if (!e.agentId && u && !s.compacted) {
       const price = priceOf(u.model || e.model, u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens)
       const rewritten = rewrittenTokens(previous, u.cache_read_input_tokens, u.cache_creation_input_tokens)
-      const was = s.stepWrites ?? { tokens: 0, usd: 0, priced: true, largest: 0 }
-      s.stepWrites = { tokens: was.tokens + rewritten, usd: was.usd + (price ? rewritten * paidWriteRate(s, price, u) / 1e6 : 0), priced: was.priced && (rewritten === 0 || price != null), largest: Math.max(was.largest, rewritten) }
+      const was = s.stepWrites ?? { tokens: 0, usd: 0, plainUsd: 0, priced: true, largest: 0 }
+      const named = typeof u.ephemeral_1h_input_tokens === 'number' && u.cache_creation_input_tokens > 0
+      s.stepWrites = {
+        tokens: was.tokens + rewritten,
+        usd: was.usd + (price && named ? rewritten * paidWriteRate(s, price, u) / 1e6 : 0),
+        plainUsd: was.plainUsd + (price && !named ? rewritten * price[1] / 1e6 : 0),
+        priced: was.priced && (rewritten === 0 || price != null),
+        largest: Math.max(was.largest, rewritten),
+      }
     }
     if (!e.agentId && u && s.gen === gen && awaitingPrefix(s) && u.cache_read_input_tokens + u.cache_creation_input_tokens > 0) {
       // A response over the new prefix can wait on a tool before turn.complete. Its summary write still scores nothing.
@@ -1678,14 +1696,19 @@ export const register: Register = (on, options) => {
       // A read is numbered as it begins, since that is when Claude Code's figures are taken, and its figures are kept
       // the moment it returns: they are the account's, so a conversation that changed meanwhile still keeps them.
       const planSeq = ++s.planSeq
-      const cacheSeq = ++s.cacheSeq
+      const cacheSeq = ++s.usageSeq
       const cacheAsOf = s.lastRequestAt
       const usage = await $.session.usage()
       s.plan = planAfter(s.plan, usage.rateLimits, planAt, planSeq)
       const live = usage.context.tokens
       if (s.sid !== sid) return r
       keepCacheReport(s, usage, cacheSeq, cacheAsOf)
-      s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
+      // An older turn's read landing after a newer one's must not bring back the smaller context it saw: the guard
+      // stays quiet under 50,000 tokens.
+      if (cacheSeq >= s.ctxKept) {
+        s.ctxKept = cacheSeq
+        s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
+      }
       // After compaction, only the preceding requests can prove a rewrite. Summed usage cannot separate the summary.
       const writes = s.stepWrites
       const write = writes ? writes.tokens : compacted ? 0 : rewrittenTokens(prev, u.cache_read_input_tokens, written)
@@ -1695,7 +1718,7 @@ export const register: Register = (on, options) => {
       if (full || (s.coldWritePending && write > 0)) {
         // Priced per request when the steps reported usage; otherwise at the tier of the context the comeback re-sent.
         const price = priceOf(s.lastModel, prev || s.ctx)
-        const usd = writes ? writes.priced ? writes.usd : null : price ? write * paidWriteRate(s, price, u) / 1e6 : null
+        const usd = writes ? writes.priced ? writes.usd + writes.plainUsd * (ttlOf(s) === SHORT_TTL_MS ? SHORT_WRITE_SHARE : 1) : null : price ? write * paidWriteRate(s, price, u) / 1e6 : null
         s.misses.push({ at: now, tokens: write, usd })
         // With always on, its own window governs renewal, shorter than three hours or not; the guard promised that one.
         // A window that could send no ping is not opened: the report just kept names the lifetime this turn wrote.

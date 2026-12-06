@@ -6065,7 +6065,7 @@ describe('the cache lifetime Claude Code reports', () => {
     const w = world(on, [warm], { ...big, promptCache: fiveMin(START + 5 * MIN) })
     await $.session.start(session)
     await $.turn.complete(turn())
-    expect((await $.command.run(run('keepwarm', ''))).text).toBe('keepwarm on for 6h00m, but no ping will go out: this cache lasts 5m, and a ping every 50m cannot hold it. A period under 5m does, such as /keepwarm 6h00m every 4m')
+    expect((await $.command.run(run('keepwarm', ''))).text).toBe('keepwarm on for 6h00m, but no ping will go out: this cache lasts 5m, and a ping every 50m cannot hold it. A period under 5m does, such as /keepwarm 30m every 4m')
     expect(w.status.at(-1)).toBe('keepwarm 6h00m left · no pings: this cache lasts 5m, and a ping every 50m cannot hold it · 200k tokens · 5m rewrite up to $2.50')
     expect(await card($)).toMatch(/^break-even  up to 50 pings at the read rate cost one cold write; none go out, since this cache lasts 5m, and a ping every 50m cannot hold it$/m)
     await clock.advance(50 * MIN)
@@ -6206,15 +6206,80 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(await card($)).toMatch(/^state       COLD/m)
   })
 
-  test('a report with a lifetime and nothing cached counts the lifetime from the last request', async ($, on) => {
+  test('a report that says nothing is cached is cold from that request: the guard asks and no ping goes out', async ($, on) => {
     const clock = mock.clock(on, { now: START })
-    world(on, [], { ...big, promptCache: { isWarm: false, ttl: '5m' } })
+    const w = world(on, [warm], { ...big, promptCache: { isWarm: false, ttl: '5m' } })
     await $.session.start(session)
     await $.turn.complete(turn())
-    await clock.advance(4 * MIN)
-    expect(await card($)).toMatch(/^state       warm, 1m left \(5m cache\)$/m)
+    await $.command.run(run('keepwarm', '1h every 4m'))
     await clock.advance(MIN)
-    expect(await card($)).toMatch(/^state       COLD/m)
+    expect(await card($)).toMatch(/^state       COLD, last request 1m ago$/m)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1m ago/)
+    await clock.advance(4 * MIN)
+    expect(w.forks.length).toBe(0)
+    expect(w.entered).toEqual([])
+  })
+
+  test('an older read landing late does not bring back the smaller context it saw, so the guard still asks', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const live = { tokens: 200000 }
+    let current = hour(START + HOUR)
+    let late: PromptCacheFixture | null = null
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { live, promptCache: () => { const read = late ?? current; late = null; return read }, usageGate: async () => {
+      if (!hold) return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+      // The held read returns what it saw: an hour's cache over a context under the guard's 50,000 tokens.
+      late = hour(START + HOUR)
+      live.tokens = 30000
+    } })
+    await $.session.start(session)
+    hold = true
+    const older = $.turn.complete(turn())
+    await waiting
+    current = fiveMin(START + 5 * MIN)
+    await $.turn.complete(turn())
+    release()
+    await older
+    live.tokens = 200000
+    await clock.advance(6 * MIN)
+    expect(await card($)).toMatch(/^context     200,000 tokens$/m)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1m ago/)
+    expect(w.entered).toEqual([])
+  })
+
+  for (const perRequest of [false, true]) {
+    test(`${perRequest ? 'per-request' : 'aggregate'}: a write on the turn that moves from the hour to five minutes is priced at five minutes`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = hour(START + HOUR)
+      const rewrite = usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 })
+      const w = world(on, [], { ...big, promptCache: () => current, steps: perRequest ? [rewrite] : [] })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await clock.advance(3 * HOUR)
+      await $.prompt.submit(prompt('hi'))
+      await $.prompt.submit(prompt('hi'))
+      // The usage names no lifetimes, so the report the turn ends on says which rate this write paid.
+      if (perRequest) for await (const c of $.turn.step({ turnId: 'moved', index: 0, model: 'claude-fable-5-1', messageCount: 4 })) void c
+      current = fiveMin(START + 3 * HOUR + 5 * MIN)
+      await $.turn.complete(turn({ usage: rewrite }))
+      expect(w.logs.at(-1)).toMatch(/^cold write of 200k tokens paid \(\$2\.50\)/)
+    })
+  }
+
+  test('the band names no ping when the reported expiry comes before one is due', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [warm], { ...big, promptCache: hour(START + 40 * MIN) })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '6h'))
+    expect(w.status.at(-1)).toBe('keepwarm 6h00m left · the cache lapses in 40m, before a ping is due · 200k tokens · 1h rewrite up to $4.00')
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(0)
   })
 
   test('a report read for a conversation that ended meanwhile does not reach the next one', async ($, on) => {
@@ -6328,6 +6393,19 @@ describe('the cache lifetime Claude Code reports', () => {
       expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
       expect(await card($)).toMatch(/^state       warm, 50m left$/m)
       expect(w.entered).toEqual(['hi'])
+    })
+
+    test('a cache the engine calls live six minutes on is the one-hour one, whatever the estimate looks like', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, [])
+      await $.session.start(session)
+      // A managed price can put the estimate at the five-minute share of the list price.
+      await $.classic.SessionStart(resumed(360, false, 2.5))
+      expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+      expect(await card($)).toMatch(/^state       warm, 54m left$/m)
+      await clock.advance(53 * MIN)
+      expect((await $.prompt.submit(prompt('still'))).drop).toBe(undefined)
+      expect(w.entered).toEqual(['hi', 'still'])
     })
 
     for (const [usd, rate] of [[2.5, '\\$12\\.5/MTok = \\$2\\.50'], [4, '\\$20/MTok = \\$4\\.00'], [undefined, '\\$20/MTok = \\$4\\.00']] as const) {
