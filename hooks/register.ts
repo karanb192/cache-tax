@@ -595,21 +595,14 @@ export function resetForClear(s: State) {
 }
 
 /**
- * What the resume fields say about the cache, for a process that has no report until its first response. The
- * five-minute cache shows in two ways: the engine calls the cache expired inside the hour, or its rewrite estimate is
- * the five-minute share of this model's one-hour price. An expired one is cold whatever the clock here would say.
- * Anything else leaves the one-hour clock.
+ * What the resume fields say about the cache, for a process that has no report until its first response: a cache the
+ * engine calls expired inside the hour is the five-minute one, and is cold whatever the clock here would say. Nothing
+ * else names a lifetime. The engine's rewrite estimate is no evidence of one, since a managed price can sit anywhere,
+ * so everything else stays on the one-hour clock and the one-hour price until a report arrives.
  */
 function resumedCache(s: State, e: ResumeFields, now: number): CacheReport | null {
-  const expired = e.prompt_cache_likely_expired === true
-  const row = priceOf(s.lastModel, s.ctx)
-  const hourUsd = row && s.ctx > 0 ? s.ctx * row[1] / 1e6 : 0
-  const share = hourUsd && typeof e.estimated_cache_write_usd === 'number' ? e.estimated_cache_write_usd / hourUsd : 0
-  // A cache the engine calls live five minutes on is the one-hour one, whatever a managed price makes the estimate look like.
-  const liveLong = e.prompt_cache_likely_expired === false && now - s.lastRequestAt >= SHORT_TTL_MS
-  const short = (expired && now - s.lastRequestAt < TTL_MS) || (!liveLong && Math.abs(share - SHORT_WRITE_SHARE) < 0.03)
-  if (!short) return null
-  return { ttlMs: SHORT_TTL_MS, expiresAt: expired ? Math.min(now, s.lastRequestAt + SHORT_TTL_MS) : 0, asOf: s.lastRequestAt }
+  if (e.prompt_cache_likely_expired !== true || now - s.lastRequestAt >= TTL_MS) return null
+  return { ttlMs: SHORT_TTL_MS, expiresAt: Math.min(now, s.lastRequestAt + SHORT_TTL_MS), asOf: s.lastRequestAt }
 }
 
 /** Applies a resumed session's fields to the state; returns the line to log, if any. */

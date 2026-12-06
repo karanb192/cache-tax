@@ -6447,16 +6447,16 @@ describe('the cache lifetime Claude Code reports', () => {
       expect(w.entered).toEqual([])
     })
 
-    test('an estimate at the five-minute share of the price names the lifetime before it has run out', async ($, on) => {
+    test('an estimate at the five-minute share of the price names no lifetime: a managed price can sit anywhere', async ($, on) => {
       const clock = mock.clock(on, { now: START })
       const w = world(on, [])
       await $.session.start(session)
       await $.classic.SessionStart(resumed(20, false, 2.5))
-      await clock.advance(5 * MIN - 21_000)
-      expect((await $.prompt.submit(prompt('before'))).drop).toBe(undefined)
-      await clock.advance(1000)
-      expect((await $.prompt.submit(prompt('at'))).drop).toMatch(/went cold 0m ago.* at \$12\.5\/MTok = \$2\.50/)
-      expect(w.entered).toEqual(['before'])
+      await clock.advance(10 * MIN)
+      expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+      expect(await card($)).toMatch(/^state       warm, 50m left$/m)
+      expect(await card($)).toMatch(/^cold cost   \$4\.00 to re-write it/m)
+      expect(w.entered).toEqual(['hi'])
     })
 
     test('an estimate at the one-hour price leaves the one-hour clock', async ($, on) => {
@@ -6483,13 +6483,16 @@ describe('the cache lifetime Claude Code reports', () => {
       expect(w.entered).toEqual(['hi', 'still'])
     })
 
-    for (const [usd, rate] of [[2.5, '\\$12\\.5/MTok = \\$2\\.50'], [4, '\\$20/MTok = \\$4\\.00'], [undefined, '\\$20/MTok = \\$4\\.00']] as const) {
-      test(`two hours on, the price follows the engine's estimate: ${usd ?? 'none'}`, async ($, on) => {
+    for (const usd of [2.5, 2.6, 4, undefined]) {
+      test(`two hours on, the rewrite is quoted at the one-hour row whatever the engine's estimate: ${usd ?? 'none'}`, async ($, on) => {
         mock.clock(on, { now: START + 3 * HOUR })
-        world(on, [])
+        const w = world(on, [])
         await $.session.start(session)
+        // A floor between the two prices: a rewrite taken for a five-minute one would go out under it.
+        await $.command.run(run('cache-tax', 'guard refuse 3'))
         await $.classic.SessionStart(resumed(2 * 60 * 60, true, usd))
-        expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(new RegExp(rate))
+        expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/at \$20\/MTok = \$4\.00/)
+        expect(w.entered).toEqual([])
       })
     }
 
