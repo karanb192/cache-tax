@@ -32,10 +32,16 @@ export type CacheTaxStatus = {
    */
   guardLimits: { reservePercent: number; ceilingUsd: number; fableAndMythos: boolean } | null
   /**
-   * Whether the cache is cold now, or null before the first turn or after compaction. An estimate from the
-   * one-hour clock since the last request, not a check of the server's cache: show it as one.
+   * Whether the cache is cold now, or null before the first turn or after compaction. An estimate, not a check of
+   * the server's cache: show it as one. It follows the cache lifetime and expiry Claude Code reports (2.1.337 and
+   * later, after the first response of a process), and the one-hour clock since the last request until then.
    */
   cold: boolean | null
+  /**
+   * The cache lifetime `cold` rests on, in ms: 300000 or 3600000 as Claude Code last reported it or its resume
+   * fields implied it, or null while nothing has said and the one-hour clock stands in.
+   */
+  cacheTtlMs: number | null
   /** Why keepwarm stopped, when it did. */
   stopped: string | null
   /** Cold writes this session. */
