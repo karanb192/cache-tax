@@ -2051,6 +2051,25 @@ describe('stale and late ping results', () => {
     expect(w.status.at(-1)).toBe('keepwarm 2h05m left · waiting for the first turn after compaction')
   })
 
+  test('a ping still out for another conversation does not show as sent in a cold one resumed meanwhile', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['always', true]])
+    let sid = 'S1'
+    let release = () => {}
+    const w = world(on, [warm], { store, sid: () => sid, gate: async () => { if (w.forks.length === 1) await new Promise<void>(r => { release = r }) } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    sid = 'S2'
+    await $.classic.SessionStart({ session_id: 'S2', source: 'resume', seconds_since_last_response: 62 * 60, context_tokens: 52000, prompt_cache_likely_expired: true })
+    expect(w.status.at(-1)).toMatch(/^keepwarm paused · cold now, no pings until the next turn · window ends in 6h00m/)
+    release()
+    await settle()
+    expect(w.status.at(-1)).toMatch(/^keepwarm paused · cold now, no pings until the next turn · window ends in 6h00m/)
+    expect(w.forks.length).toBe(1)
+  })
+
   test('a 429 that lands after /clear with always on leaves the new window alone', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const store = new Map<string, unknown>([['always', true]])
