@@ -33,9 +33,11 @@ const themeChange = (value: string): ConfigSetInput => ({ key: 'theme', value, p
 
 type ForkAnswer = null | ModelForkResult | { read: number; write: number; out?: number; input?: number }
 
+type PromptCacheFixture = { isWarm?: boolean; expiresAt?: number; ttl?: string; recacheTokens?: number }
+
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
@@ -60,7 +62,11 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   on('session.id', () => ({ value: typeof opts.sid === 'function' ? opts.sid() : opts.sid ?? 'S1' }))
   on('session.version', () => ({ value: opts.version ?? { version: '1.2.3', builtAt: 'test-build' } }))
   on('session.model', async () => { await opts.modelGate?.(); return { value: (typeof opts.model === 'function' ? opts.model() : opts.model) ?? 'claude-fable-5-1' } })
-  on('session.usage', async () => { await opts.usageGate?.(); return { value: { startedAt: opts.startedAt?.() ?? START, context: { window: 1000000, tokens: opts.live?.tokens }, rateLimits: (typeof opts.rateLimits === 'function' ? opts.rateLimits() : opts.rateLimits) ?? [] } } })
+  on('session.usage', async () => {
+    await opts.usageGate?.()
+    const pc = typeof opts.promptCache === 'function' ? opts.promptCache() : opts.promptCache
+    return { value: { startedAt: opts.startedAt?.() ?? START, context: { window: 1000000, tokens: opts.live?.tokens }, rateLimits: (typeof opts.rateLimits === 'function' ? opts.rateLimits() : opts.rateLimits) ?? [], ...(pc === undefined ? {} : { promptCache: pc }) } as never }
+  })
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('command.list', () => ({ value: (opts.commands ?? []).map(name => ({ name, description: '', source: 'plugin' as const })) }))
   on('turn.complete', ($, e) => ({ text: e.answer }))
@@ -5987,5 +5993,122 @@ describe('one guard setting for every pane', () => {
     await clock.advance(70 * MIN)
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
     expect(w.entered).toEqual(['hi'])
+  })
+})
+
+describe('engine prompt cache lifetime', () => {
+  test('a 5-minute cache reported by the engine triggers the cold guard at minute 6 and shows the right elapsed cold time', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [], {
+      live: { tokens: 200000 },
+      promptCache: () => ({ isWarm: true, expiresAt: START + 5 * MIN, ttl: '5m', recacheTokens: 200000 }),
+    })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(2 * MIN)
+    const warmCard = (await $.command.run(run('cache-tax', ''))).text ?? ''
+    expect(warmCard).toMatch(/state\s+warm, 3m left \(5m cache\)/)
+    await clock.advance(4 * MIN)
+    const blocked = await $.prompt.submit(prompt('hi'))
+    expect(blocked.drop).toMatch(/went cold 1m ago/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('keepwarm pings before a 5-minute cache expires instead of waiting 50 minutes', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const expiresAt = START + 5 * MIN
+    const w = world(on, [{ read: 200000, write: 100 }], {
+      live: { tokens: 200000 },
+      promptCache: () => ({ isWarm: true, expiresAt, ttl: '5m', recacheTokens: 200000 }),
+    })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '1h'))
+    const statusLine = (await $.command.run(run('keepwarm', 'status'))).text ?? ''
+    expect(statusLine).toContain('ping in 4m')
+    await clock.advance(4 * MIN)
+    expect(w.forks.length).toBe(1)
+    // After the warm ping succeeds at minute 4, the next cold mark shifts forward by 5m (not 1h).
+    await clock.advance(3 * MIN)
+    expect((await $.command.run(run('cache-tax', ''))).text ?? '').toMatch(/state\s+warm, 2m left \(5m cache\)/)
+    await clock.advance(3 * MIN)
+    expect((await $.command.run(run('cache-tax', ''))).text ?? '').toMatch(/state\s+COLD/)
+  })
+
+  test('an engine that reports 1h promptCache follows expiresAt and keeps 50m keepwarm timing', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [{ read: 200000, write: 100 }], {
+      live: { tokens: 200000 },
+      promptCache: () => ({ isWarm: true, expiresAt: START + HOUR, ttl: '1h', recacheTokens: 200000 }),
+    })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '6h'))
+    await clock.advance(49 * MIN)
+    expect(w.forks.length).toBe(0)
+    await clock.advance(1 * MIN)
+    expect(w.forks.length).toBe(1)
+  })
+
+  test('switching from a 5m cache turn to a 1h cache turn updates the active lifetime', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let current: PromptCacheFixture = { isWarm: true, expiresAt: START + 5 * MIN, ttl: '5m' }
+    world(on, [], { live: { tokens: 200000 }, promptCache: () => current })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(6 * MIN)
+    expect((await $.command.run(run('cache-tax', ''))).text ?? '').toMatch(/state\s+COLD/)
+    current = { isWarm: true, expiresAt: START + 6 * MIN + HOUR, ttl: '1h' }
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    const text = (await $.command.run(run('cache-tax', ''))).text ?? ''
+    expect(text).toMatch(/state\s+warm, 50m left/)
+  })
+
+  test('malformed promptCache values are ignored and fall back to the default 1h clock', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [], {
+      live: { tokens: 200000 },
+      promptCache: { isWarm: true, expiresAt: Number.NaN, ttl: 'nonsense' },
+    })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    expect((await $.command.run(run('cache-tax', ''))).text ?? '').toMatch(/state\s+warm, 50m left/)
+    await clock.advance(50 * MIN)
+    expect((await $.command.run(run('cache-tax', ''))).text ?? '').toMatch(/state\s+COLD/)
+  })
+
+  test('/clear during a turn.complete usage read does not carry the ended conversation\'s 5m ttl into the new one', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let sid = 'S1'
+    let pc: PromptCacheFixture | undefined = { isWarm: true, expiresAt: START + 5 * MIN, ttl: '5m' }
+    let holdUsage = false
+    let releaseUsage = () => {}
+    let usageEntered = () => {}
+    const entered = new Promise<void>(resolve => { usageEntered = resolve })
+    world(on, [], {
+      sid: () => sid,
+      live: { tokens: 200000 },
+      promptCache: () => pc,
+      usageGate: async () => {
+        if (!holdUsage) return
+        holdUsage = false
+        await new Promise<void>(resolve => { releaseUsage = resolve; usageEntered() })
+      },
+    })
+    await $.session.start(session)
+    holdUsage = true
+    const finishing = $.turn.complete(turn())
+    await entered
+    sid = 'S2'
+    pc = undefined
+    await $.session.end({ reason: 'clear', sessionId: 'S1' })
+    releaseUsage()
+    await finishing
+    // New conversation on an engine without promptCache must use the default 1h clock, not S1's 5m.
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    expect((await $.command.run(run('cache-tax', ''))).text ?? '').toMatch(/state\s+warm, 50m left/)
   })
 })

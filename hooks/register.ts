@@ -116,6 +116,10 @@ export type State = {
   windowGen: number
   storeWrites: Map<string, Promise<void>>
   lastRequestAt: number
+  /** Cache lifetime reported by the engine's promptCache (e.g. 5m or 1h), or null when not reported (falls back to TTL_MS). */
+  cacheTtlMs: number | null
+  /** Absolute expiry timestamp reported by the engine's promptCache, or 0 to derive from lastRequestAt + cacheTtl. */
+  cacheExpiresAt: number
   /** When the last main turn's response ended: what a resumed process's seconds_since_last_response counts from. */
   lastResponseAt: number
   build: string
@@ -412,8 +416,50 @@ function awaitingPrefix(s: State): boolean {
   return s.compacted && !s.prefixReady
 }
 
+function cacheTtl(s: State): number {
+  return s.cacheTtlMs ?? TTL_MS
+}
+
+function defaultEveryFor(ttl: number): number {
+  if (ttl === TTL_MS) return PING_AFTER_MS
+  return Math.max(MIN_PING_MS, ttl - Math.max(MIN_PING_MS, Math.floor(ttl / 6)))
+}
+
+function pingEvery(s: State): number {
+  const ttl = cacheTtl(s)
+  return s.every < ttl ? s.every : defaultEveryFor(ttl)
+}
+
+function cacheExpiresAt(s: State): number {
+  if (s.cacheExpiresAt > 0) return s.cacheExpiresAt
+  return s.lastRequestAt > 0 ? s.lastRequestAt + cacheTtl(s) : 0
+}
+
+function nextPingAt(s: State): number {
+  const ttl = cacheTtl(s)
+  const every = pingEvery(s)
+  if (s.cacheExpiresAt > 0) return s.cacheExpiresAt - (ttl - every)
+  return s.lastRequestAt + every
+}
+
+/** Reads the engine's own promptCache lifetime and expiry when present, ignoring malformed fields. */
+function adoptPromptCache(s: State, usage: unknown) {
+  if (!usage || typeof usage !== 'object') return
+  const pc = (usage as { promptCache?: unknown }).promptCache
+  if (!pc || typeof pc !== 'object') return
+  const record = pc as { ttl?: unknown; expiresAt?: unknown }
+  if (typeof record.ttl === 'string') {
+    const parsed = parseDuration(record.ttl)
+    if (parsed !== null && parsed >= MIN_PING_MS && parsed <= MAX_WINDOW_MS) s.cacheTtlMs = parsed
+  }
+  if (typeof record.expiresAt === 'number' && Number.isFinite(record.expiresAt) && record.expiresAt > 0) {
+    s.cacheExpiresAt = record.expiresAt
+  }
+}
+
 function isCold(s: State, now: number): boolean {
-  return s.lastRequestAt > 0 && !awaitingPrefix(s) && now - s.lastRequestAt >= TTL_MS
+  const exp = cacheExpiresAt(s)
+  return s.lastRequestAt > 0 && !awaitingPrefix(s) && exp > 0 && now >= exp
 }
 
 function costText(s: State): string {
@@ -425,7 +471,7 @@ function costText(s: State): string {
 }
 
 function guardText(s: State, now: number): string {
-  return `the prompt cache went cold ${fmtDuration(now - s.lastRequestAt - TTL_MS)} ago. ${costText(s)}`
+  return `the prompt cache went cold ${fmtDuration(now - cacheExpiresAt(s))} ago. ${costText(s)}`
 }
 
 /** What each answer saves. The dialog's options are bare labels, so the question carries it. */
@@ -467,6 +513,8 @@ export type ResumeFields = {
 export function resetForClear(s: State) {
   s.ctx = 0
   s.lastRequestAt = 0
+  s.cacheTtlMs = null
+  s.cacheExpiresAt = 0
   s.lastResponseAt = 0
   s.restoredPingAt = 0
   s.compacted = false
@@ -502,6 +550,7 @@ export function seedFromResume(s: State, e: ResumeFields, now: number): string |
   if (typeof e.seconds_since_last_response === 'number') {
     s.lastResponseAt = now - e.seconds_since_last_response * 1000
     s.lastRequestAt = s.lastResponseAt
+    s.cacheExpiresAt = 0
     s.restoredPingAt = 0
     s.resumedAt = 0
   }
@@ -532,6 +581,7 @@ function markCompacted($: EngineInterface, s: State) {
   if (!s.compacted) s.preCompactCtx = s.ctx
   s.compacted = true
   s.prefixReady = false
+  s.cacheExpiresAt = 0
   s.transcript = 0
   s.ackedAt = 0
   s.restoredPingAt = 0
@@ -543,13 +593,14 @@ function statusText(s: State, now: number): string | undefined {
   if (s.stopped) return `keepwarm stopped: ${s.stopped}`
   if (!s.deadline) return undefined
   const pingText = s.last ? ` · last ping read ${fmtTok(s.last.read)} ${fmtUsd(s.last.usd)}` : ''
+  const every = pingEvery(s)
   const nextText = !s.lastRequestAt ? ' · waiting for the first turn'
     : awaitingPrefix(s) ? ' · waiting for the first turn after compaction'
-    : isCold(s, now) ? ` · cold now, first ping ${fmtDuration(s.every)} after the next turn`
+    : isCold(s, now) ? ` · cold now, first ping ${fmtDuration(every)} after the next turn`
     : s.waitForTurn ? ' · nothing to fork yet, first ping after the next turn'
     : s.skipping ? ` · ping skipped, idle budget ${fmtUsd(coldUsd(s) == null ? null : coldUsd(s)! / pingFloor)} reached`
     : s.retries ? ` · API busy, ping retry ${s.retries} of ${MAX_RETRIES}`
-    : ` · ping in ${fmtDuration(s.lastRequestAt + s.every - now)}`
+    : ` · ping in ${fmtDuration(nextPingAt(s) - now)}`
   return `keepwarm ${fmtDuration(s.deadline - now)} left${nextText}${pingText}`
 }
 
@@ -643,7 +694,8 @@ function matchingWarmPing(value: unknown, build: string, model: string | null, r
   const ping = value as Record<string, unknown>
   if (ping.build !== build || ping.model !== model) return 0
   if (typeof ping.responseAt !== 'number' || !(Math.abs(ping.responseAt - responseAt) < ACK_SLACK_MS)) return 0
-  return typeof ping.at === 'number' && ping.at > Math.max(responseAt, ping.responseAt) && ping.at > now - TTL_MS && ping.at <= now ? ping.at : 0
+  const ttl = typeof ping.ttlMs === 'number' && ping.ttlMs >= MIN_PING_MS && ping.ttlMs <= MAX_WINDOW_MS ? ping.ttlMs : TTL_MS
+  return typeof ping.at === 'number' && ping.at > Math.max(responseAt, ping.responseAt) && ping.at > now - ttl && ping.at <= now ? ping.at : 0
 }
 
 function forgetWarmPing($: EngineInterface, s: State, sid: string) {
@@ -734,6 +786,7 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   s.lastModel = await $.session.model()
   const usage = await $.session.usage()
   const now = await $.clock.now()
+  adoptPromptCache(s, usage)
   if (usage.context.tokens) s.ctx = usage.context.tokens
   // A resumed transcript's last response came somewhere between its first launch and now; only the resume fields say where.
   s.resumedAt = !s.lastRequestAt && usage.context.tokens ? usage.startedAt : 0
@@ -766,11 +819,11 @@ async function arm($: EngineInterface, s: State) {
   if (now >= s.deadline) return stop($, s, null)
   // A cold window still needs expiry cleanup, but must not send a model request.
   if (s.lastRequestAt && !awaitingPrefix(s) && !isCold(s, now)) {
-    const untilCold = s.lastRequestAt + TTL_MS - now
+    const untilCold = cacheExpiresAt(s) - now
     // Waiting for a turn, or past a skipped ping, sends nothing, but wakes when the cache goes cold so the row says so.
     if (s.waitForTurn || s.skipping) s.pending = $.clock.after(Math.min(s.deadline - now, untilCold), () => { void arm($, s) })
     else {
-      const delay = Math.min(s.deadline - now, untilCold, Math.max(1000, s.lastRequestAt + s.every - now))
+      const delay = Math.min(s.deadline - now, untilCold, Math.max(1000, nextPingAt(s) - now))
       s.pending = $.clock.after(delay, () => { void ping($, s) })
     }
   } else {
@@ -796,9 +849,9 @@ async function ping($: EngineInterface, s: State) {
   if (isCold(s, now)) return arm($, s)
   if (awaitingPrefix(s) || s.waitForTurn || !s.lastRequestAt) return arm($, s)
   // A request since this timer was set moved the clock; schedule from it.
-  if (now - s.lastRequestAt < s.every - 1000) return arm($, s)
+  if (now < nextPingAt(s) - 1000) return arm($, s)
   // A host that slept past a retry's slot must not send it inside the last minute.
-  if (s.retries && now >= s.lastRequestAt + TTL_MS - MIN_PING_MS) return stop($, s, s.retryReason + afterRetries(s.retries))
+  if (s.retries && now >= cacheExpiresAt(s) - MIN_PING_MS) return stop($, s, s.retryReason + afterRetries(s.retries))
   if (underFloor(s)) {
     if (!s.skipSaid) $.ui.log(skipText(s))
     s.skipSaid = true
@@ -850,7 +903,7 @@ async function ping($: EngineInterface, s: State) {
     // A busy or failing API is usually brief; retry while a ping can still land a minute before the cache goes cold.
     if (reply.reason === 'api-error' && (reply.status === null || reply.status === 429 || reply.status >= 500)) {
       const wait = MIN_PING_MS * 2 ** s.retries
-      if (s.retries < MAX_RETRIES && at + wait < Math.min(s.deadline, s.lastRequestAt + TTL_MS - MIN_PING_MS)) {
+      if (s.retries < MAX_RETRIES && at + wait < Math.min(s.deadline, cacheExpiresAt(s) - MIN_PING_MS)) {
         s.retries++
         s.retryReason = reason
         // Replaces any timer set while the fork was out, such as a window extension's, so only the retry fires.
@@ -870,7 +923,14 @@ async function ping($: EngineInterface, s: State) {
   if (!warm) return stop($, s, `the ping read ${fmtTok(u.cache_read_input_tokens)} and wrote ${fmtTok(u.cache_creation_input_tokens)} tokens (${fmtUsd(usd)}), the cache was already gone`)
   s.skipSaid = false
   s.lastRequestAt = now
-  const record = { at: now, responseAt: s.lastResponseAt, model, build: s.build }
+  s.cacheExpiresAt = 0
+  const record = {
+    at: now,
+    responseAt: s.lastResponseAt,
+    model,
+    build: s.build,
+    ...(s.cacheTtlMs && s.cacheTtlMs !== TTL_MS ? { ttlMs: s.cacheTtlMs } : {}),
+  }
   // Receipt storage is optional: a failed write must not interrupt warming in this process.
   const save = sid && model && s.build && s.lastResponseAt ? persist($, s, `${KEY_WARM}:${sid}`, record).catch(() => {}) : undefined
   await Promise.all([save, arm($, s)])
@@ -947,10 +1007,11 @@ function noRewriteText(s: State, now: number): string {
 }
 
 function armedText(s: State, now: number, windowMs: number): string {
-  const delay = s.lastRequestAt && !awaitingPrefix(s) && !isCold(s, now) ? Math.max(1000, s.lastRequestAt + s.every - now) : s.every
+  const every = pingEvery(s)
+  const delay = s.lastRequestAt && !awaitingPrefix(s) && !isCold(s, now) ? Math.max(1000, nextPingAt(s) - now) : every
   if (windowMs <= delay) return `keepwarm on for ${fmtDuration(windowMs)}. At the current timing, the window ends before a ping is due; use a longer window or a shorter every period`
-  if (isCold(s, now)) return `keepwarm on for ${fmtDuration(windowMs)}. The cache is cold now, so the first ping comes ${fmtDuration(s.every)} after the next turn` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
-  return `keepwarm on for ${fmtDuration(windowMs)}, a ping ${fmtDuration(s.every)} after each idle stretch keeps the cache read, not re-written` +
+  if (isCold(s, now)) return `keepwarm on for ${fmtDuration(windowMs)}. The cache is cold now, so the first ping comes ${fmtDuration(every)} after the next turn` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
+  return `keepwarm on for ${fmtDuration(windowMs)}, a ping ${fmtDuration(every)} after each idle stretch keeps the cache read, not re-written` +
     (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
 }
 
@@ -982,7 +1043,8 @@ function card(s: State, now: number): string {
   else if (s.resumedAt) lines.push(mayBeCold(s, now) ? 'state       unknown, resumed without the time of its last response' : `state       resumed without the time of its last response, warm for up to ${fmtDuration(s.resumedAt + TTL_MS - now)} more`)
   else if (!s.lastRequestAt) lines.push('state       no request yet this session')
   else if (isCold(s, now)) lines.push(`state       COLD, last request ${fmtDuration(now - s.lastRequestAt)} ago`)
-  else lines.push(`state       warm, ${fmtDuration(s.lastRequestAt + TTL_MS - now)} left` +
+  else lines.push(`state       warm, ${fmtDuration(cacheExpiresAt(s) - now)} left` +
+    (s.cacheTtlMs && s.cacheTtlMs !== TTL_MS ? ` (${fmtDuration(s.cacheTtlMs)} cache)` : '') +
     (s.restoredPingAt === s.lastRequestAt ? ' (estimated from the last warm ping before restart)' : ''))
   lines.push(`context     ${s.ctx.toLocaleString('en-US')} tokens`)
   lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
@@ -990,7 +1052,8 @@ function card(s: State, now: number): string {
   const idle = s.always ? `off until the next turn, which arms ${fmtDuration(s.alwaysMs)} (always)` : 'off (/keepwarm to arm it for 6h00m)'
   lines.push(`keepwarm    ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
   const pings = breakEvenPings(s)
-  if (pings != null) lines.push(`break-even  up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * s.every)} of idle at one ping per ${fmtDuration(s.every)}`)
+  const every = pingEvery(s)
+  if (pings != null) lines.push(`break-even  up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * every)} of idle at one ping per ${fmtDuration(every)}`)
   lines.push(`guard       ${guardLine(s, now)}`)
   const priced = s.misses.filter(m => m.usd != null)
   const unpriced = s.misses.length - priced.length
@@ -1009,7 +1072,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cacheTtlMs: null, cacheExpiresAt: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -1232,7 +1295,7 @@ export const register: Register = (on, options) => {
         persist($, s, KEY_ALWAYS, windowMs === DEFAULT_WINDOW_MS ? true : windowMs),
         startWindow($, s, windowMs, PING_AFTER_MS),
       ])
-      const cold = isCold(s, now) ? `. The cache is cold now, so the first ping comes ${fmtDuration(s.every)} after the next turn` : ''
+      const cold = isCold(s, now) ? `. The cache is cold now, so the first ping comes ${fmtDuration(pingEvery(s))} after the next turn` : ''
       return { text: `keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '') }
     }
     if (!words.length) {
@@ -1356,8 +1419,9 @@ export const register: Register = (on, options) => {
       // Kept the moment the read returns and whatever becomes of this prompt, so another prompt deciding meanwhile, or
       // this one declined and tried again, has what it saw. The read carries no date of its own.
       const planSeq = ++s.planSeq
-      const current = await Promise.resolve($.session.usage()).then(u => u.rateLimits, () => null)
-      s.plan = planAfter(s.plan, current, 0, planSeq)
+      const currentUsage = await Promise.resolve($.session.usage()).catch(() => null)
+      s.plan = planAfter(s.plan, currentUsage?.rateLimits ?? null, 0, planSeq)
+      if (s.sid === submitSid && currentUsage) adoptPromptCache(s, currentUsage)
     }
     const model = await Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED)
     // Nothing below waits before the prompt is sent or the question opens, so it decides on what was just read; a prompt
@@ -1439,6 +1503,7 @@ export const register: Register = (on, options) => {
         gen = s.gen
       }
       s.lastRequestAt = now
+      s.cacheExpiresAt = 0
       requestAt = now
     }
     const previous = s.ctx
@@ -1544,6 +1609,7 @@ export const register: Register = (on, options) => {
       s.plan = planAfter(s.plan, usage.rateLimits, planAt, planSeq)
       const live = usage.context.tokens
       if (s.sid !== sid) return r
+      adoptPromptCache(s, usage)
       s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
       // After compaction, only the preceding requests can prove a rewrite. Summed usage cannot separate the summary.
       const writes = s.stepWrites
