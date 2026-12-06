@@ -323,6 +323,17 @@ export function planNow(plan: PlanWindow[], now: number): PlanWindow[] {
 
 const WINDOW_LABEL = { seven_day: 'weekly', five_hour: '5h' } as const
 
+/** The held figure that makes limits ask at `now`: the highest whose window still runs with the reserve or less left. */
+function closeFigure(plan: PlanWindow[], reservePct: number, now: number): PlanWindow | undefined {
+  return plan.filter(w => w.resetsAt > now && 100 - w.percentUsed <= reservePct).sort((a, b) => b.percentUsed - a.percentUsed)[0]
+}
+
+/** Says that a figure older than the one shown is what asks, so the card and the question never seem to disagree. */
+function earlierText(close: PlanWindow, shown: PlanWindow[]): string {
+  const latest = shown.find(w => w.kind === close.kind)
+  return `${latest ? `the latest ${WINDOW_LABEL[close.kind]} reading is ${latest.percentUsed}% used, but ` : ''}an earlier ${WINDOW_LABEL[close.kind]} reading of ${close.percentUsed}% still counts until its window resets`
+}
+
 export function planText(windows: PlanWindow[], now: number): string {
   return windows.map(w => `${WINDOW_LABEL[w.kind]} ${w.percentUsed}% used, ${w.resetsAt > now ? `resets in ${fmtDuration(w.resetsAt - now)}` : 'reset since'}`).join('; ')
 }
@@ -345,9 +356,9 @@ export function limitsVerdict(limits: Limits, plan: PlanWindow[], usd: number | 
   if (unseen && !limits.fableMythos) return { allow: false, why: 'guard limits is set to ask on Fable and Mythos models' }
   // A figure that shows a window close is evidence at any age until that window resets, and any one held is enough:
   // no figure is picked over another, so neither the order of a response's entries nor of the reads matters.
-  const close = plan.filter(w => w.resetsAt > now && 100 - w.percentUsed <= limits.reservePct).sort((a, b) => b.percentUsed - a.percentUsed)[0]
-  if (close) return { allow: false, why: `the ${WINDOW_LABEL[close.kind]} limit is ${close.percentUsed}% used` }
   const windows = planNow(plan, now)
+  const close = closeFigure(plan, limits.reservePct, now)
+  if (close) return { allow: false, why: windows.includes(close) ? `the ${WINDOW_LABEL[close.kind]} limit is ${close.percentUsed}% used` : earlierText(close, windows) }
   let unknown = windows.some(w => w.kind === 'seven_day') ? '' : windows.length ? 'Claude Code reports no weekly figure' : 'this process has no plan-limit reading yet'
   for (const w of unknown ? [] : windows) {
     const maxAge = w.kind === 'seven_day' ? WEEKLY_READING_MS : FIVE_HOUR_READING_MS
@@ -362,11 +373,17 @@ export function limitsVerdict(limits: Limits, plan: PlanWindow[], usd: number | 
   return { allow: true, because: unseen ? `since the reported plan limits have room (${text}); ${unseen}` : `since your plan limits have room (${text})` }
 }
 
+function earlierNote(plan: PlanWindow[], reservePct: number, now: number): string {
+  const close = closeFigure(plan, reservePct, now)
+  const shown = planNow(plan, now)
+  return close && !shown.includes(close) ? `; ${earlierText(close, [])}` : ''
+}
+
 function guardLine(s: State, now: number): string {
   if (s.limits) {
     const { reservePct, ceilingUsd, fableMythos } = s.limits
     return `limits: ask when a plan window has ${reservePct}% or less left or the rewrite is ${fmtUsd(ceilingUsd)} or more${fableMythos ? '' : ', and on Fable and Mythos models'}; ` +
-      (s.plan.length ? planText(planNow(s.plan, now), now) : 'no plan-limit reading yet, so the ceiling alone decides')
+      (s.plan.length ? planText(planNow(s.plan, now), now) + earlierNote(s.plan, reservePct, now) : 'no plan-limit reading yet, so the ceiling alone decides')
   }
   return s.guard === 'warn' ? 'warn only (/cache-tax guard refuse to be asked first)'
     : s.guard ? `ask first at ${fmtUsd(s.guard)} or more, warn below (/cache-tax guard refuse to ask at any price)`

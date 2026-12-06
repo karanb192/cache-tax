@@ -4744,6 +4744,7 @@ const fiveHour = (percentUsed: number) => ({ kind: 'five_hour', percentUsed, res
 const opusTurn = () => turn({ usage: usage({ model: OPUS }) })
 
 describe('guard limits', () => {
+  const DAY = 24 * HOUR
   test('sets, stores, shows and restores the mode; bad arguments change nothing; another mode replaces it', { plugins: [peek] }, async ($, on) => {
     mock.clock(on, { now: START })
     const store = new Map<string, unknown>([['guard', 5]])
@@ -5661,7 +5662,6 @@ describe('guard limits', () => {
     expect(w.entered).toEqual([])
   })
 
-  const DAY = 24 * HOUR
   for (const [name, entries] of [
     ['one ended a second ago and one running for a second more', [weekly(85, 70 * MIN - 1000), weekly(85, 70 * MIN + 1000)]],
     ['three with resets four minutes apart', [weekly(10, DAY), weekly(85, DAY + 4 * MIN), weekly(20, DAY + 8 * MIN)]],
@@ -5681,6 +5681,30 @@ describe('guard limits', () => {
         expect(w.entered).toEqual([])
       })
     }
+  }
+
+  for (const [earlierBy, asks] of [[1000, true], [0, false]] as const) {
+    test(`a later 20% reading whose reset is reported ${earlierBy ? 'a second earlier leaves the 95% one counting, and the card and the question both say so' : 'the same replaces the 95% one'}`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let limits: SessionRateLimit[] = [weekly(95)]
+      const w = world(on, [], { model: OPUS, rateLimits: () => limits })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard limits'))
+      await $.turn.complete(opusTurn())
+      limits = [weekly(20, 4 * DAY - earlierBy)]
+      await $.turn.complete(opusTurn())
+      const card = (await $.command.run(run('cache-tax', ''))).text
+      await clock.advance(70 * MIN)
+      const sent = await $.prompt.submit(prompt('hi'))
+      if (asks) {
+        expect(card).toMatch(/weekly 20% used, resets in [^;]+; an earlier weekly reading of 95% still counts until its window resets/)
+        expect(sent.drop).toMatch(/Asking because the latest weekly reading is 20% used, but an earlier weekly reading of 95% still counts until its window resets\./)
+      } else {
+        expect(card).toMatch(/weekly 20% used, resets in [^;]+$/m)
+        expect(sent.drop).toBe(undefined)
+      }
+      expect(w.entered).toEqual(asks ? [] : ['hi'])
+    })
   }
 
   test('a window used past its limit counts as close', async ($, on) => {
