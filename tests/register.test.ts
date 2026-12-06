@@ -1706,6 +1706,22 @@ describe('keepwarm input', () => {
     })
   }
 
+  test('a ping still out when the hour passes is not called paused, and its warm reply schedules the next', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let release = () => {}
+    const w = world(on, [warm, warm], { gate: async () => { if (w.forks.length === 1) await new Promise<void>(r => { release = r }) } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '3h every 59m'))
+    await clock.advance(59 * MIN)
+    expect(w.forks.length).toBe(1)
+    await clock.advance(1 * MIN)
+    expect(w.status.at(-1)).toBe('keepwarm 2h00m left · ping sent, waiting for its reply · 201k tokens · 1h rewrite up to $4.01')
+    release()
+    await clock.advance(59 * MIN)
+    expect(w.forks.length).toBe(2)
+  })
+
   test('every 59m pings before the cache goes cold', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, [warm])
