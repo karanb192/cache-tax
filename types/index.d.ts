@@ -26,10 +26,11 @@ export type CacheTaxStatus = {
   /** Under `refuse`, the dollar floor below which a cold send goes through with its price shown; null for none. */
   guardFloorUsd: number | null
   /**
-   * Under `/cache-tax guard limits`, its reserve and ceiling: a cold send goes through when every plan window has more
-   * than `reservePercent` left and the rewrite is under `ceilingUsd`, and asks otherwise. Null in every other mode.
+   * Under `/cache-tax guard limits`, its settings: a cold send asks when a reported plan window has `reservePercent`
+   * or less left or the rewrite reaches `ceilingUsd`, and goes through otherwise. `fableAndMythos` false asks on
+   * every Fable or Mythos send. Null in every other mode.
    */
-  guardLimits: { reservePercent: number; ceilingUsd: number } | null
+  guardLimits: { reservePercent: number; ceilingUsd: number; fableAndMythos: boolean } | null
   /**
    * Whether the cache is cold now, or null before the first turn or after compaction. An estimate from the
    * one-hour clock since the last request, not a check of the server's cache: show it as one.
