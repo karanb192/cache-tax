@@ -129,7 +129,7 @@ export type State = {
    */
   cache: CacheReport | null
   /**
-   * Bumped as each read that publishes begins: the startup read, a main response's and a turn's. What a read brings
+   * Bumped as each read that publishes begins: the startup read, a turn's and a ping's. What a read brings
    * is ordered by that number, each part on its own. `usageLanded` is the last read that landed with a context size,
    * and a context size from a read that began before it is older news. `cacheLanded` is the last read whose cache
    * report was kept, and a report from a read that began before it is older news. A read that brings no context
@@ -519,6 +519,22 @@ function keepCacheReport(s: State, usage: unknown, asOf: number, seq: number) {
   s.cache = report
 }
 
+/**
+ * Takes from the report a ping's own read brings its lifetime alone, and only a shorter one. The engine's report
+ * moves with every request, a response of a turn still running included, so a response written for five minutes
+ * while the mod still counts an hour is found here, before a ping is sent into a cache that is gone. Nothing else is
+ * taken: a longer lifetime or a later expiry may describe a request this mod never timed and would quiet the guard,
+ * and the expiry is the engine's for its last request, which need not be this mod's last ping. The shorter lifetime
+ * is counted from the last request or ping the mod timed, as between any two reports (see expiryOf).
+ */
+function keepShorterLifetime(s: State, usage: unknown, seq: number) {
+  if (seq < s.cacheLanded) return
+  const report = cacheReport(usage, 0)
+  if (!report || report.ttlMs >= ttlOf(s)) return
+  s.cacheLanded = seq
+  s.cache = { ttlMs: report.ttlMs, expiresAt: 0, asOf: 0 }
+}
+
 function isCold(s: State, now: number): boolean {
   return s.lastRequestAt > 0 && !awaitingPrefix(s) && now >= expiryOf(s)
 }
@@ -870,12 +886,15 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   s.endingSid = ''
   s.lastModel = await $.session.model()
   const sid = s.sid
+  const seated = s.sessionUsage
   const cacheSeq = ++s.usageSeq
   const cacheAsOf = s.lastRequestAt
   const usage = await $.session.usage()
   // A /clear or a resume during the read ended the conversation it was made for: its figures describe that one, and
-  // the state now belongs to the next (or to none yet), so nothing of it is published.
-  if (s.sid === sid) {
+  // the state now belongs to the next (or to none yet), so nothing of it is published. The tally object is new for
+  // each conversation, so it also tells a conversation left and come back to from the one this read began in.
+  const own = () => s.sid === sid && s.sessionUsage === seated
+  if (own()) {
     keepCacheReport(s, usage, cacheAsOf, cacheSeq)
     if (cacheSeq >= s.usageLanded && usage.context.tokens) {
       s.usageLanded = cacheSeq
@@ -884,7 +903,7 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   }
   const now = await $.clock.now()
   // A resumed transcript's last response came somewhere between its first launch and now; only the resume fields say where.
-  if (s.sid === sid) s.resumedAt = !s.lastRequestAt && usage.context.tokens ? usage.startedAt : 0
+  if (own()) s.resumedAt = !s.lastRequestAt && usage.context.tokens ? usage.startedAt : 0
   return now
 }
 
@@ -933,10 +952,16 @@ async function ping($: EngineInterface, s: State) {
   if (!s.deadline) return
   const tick = s.tick
   const model = await $.session.model()
+  // The timer reads the engine's report again as it fires: a turn still running may have been answered since the last
+  // turn ended. A read that fails leaves the ping to the last report.
+  const cacheSeq = ++s.usageSeq
+  const usage = await Promise.resolve($.session.usage()).catch(() => null)
   const now = await $.clock.now()
   // A timer set or cancelled while the clock was read (an extension, a retry, a turn) owns the window now;
   // if that left no timer, a window still open is armed again rather than left without one.
   if (s.tick !== tick) return s.pending || s.inFlight ? undefined : arm($, s)
+  // Past the check above no /clear or resume came between (each cancels the timer), so the report is this conversation's.
+  if (usage) keepShorterLifetime(s, usage, cacheSeq)
   if (model) s.lastModel = model
   // One fork at a time: the one already out re-arms when it settles. Checked after the await, and set
   // below with no await in between, so two timers can never both send.
@@ -1631,17 +1656,6 @@ export const register: Register = (on, options) => {
         largest: Math.max(was.largest, rewritten),
       }
     }
-    // The engine's report moves with each request, so it is read as each main response returns, not only when the
-    // turn ends: a tool that then runs past the lifetime this response was written under finds the row, the guard and
-    // the ping timer already on it. Only the cache report is taken. The context size waits for turn.complete, which
-    // scores the turn against the one before it. A read that fails changes nothing and never fails the turn.
-    if (!e.agentId && u) {
-      const cacheSeq = ++s.usageSeq
-      const cacheAsOf = s.lastRequestAt
-      const usage = await Promise.resolve($.session.usage()).catch(() => null)
-      if (s.sid !== sid) return r
-      if (usage) keepCacheReport(s, usage, cacheAsOf, cacheSeq)
-    }
     if (!e.agentId && u && s.gen === gen && awaitingPrefix(s) && u.cache_read_input_tokens + u.cache_creation_input_tokens > 0) {
       // A response over the new prefix can wait on a tool before turn.complete. Its summary write still scores nothing.
       s.prefixReady = true
@@ -1742,7 +1756,8 @@ export const register: Register = (on, options) => {
       const usage = await $.session.usage()
       s.plan = planAfter(s.plan, usage.rateLimits, planAt, planSeq)
       const live = usage.context.tokens
-      if (s.sid !== sid) return r
+      // The tally object is new for each conversation: it tells one left and come back to during the read from this one.
+      if (s.sid !== sid || s.sessionUsage !== sessionUsage) return r
       // An older turn's read landing after a newer one's must not bring back the report or the smaller context it
       // saw: the guard stays quiet under 50,000 tokens. Its own write is still scored, at the lifetime its own read named.
       const newest = cacheSeq >= s.usageLanded

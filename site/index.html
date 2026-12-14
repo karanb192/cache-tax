@@ -45,12 +45,12 @@
             <h2>Before your break</h2>
             <p>Run <code>/keepwarm 90m</code> for a 90-minute window. After 50 idle minutes, Cache Tax sends a model request over the session to refresh its cache.</p>
             <p>Each ping checks its usage. No cache reads, or writes reaching 10% of reads, stop the loop. The idle spending limit can skip further pings before the window ends, leaving the cache to go cold. <code>/keepwarm off</code> stops it too. An already-cold session waits for your next turn before pinging.</p>
-            <p><code>/keepwarm always</code> keeps every session warm until six hours after its last turn, so any break up to six hours stays warm. Pings cost tokens in every session it covers, including ones you never come back to.</p>
+            <p><code>/keepwarm always</code> opens a warming window on every session until six hours after its last turn. On a one-hour cache that covers a break of up to six hours, unless the idle spending limit stops the pings first; on a five-minute cache no ping goes out at the default period. Pings cost tokens in every session it covers, including ones you never come back to.</p>
           </div>
           <div>
             <h2>When you return cold</h2>
             <p>For a context of at least 50,000 tokens, the guard asks before your ordinary message goes out when its clock says cold. That clock follows the cache lifetime Claude Code reports, one hour or five minutes. You see the estimated rewrite cost, then choose Send anyway or Don't send. Where nobody can answer, it stops the message once and the resend goes through.</p>
-            <p>By default, a detected cold write automatically arms a keepwarm window of at least three hours; pings may stop sooner at the idle spending limit. On a five-minute cache it does not arm, because a ping every 50 minutes cannot hold that cache. The Auto keepwarm option in <code>/config</code> turns automatic warming off.</p>
+            <p>By default, a detected cold write automatically arms a keepwarm window of at least three hours; pings may stop sooner at the idle spending limit. On a five-minute cache at the default 50-minute period it does not arm, because no ping could hold that cache. The Auto keepwarm option in <code>/config</code> turns automatic warming off.</p>
             <p>While keepwarm is armed, a row above the prompt shows warm or cold, the countdown, the rewrite estimate and the last ping. <code>/cache-tax</code> shows the full card: context size, cold cost, guard setting, this session’s cold writes, cache reads and writes, and warming spend.</p>
           </div>
         </div>
