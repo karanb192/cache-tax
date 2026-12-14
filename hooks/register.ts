@@ -129,12 +129,16 @@ export type State = {
    */
   cache: CacheReport | null
   /**
-   * Bumped as the startup read and each turn's read begin; `usageLanded` is the number of the last one that landed
-   * with a context size. A read that began before it is older news and publishes nothing: not its cache report, not
-   * its context size. A read that brings no context size does not move it, so it cannot silence a turn's own figures.
+   * Bumped as each read that publishes begins: the startup read, a main response's and a turn's. What a read brings
+   * is ordered by that number, each part on its own. `usageLanded` is the last read that landed with a context size,
+   * and a context size from a read that began before it is older news. `cacheLanded` is the last read whose cache
+   * report was kept, and a report from a read that began before it is older news. A read that brings no context
+   * size, or no report this mod can read, moves neither for that part, so it cannot silence an older read that
+   * still holds the newest one.
    */
   usageSeq: number
   usageLanded: number
+  cacheLanded: number
   /** When the last main turn's response ended: what a resumed process's seconds_since_last_response counts from. */
   lastResponseAt: number
   build: string
@@ -503,12 +507,16 @@ export function cacheReport(usage: unknown, asOf: number): CacheReport | null {
 
 /**
  * Keeps the report of a usage read, whole or not at all. `asOf` is the cache clock taken as the read began: a request
- * since then leaves the report its lifetime but not its expiry (see expiryOf). A read with no readable report changes
- * nothing. Call only for a read that began after every one that has landed (State.usageLanded), in its own conversation.
+ * since then leaves the report its lifetime but not its expiry (see expiryOf). `seq` is the number the read took as it
+ * began: a report older than the one already kept is dropped, and a read with no readable report changes nothing
+ * (State.cacheLanded). Call only in the read's own conversation.
  */
-function keepCacheReport(s: State, usage: unknown, asOf: number) {
+function keepCacheReport(s: State, usage: unknown, asOf: number, seq: number) {
+  if (seq < s.cacheLanded) return
   const report = cacheReport(usage, asOf)
-  if (report) s.cache = report
+  if (!report) return
+  s.cacheLanded = seq
+  s.cache = report
 }
 
 function isCold(s: State, now: number): boolean {
@@ -635,7 +643,7 @@ function mayBeCold(s: State, now: number): boolean {
 /** The line for a resumed session whose last response time never arrived: the cache may be cold, and this is what that would cost. */
 function unknownText(s: State): string {
   const price = priceOf(s.lastModel, s.ctx)
-  const rate = price ? `$${price[1]}/MTok` : 'the cache-write rate'
+  const rate = price ? `$${writeRate(price, ttlOf(s))}/MTok` : 'the cache-write rate'
   return `resumed with up to ${s.ctx.toLocaleString('en-US')} tokens of context and no time of its last response, so the cache may be cold. ` +
     `If it is, this message re-writes them at ${rate} = ${fmtUsd(coldUsd(s))}.`
 }
@@ -861,19 +869,22 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   s.sid = id ?? await $.session.id()
   s.endingSid = ''
   s.lastModel = await $.session.model()
+  const sid = s.sid
   const cacheSeq = ++s.usageSeq
   const cacheAsOf = s.lastRequestAt
   const usage = await $.session.usage()
-  if (cacheSeq >= s.usageLanded) {
-    keepCacheReport(s, usage, cacheAsOf)
-    if (usage.context.tokens) {
+  // A /clear or a resume during the read ended the conversation it was made for: its figures describe that one, and
+  // the state now belongs to the next (or to none yet), so nothing of it is published.
+  if (s.sid === sid) {
+    keepCacheReport(s, usage, cacheAsOf, cacheSeq)
+    if (cacheSeq >= s.usageLanded && usage.context.tokens) {
       s.usageLanded = cacheSeq
       s.ctx = usage.context.tokens
     }
   }
   const now = await $.clock.now()
   // A resumed transcript's last response came somewhere between its first launch and now; only the resume fields say where.
-  s.resumedAt = !s.lastRequestAt && usage.context.tokens ? usage.startedAt : 0
+  if (s.sid === sid) s.resumedAt = !s.lastRequestAt && usage.context.tokens ? usage.startedAt : 0
   return now
 }
 
@@ -1164,7 +1175,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, usageLanded: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -1620,6 +1631,17 @@ export const register: Register = (on, options) => {
         largest: Math.max(was.largest, rewritten),
       }
     }
+    // The engine's report moves with each request, so it is read as each main response returns, not only when the
+    // turn ends: a tool that then runs past the lifetime this response was written under finds the row, the guard and
+    // the ping timer already on it. Only the cache report is taken. The context size waits for turn.complete, which
+    // scores the turn against the one before it. A read that fails changes nothing and never fails the turn.
+    if (!e.agentId && u) {
+      const cacheSeq = ++s.usageSeq
+      const cacheAsOf = s.lastRequestAt
+      const usage = await Promise.resolve($.session.usage()).catch(() => null)
+      if (s.sid !== sid) return r
+      if (usage) keepCacheReport(s, usage, cacheAsOf, cacheSeq)
+    }
     if (!e.agentId && u && s.gen === gen && awaitingPrefix(s) && u.cache_read_input_tokens + u.cache_creation_input_tokens > 0) {
       // A response over the new prefix can wait on a tool before turn.complete. Its summary write still scores nothing.
       s.prefixReady = true
@@ -1725,9 +1747,9 @@ export const register: Register = (on, options) => {
       // saw: the guard stays quiet under 50,000 tokens. Its own write is still scored, at the lifetime its own read named.
       const newest = cacheSeq >= s.usageLanded
       const turnTtl = cacheReport(usage, cacheAsOf)?.ttlMs ?? ttlOf(s)
+      keepCacheReport(s, usage, cacheAsOf, cacheSeq)
       if (newest) {
         s.usageLanded = cacheSeq
-        keepCacheReport(s, usage, cacheAsOf)
         s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
       }
       // After compaction, only the preceding requests can prove a rewrite. Summed usage cannot separate the summary.
