@@ -6814,6 +6814,8 @@ describe('the Prices option', () => {
     expect(pricesFrom({ prices: '{"fable-5-3": [0.2, 16, 40]}' })).toEqual({ prices: { 'fable-5-3': [0.2, 16, 40] }, error: null })
     expect(pricesFrom({ prices: '{"claude-fable-5-3[1m]": [0.2, 16, 40], "us.anthropic.claude-opus-5-5-v1:0": [1, 2, 3]}' }))
       .toEqual({ prices: { 'fable-5-3': [0.2, 16, 40], 'opus-5-5': [1, 2, 3] }, error: null })
+    // One spelling typed twice is JSON's to settle before this mod sees it: the last one stands, as the README says.
+    expect(pricesFrom({ prices: '{"fable-5-3": [0.2, -16, 40], "fable-5-3": [0.2, 16, 40]}' })).toEqual({ prices: { 'fable-5-3': [0.2, 16, 40] }, error: null })
   })
 
   test('a row for a listed model replaces its price in the card and the guard, and the card says the price is yours', own('{"fable-5-1": [0.1, 12.5, 20]}'), async ($, on) => {
@@ -6823,7 +6825,9 @@ describe('the Prices option', () => {
     await $.turn.complete(turn())
     const text = await card($)
     expect(text).toMatch('cold cost   $2.50 to re-write it (warm turn $0.02)')
-    expect(text).toMatch(/^prices      yours, from the Prices option, not list price: \$0\.1 cache read, \$12\.5 1h cache write, \$20 output per MTok$/m)
+    expect(text).toMatch(/^prices      yours for this model, from the Prices option, not list price$/m)
+    // A negotiated rate is not for a screenshot: the card names no figure of the row.
+    expect(text).not.toMatch(/12\.5/)
     await clock.advance(61 * MIN)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Sending this re-writes up to 200,000 tokens at \$12\.5\/MTok = \$2\.50/)
     expect(ignored(w.logs)).toEqual([])
@@ -6836,18 +6840,56 @@ describe('the Prices option', () => {
     await $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-3' }) }))
     const text = await card($)
     expect(text).toMatch('cold cost   $3.20 to re-write it (warm turn $0.04)')
-    expect(text).toMatch(/^prices      yours, from the Prices option, not list price: \$0\.2 cache read, \$16 1h cache write, \$40 output per MTok$/m)
+    expect(text).toMatch(/^prices      yours for this model, from the Prices option, not list price$/m)
     expect(w.logs).toEqual([])
   })
 
-  test('a model the option does not name keeps its built-in row, and its card carries no mark', own('{"fable-5-3": [0.2, 16, 40]}'), async ($, on) => {
+  test('a model the option does not name keeps its built-in row, and its card says which models are yours', own('{"fable-5-3": [0.2, 16, 40], "claude-opus-5-5": [0.4, 8, 20]}'), async ($, on) => {
     mock.clock(on, { now: START })
     world(on, [], big)
     await $.session.start(session)
     await $.turn.complete(turn())
     const text = await card($)
     expect(text).toMatch('cold cost   $4.00 to re-write it (warm turn $0.05)')
-    expect(text).not.toMatch(/^prices /m)
+    // The session's totals price each write by the model that made it, so a card on a list-price model still says so.
+    expect(text).toMatch(/^prices      list price for this model; the Prices option sets fable-5-3, opus-5-5, and this session's totals use it for those$/m)
+  })
+
+  test('a cold write paid at your row stays marked in the totals after a switch to a list-price model', own('{"claude-fable-5-3": [0.2, 16, 40]}'), async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [], big)
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-3' }) }))
+    await clock.advance(61 * MIN)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-3', cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await $.turn.complete(turn())
+    const text = await card($)
+    expect(text).toMatch(/1 cold write paid.*\$3\.20/)
+    expect(text).toMatch(/^prices      list price for this model; the Prices option sets fable-5-3, and this session's totals use it for those$/m)
+  })
+
+  for (const [setting, asks] of [['guard refuse 0.82', /= \$0\.82/], ['guard limits $0.82', /Asking because the rewrite reaches your \$0\.82 ceiling\./]] as const) {
+    test(`a rate that is no exact binary number still meets ${setting}, set at the price on screen`, own('{"fable-5-1": [0.1, 4.1, 20]}'), async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, [], { ...big, rateLimits: [weekly(10)] })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      // 200,000 tokens at $4.1 is $0.82 on paper and 0.8199999999999998 in binary.
+      expect(await card($)).toMatch('cold cost   $0.82 to re-write it')
+      expect(await card($)).toMatch('break-even  up to 41 pings')
+      await $.command.run(run('cache-tax', setting))
+      await clock.advance(61 * MIN)
+      expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(asks)
+      expect(w.entered).toEqual([])
+    })
+  }
+
+  test('a resumed session is quoted at your row, not at Claude Code\'s list-price estimate', own('{"fable-5-1": [0.1, 12.5, 20]}'), async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], big)
+    await $.session.start(session)
+    await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true, estimated_cache_write_usd: 4 })
+    expect(w.logs).toEqual(['resuming cold. The first message re-writes 200,000 tokens, about $2.50. /clear and paste a summary if you only need the conclusions.'])
   })
 
   test('a row stands at every prompt length: the built-in long-prompt tier is not mixed in', own('{"haiku-5-5": [0.02, 0.4, 1]}'), async ($, on) => {

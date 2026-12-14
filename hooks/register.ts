@@ -325,7 +325,9 @@ function writeRate(price: Price, ttlMs: number): number {
 
 function coldUsd(s: State): number | null {
   const price = priceOf(s.lastModel, s.ctx)
-  return price ? s.ctx * writeRate(price, ttlOf(s)) / 1e6 : null
+  // Counted in whole millionths of a dollar. A rate such as 4.1 is no exact binary number: 200,000 tokens at it come to
+  // a hair under $0.82, and a guard floor or ceiling set at the $0.82 on screen would let that send through.
+  return price ? Math.round(s.ctx * writeRate(price, ttlOf(s))) / 1e6 : null
 }
 
 /** The guard setting a stored value names; a limits record that does not parse is null. */
@@ -491,7 +493,8 @@ function pingUsd(u: { input_tokens: number; output_tokens: number; cache_read_in
 function breakEvenPings(s: State): number | null {
   const price = priceOf(s.lastModel, s.ctx)
   if (!price || s.ctx <= 0) return null
-  return Math.floor(writeRate(price, ttlOf(s)) / price[0])
+  // The sliver keeps a quotient that is a whole number on paper (4.1 / 0.1) from landing a hair under it.
+  return Math.floor(writeRate(price, ttlOf(s)) / price[0] + 1e-9)
 }
 
 function awaitingPrefix(s: State): boolean {
@@ -691,7 +694,9 @@ export function seedFromResume(s: State, e: ResumeFields, now: number): string |
   s.prefixReady = false
   s.preCompactCtx = 0
   if (e.prompt_cache_likely_expired !== true || s.ctx < BIG_TOKENS) return null
-  const usd = typeof e.estimated_cache_write_usd === 'number' ? fmtUsd(e.estimated_cache_write_usd) : fmtUsd(coldUsd(s))
+  // Claude Code's own estimate is at its list price. A model the Prices option sets is quoted at that row here too,
+  // as on the card and in the guard's question.
+  const usd = typeof e.estimated_cache_write_usd === 'number' && !userPriced(s.lastModel) ? fmtUsd(e.estimated_cache_write_usd) : fmtUsd(coldUsd(s))
   return `resuming cold. The first message re-writes ${s.ctx.toLocaleString('en-US')} tokens, about ${usd}. /clear and paste a summary if you only need the conclusions.`
 }
 
@@ -1220,9 +1225,12 @@ function card(s: State, now: number): string {
     (s.restoredPingAt === s.lastRequestAt ? ' (estimated from the last warm ping before restart)' : ''))
   lines.push(`context     ${s.ctx.toLocaleString('en-US')} tokens`)
   lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
-  // A card is screenshotted and shared: figures at a rate the user typed must not pass for list price.
-  const own = userPriced(s.lastModel) ? priceOf(s.lastModel, s.ctx) : null
-  if (own) lines.push(`prices      yours, from the Prices option, not list price: $${own[0]} cache read, $${own[1]} 1h cache write, $${own[2]} output per MTok`)
+  // A card is screenshotted and shared: figures at a rate the user typed must not pass for list price. The rates
+  // themselves stay off it, since a negotiated rate is not for a screenshot. The session's totals price each write and
+  // ping by the model that made it, so a session with any row of its own says which models those are.
+  const ownRows = Object.keys(userPrices)
+  if (userPriced(s.lastModel)) lines.push('prices      yours for this model, from the Prices option, not list price')
+  else if (ownRows.length) lines.push(`prices      list price for this model; the Prices option sets ${ownRows.join(', ')}, and this session's totals use it for those`)
   const always = s.always ? ' (always)' : ''
   const idle = s.always ? `off until the next turn, which arms ${fmtDuration(s.alwaysMs)} (always)` : 'off (/keepwarm to arm it for 6h00m)'
   lines.push(`keepwarm    ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
