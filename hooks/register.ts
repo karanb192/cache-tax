@@ -246,11 +246,12 @@ export function pricesFrom(options: Record<string, unknown> | undefined): { pric
   if (!value || typeof value !== 'object' || Array.isArray(value)) return none('it is not a JSON object of model to [cache read, 1h cache write, output]')
   const rows: Array<[string, Price]> = []
   for (const [name, row] of Object.entries(value)) {
-    const family = familyOf(name)
+    // The name as the table would key it, and fit for the one line that reports it: no line break or control character.
+    const family = familyOf(name).replace(/[\u0000-\u001f\u007f]/g, '?')
     if (!family) return none('an entry names no model')
     if (rows.some(([seen]) => seen === family)) return none(`it names ${family} twice`)
     if (!Array.isArray(row) || row.length !== 3 || !row.every(n => typeof n === 'number' && Number.isFinite(n) && n > 0)) {
-      return none(`the entry for ${name} is not three positive numbers: [cache read, 1h cache write, output] in dollars per million tokens`)
+      return none(`the entry for ${family} is not three positive numbers: [cache read, 1h cache write, output] in dollars per million tokens`)
     }
     rows.push([family, [row[0], row[1], row[2]]])
   }
@@ -325,9 +326,16 @@ function writeRate(price: Price, ttlMs: number): number {
 
 function coldUsd(s: State): number | null {
   const price = priceOf(s.lastModel, s.ctx)
-  // Counted in whole millionths of a dollar. A rate such as 4.1 is no exact binary number: 200,000 tokens at it come to
-  // a hair under $0.82, and a guard floor or ceiling set at the $0.82 on screen would let that send through.
-  return price ? Math.round(s.ctx * writeRate(price, ttlOf(s))) / 1e6 : null
+  return price ? s.ctx * writeRate(price, ttlOf(s)) / 1e6 : null
+}
+
+/**
+ * Whether a dollar figure reaches a floor or ceiling the user set. A rate such as 4.1 is no exact binary number:
+ * 200,000 tokens at it come to a hair under $0.82, and a threshold set at the $0.82 on screen must still be met. A
+ * billionth of a dollar covers that hair and decides nothing else.
+ */
+function reaches(usd: number, threshold: number): boolean {
+  return usd >= threshold - 1e-9
 }
 
 /** The guard setting a stored value names; a limits record that does not parse is null. */
@@ -438,7 +446,7 @@ export function limitsVerdict(limits: Limits, plan: PlanWindow[], usd: number | 
   const family = familyOf(model)
   if (!model) return { allow: false, why: 'the model is not known' }
   if (usd == null) return { allow: false, why: 'the rewrite has no price' }
-  if (usd >= limits.ceilingUsd) return { allow: false, why: `the rewrite reaches your ${fmtUsd(limits.ceilingUsd)} ceiling` }
+  if (reaches(usd, limits.ceilingUsd)) return { allow: false, why: `the rewrite reaches your ${fmtUsd(limits.ceilingUsd)} ceiling` }
   // Fable draws on its own share of the weekly limit, which Claude Code does not report to mods.
   const unseen = family.startsWith('fable') ? 'the Fable share of the weekly limit is not reported to mods'
     : family.startsWith('mythos') ? 'which share of the weekly limit Mythos draws on is not documented' : ''
@@ -1230,7 +1238,7 @@ function card(s: State, now: number): string {
   // ping by the model that made it, so a session with any row of its own says which models those are.
   const ownRows = Object.keys(userPrices)
   if (userPriced(s.lastModel)) lines.push('prices      yours for this model, from the Prices option, not list price')
-  else if (ownRows.length) lines.push(`prices      list price for this model; the Prices option sets ${ownRows.join(', ')}, and this session's totals use it for those`)
+  else if (ownRows.length) lines.push(`prices      ${priceOf(s.lastModel, s.ctx) ? 'list price' : 'none'} for this model; the Prices option sets ${ownRows.join(', ')}, and this session's totals use it for those`)
   const always = s.always ? ' (always)' : ''
   const idle = s.always ? `off until the next turn, which arms ${fmtDuration(s.alwaysMs)} (always)` : 'off (/keepwarm to arm it for 6h00m)'
   lines.push(`keepwarm    ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
@@ -1645,7 +1653,7 @@ export const register: Register = (on, options) => {
     const guard = s.guard
     const limits = s.limits
     const optedIn = guardLoaded && headless && sendHeadless && !explicitRefuse && !limits && e.origin.kind === 'sdk' && guard === 0
-    const under = guard !== 'warn' && usd != null && usd < guard
+    const under = guard !== 'warn' && usd != null && !reaches(usd, guard)
     const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, usd, s.lastModel, at) : null
     const roomy = verdict?.allow === true
     if (guard === 'warn' || unattended || under || optedIn || roomy) {

@@ -6884,6 +6884,29 @@ describe('the Prices option', () => {
     })
   }
 
+  test('a floor typed to the last digit of the estimate is still met: nothing is rounded before the comparison', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const haiku = 'claude-haiku-5-5'
+    const w = world(on, [], { live: { tokens: 200002 }, model: haiku, promptCache: { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN, recacheTokens: 200002 } })
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: haiku }) }))
+    // 200,002 tokens at the long-prompt five-minute rate, $0.625 per million.
+    await $.command.run(run('cache-tax', 'guard refuse 0.12500125'))
+    await clock.advance(6 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/= \$0\.13/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a model with no row of either kind says so beside the models that are yours', own('{"fable-5-3": [0.2, 16, 40]}'), async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], big)
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-opus-9' }) }))
+    const text = await card($)
+    expect(text).toMatch('cold cost   n/a to re-write it (warm turn n/a)')
+    expect(text).toMatch(/^prices      none for this model; the Prices option sets fable-5-3, and this session's totals use it for those$/m)
+  })
+
   test('a resumed session is quoted at your row, not at Claude Code\'s list-price estimate', own('{"fable-5-1": [0.1, 12.5, 20]}'), async ($, on) => {
     mock.clock(on, { now: START + 3 * HOUR })
     const w = world(on, [], big)
@@ -6921,6 +6944,7 @@ describe('the Prices option', () => {
     ['a bare number', '12.5', /it is not a JSON object/],
     ['one model named twice', '{"fable-5-1": [0.1, 12.5, 20], "claude-fable-5-1": [0.3, 13, 21]}', /it names fable-5-1 twice/],
     ['one bad row beside a good one', '{"fable-5-1": [0.1, 12.5, 20], "opus-5-5": [1, 2]}', /the entry for opus-5-5 is not three positive numbers/],
+    ['a line break inside a model name', '{"fable\\n5-1": [0.1, 12.5]}', /the entry for fable-5-1 is not three positive numbers/],
   ]
   for (const [name, value, why] of malformed) {
     test(`${name} is ignored whole: every built-in price stands, and one line says why`, own(value), async ($, on) => {
@@ -6935,6 +6959,7 @@ describe('the Prices option', () => {
       expect(ignored(w.logs).length).toBe(1)
       expect(ignored(w.logs)[0]).toMatch(why)
       expect(ignored(w.logs)[0]).toMatch(/Every price is the built-in one\.$/)
+      expect(ignored(w.logs)[0]).not.toMatch(/[\n\r]/)
     })
   }
 })
