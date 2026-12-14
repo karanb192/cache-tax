@@ -1349,7 +1349,8 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     if (ownPrices.error && !pricesErrorTold) {
       pricesErrorTold = true
-      $.ui.log(`cache-tax: the Prices option was ignored: ${ownPrices.error}. Every price is the built-in one.`)
+      // Claude Code leads a mod's line with the mod's name, so the line does not repeat it.
+      $.ui.log(`the Prices option was ignored: ${ownPrices.error}. Every price is the built-in one.`)
     }
     headless = !e.isInteractive
     // `display: status` leaves the row above the prompt to others and shows the state as a status entry.

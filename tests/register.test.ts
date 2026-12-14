@@ -6958,7 +6958,7 @@ describe('the Prices option', () => {
       await $.session.start(session)
       expect(ignored(w.logs).length).toBe(1)
       expect(ignored(w.logs)[0]).toMatch(why)
-      expect(ignored(w.logs)[0]).toMatch(/Every price is the built-in one\.$/)
+      expect(ignored(w.logs)[0]).toMatch(/^the Prices option was ignored: .* Every price is the built-in one\.$/)
       expect(ignored(w.logs)[0]).not.toMatch(/[\n\r]/)
     })
   }
