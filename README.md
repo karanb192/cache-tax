@@ -261,7 +261,7 @@ claude plugin validate .claude-plugin/plugin.json
 claude plugin test .
 ```
 
-The [517 tests](tests/register.test.ts) use a mock clock and engine. They cover:
+The [519 tests](tests/register.test.ts) use a mock clock and engine. They cover:
 
 - **Cache lifetime:** a five-minute cache asks at minute six at the five-minute price; the reported expiry decides to the second while it describes the last request, and a ping or a later request counts the lifetime from itself; reports change in both directions, an unreadable one is dropped whole, one that says nothing is cached is cold at once, an older read landing late brings neither its report nor its smaller context, a cold send is judged on the last turn's report and not on one read at the send, a rewrite whose turn lands after the next one is scored once at its own lifetime, and one read for a conversation that ended does not reach the next. On resume the engine's expired verdict inside the hour names the five-minute cache, and its rewrite estimate names none. No ping goes out at a period the cache does not live through, and a five-minute ping receipt is good for five minutes after a restart.
 - **Auto keepwarm option:** off scores a paid cold write without arming keepwarm and says so in the refusal and the question; a window armed by hand is promised until its deadline and keeps pinging; always still renews for six hours.
