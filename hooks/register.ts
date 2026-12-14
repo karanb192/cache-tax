@@ -219,8 +219,52 @@ function familyOf(model: string | null): string {
   return m.replace(/[\s.]+/g, '-').replace(/^claude-/, '').replace(/[-@]20\d{6}$/, '')
 }
 
+/**
+ * Rows the "Prices" option names, keyed like the built-in table. Set in register. A row here stands in for the
+ * family's built-in one at every prompt length (a user's rate is never mixed with a list-price tier), or adds a family
+ * the table does not list.
+ */
+let userPrices: Record<string, Price> = {}
+
+/**
+ * Reads the "prices" option: JSON of model to [cache read, 1h cache write, output] in dollars per million tokens, the
+ * built-in table's order, with a model named as the table does or by its full id. Taken whole or not at all: an entry
+ * that is not three positive numbers leaves every built-in price as it is, and `error` says which, so a typo can
+ * neither zero a price nor apply half of what was typed.
+ */
+export function pricesFrom(options: Record<string, unknown> | undefined): { prices: Record<string, Price>; error: string | null } {
+  const none = (error: string | null) => ({ prices: {}, error })
+  let value = options?.prices
+  if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) return none(null)
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value)
+    } catch {
+      return none('it is not valid JSON')
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return none('it is not a JSON object of model to [cache read, 1h cache write, output]')
+  const rows: Array<[string, Price]> = []
+  for (const [name, row] of Object.entries(value)) {
+    const family = familyOf(name)
+    if (!family) return none('an entry names no model')
+    if (rows.some(([seen]) => seen === family)) return none(`it names ${family} twice`)
+    if (!Array.isArray(row) || row.length !== 3 || !row.every(n => typeof n === 'number' && Number.isFinite(n) && n > 0)) {
+      return none(`the entry for ${name} is not three positive numbers: [cache read, 1h cache write, output] in dollars per million tokens`)
+    }
+    rows.push([family, [row[0], row[1], row[2]]])
+  }
+  return { prices: Object.fromEntries(rows), error: null }
+}
+
+/** Whether the price in use for this model came from the "Prices" option and not the built-in table. */
+function userPriced(model: string | null): boolean {
+  return Object.hasOwn(userPrices, familyOf(model))
+}
+
 function priceOf(model: string | null, promptTokens: number): Price | null {
   const family = familyOf(model)
+  if (Object.hasOwn(userPrices, family)) return userPrices[family] ?? null
   if (promptTokens > LONG_PROMPT_TOKENS && Object.hasOwn(LONG_PRICES, family)) return LONG_PRICES[family] ?? null
   return Object.hasOwn(PRICES, family) ? (PRICES[family] ?? null) : null
 }
@@ -260,7 +304,7 @@ function fmtTok(n: number): string {
 function tellUnpriced($: EngineInterface, s: State) {
   if (!s.lastModel || s.unpricedTold === s.lastModel || priceOf(s.lastModel, s.ctx)) return
   s.unpricedTold = s.lastModel
-  $.ui.log(`cache-tax: no price row for ${s.lastModel} yet, so dollar figures show n/a. Token counts are unaffected.`)
+  $.ui.log(`cache-tax: no price row for ${s.lastModel} yet, so dollar figures show n/a. Token counts are unaffected. The Prices option in /config can add a row.`)
 }
 
 /**
@@ -1176,6 +1220,9 @@ function card(s: State, now: number): string {
     (s.restoredPingAt === s.lastRequestAt ? ' (estimated from the last warm ping before restart)' : ''))
   lines.push(`context     ${s.ctx.toLocaleString('en-US')} tokens`)
   lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
+  // A card is screenshotted and shared: figures at a rate the user typed must not pass for list price.
+  const own = userPriced(s.lastModel) ? priceOf(s.lastModel, s.ctx) : null
+  if (own) lines.push(`prices      yours, from the Prices option, not list price: $${own[0]} cache read, $${own[1]} 1h cache write, $${own[2]} output per MTok`)
   const always = s.always ? ' (always)' : ''
   const idle = s.always ? `off until the next turn, which arms ${fmtDuration(s.alwaysMs)} (always)` : 'off (/keepwarm to arm it for 6h00m)'
   lines.push(`keepwarm    ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
@@ -1209,6 +1256,9 @@ export function freshState(): State {
 export const register: Register = (on, options) => {
   autoWarm = autoWarmFrom(options)
   pingFloor = pingFloorFrom(options)
+  const ownPrices = pricesFrom(options)
+  userPrices = ownPrices.prices
+  let pricesErrorTold = false
   const s = freshState()
   s.display = displayOf(options)
   let headless = false
@@ -1281,6 +1331,10 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     guardLoaded = false
     const r = await next(e)
+    if (ownPrices.error && !pricesErrorTold) {
+      pricesErrorTold = true
+      $.ui.log(`cache-tax: the Prices option was ignored: ${ownPrices.error}. Every price is the built-in one.`)
+    }
     headless = !e.isInteractive
     // `display: status` leaves the row above the prompt to others and shows the state as a status entry.
     s.hasBand = s.display === 'band' && (e.surface === 'terminal' || e.surface === 'desktop')
