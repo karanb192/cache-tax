@@ -219,8 +219,55 @@ function familyOf(model: string | null): string {
   return m.replace(/[\s.]+/g, '-').replace(/^claude-/, '').replace(/[-@]20\d{6}$/, '')
 }
 
+/**
+ * Rows the "Prices" option names, keyed like the built-in table. Set in register. A row here stands in for the
+ * family's built-in one at every prompt length (a user's rate is never mixed with a list-price tier), or adds a family
+ * the table does not list.
+ */
+let userPrices: Record<string, Price> = {}
+
+/**
+ * Reads the "prices" option: JSON of model to [cache read, 1h cache write, output] in dollars per million tokens, the
+ * built-in table's order, with a model named as the table does or by its full id. Taken whole or not at all: an entry
+ * that is not three positive numbers leaves every built-in price as it is, and `error` says which, so a typo can
+ * neither zero a price nor apply half of what was typed.
+ */
+export function pricesFrom(options: Record<string, unknown> | undefined): { prices: Record<string, Price>; error: string | null } {
+  const none = (error: string | null) => ({ prices: {}, error })
+  let value = options?.prices
+  if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) return none(null)
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value)
+    } catch {
+      return none('it is not valid JSON')
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return none('it is not a JSON object of model to [cache read, 1h cache write, output]')
+  const rows: Array<[string, Price]> = []
+  for (const [name, row] of Object.entries(value)) {
+    // A model id is plain ASCII. Anything else is refused before the name is keyed, where a line break, a Unicode
+    // line separator or a no-break space would fold into a dash and pass for another model's row.
+    if (!/^[\x20-\x7e]*$/.test(name)) return none('a model name holds a character outside plain ASCII, such as a line break')
+    const family = familyOf(name)
+    if (!family) return none('an entry names no model')
+    if (rows.some(([seen]) => seen === family)) return none(`it names ${family} twice`)
+    if (!Array.isArray(row) || row.length !== 3 || !row.every(n => typeof n === 'number' && Number.isFinite(n) && n > 0)) {
+      return none(`the entry for ${family} is not three positive numbers: [cache read, 1h cache write, output] in dollars per million tokens`)
+    }
+    rows.push([family, [row[0], row[1], row[2]]])
+  }
+  return { prices: Object.fromEntries(rows), error: null }
+}
+
+/** Whether the price in use for this model came from the "Prices" option and not the built-in table. */
+function userPriced(model: string | null): boolean {
+  return Object.hasOwn(userPrices, familyOf(model))
+}
+
 function priceOf(model: string | null, promptTokens: number): Price | null {
   const family = familyOf(model)
+  if (Object.hasOwn(userPrices, family)) return userPrices[family] ?? null
   if (promptTokens > LONG_PROMPT_TOKENS && Object.hasOwn(LONG_PRICES, family)) return LONG_PRICES[family] ?? null
   return Object.hasOwn(PRICES, family) ? (PRICES[family] ?? null) : null
 }
@@ -260,7 +307,7 @@ function fmtTok(n: number): string {
 function tellUnpriced($: EngineInterface, s: State) {
   if (!s.lastModel || s.unpricedTold === s.lastModel || priceOf(s.lastModel, s.ctx)) return
   s.unpricedTold = s.lastModel
-  $.ui.log(`cache-tax: no price row for ${s.lastModel} yet, so dollar figures show n/a. Token counts are unaffected.`)
+  $.ui.log(`cache-tax: no price row for ${s.lastModel} yet, so dollar figures show n/a. Token counts are unaffected. The Prices option in /config can add a row.`)
 }
 
 /**
@@ -282,6 +329,15 @@ function writeRate(price: Price, ttlMs: number): number {
 function coldUsd(s: State): number | null {
   const price = priceOf(s.lastModel, s.ctx)
   return price ? s.ctx * writeRate(price, ttlOf(s)) / 1e6 : null
+}
+
+/**
+ * Whether a dollar figure reaches a floor, ceiling or budget. A rate such as 4.1 is no exact binary number: 200,000
+ * tokens at it come to a hair under $0.82, and a threshold set at the $0.82 on screen must still be met; five pings
+ * of $0.09 sum to a hair under $0.45. A billionth of a dollar covers that hair and decides nothing else.
+ */
+function reaches(usd: number, threshold: number): boolean {
+  return usd >= threshold - 1e-9
 }
 
 /** The guard setting a stored value names; a limits record that does not parse is null. */
@@ -392,7 +448,7 @@ export function limitsVerdict(limits: Limits, plan: PlanWindow[], usd: number | 
   const family = familyOf(model)
   if (!model) return { allow: false, why: 'the model is not known' }
   if (usd == null) return { allow: false, why: 'the rewrite has no price' }
-  if (usd >= limits.ceilingUsd) return { allow: false, why: `the rewrite reaches your ${fmtUsd(limits.ceilingUsd)} ceiling` }
+  if (reaches(usd, limits.ceilingUsd)) return { allow: false, why: `the rewrite reaches your ${fmtUsd(limits.ceilingUsd)} ceiling` }
   // Fable draws on its own share of the weekly limit, which Claude Code does not report to mods.
   const unseen = family.startsWith('fable') ? 'the Fable share of the weekly limit is not reported to mods'
     : family.startsWith('mythos') ? 'which share of the weekly limit Mythos draws on is not documented' : ''
@@ -447,7 +503,8 @@ function pingUsd(u: { input_tokens: number; output_tokens: number; cache_read_in
 function breakEvenPings(s: State): number | null {
   const price = priceOf(s.lastModel, s.ctx)
   if (!price || s.ctx <= 0) return null
-  return Math.floor(writeRate(price, ttlOf(s)) / price[0])
+  // The sliver keeps a quotient that is a whole number on paper (4.1 / 0.1) from landing a hair under it.
+  return Math.floor(writeRate(price, ttlOf(s)) / price[0] + 1e-9)
 }
 
 function awaitingPrefix(s: State): boolean {
@@ -647,7 +704,9 @@ export function seedFromResume(s: State, e: ResumeFields, now: number): string |
   s.prefixReady = false
   s.preCompactCtx = 0
   if (e.prompt_cache_likely_expired !== true || s.ctx < BIG_TOKENS) return null
-  const usd = typeof e.estimated_cache_write_usd === 'number' ? fmtUsd(e.estimated_cache_write_usd) : fmtUsd(coldUsd(s))
+  // Claude Code's own estimate is at its list price. A model the Prices option sets is quoted at that row here too,
+  // as on the card and in the guard's question.
+  const usd = typeof e.estimated_cache_write_usd === 'number' && !userPriced(s.lastModel) ? fmtUsd(e.estimated_cache_write_usd) : fmtUsd(coldUsd(s))
   return `resuming cold. The first message re-writes ${s.ctx.toLocaleString('en-US')} tokens, about ${usd}. /clear and paste a summary if you only need the conclusions.`
 }
 
@@ -1069,7 +1128,7 @@ function underFloor(s: State): boolean {
   const rewrite = coldUsd(s)
   const ping = nextPingUsd(s)
   return pingFloor > 0 && s.ctx > 0 && rewrite != null && ping != null && s.idleSpentUsd != null &&
-    s.idleSpentUsd + ping >= rewrite / pingFloor
+    reaches(s.idleSpentUsd + ping, rewrite / pingFloor)
 }
 
 function skipText(s: State): string {
@@ -1176,6 +1235,12 @@ function card(s: State, now: number): string {
     (s.restoredPingAt === s.lastRequestAt ? ' (estimated from the last warm ping before restart)' : ''))
   lines.push(`context     ${s.ctx.toLocaleString('en-US')} tokens`)
   lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
+  // A card is screenshotted and shared: figures at a rate the user typed must not pass for list price. The rates
+  // themselves stay off it, since a negotiated rate is not for a screenshot. The session's totals price each write and
+  // ping by the model that made it, so a session with any row of its own says which models those are.
+  const ownRows = Object.keys(userPrices)
+  if (userPriced(s.lastModel)) lines.push('prices      yours for this model, from the Prices option, not list price')
+  else if (ownRows.length) lines.push(`prices      ${priceOf(s.lastModel, s.ctx) ? 'list price' : 'none'} for this model; the Prices option sets ${ownRows.join(', ')}, and this session's totals use it for those`)
   const always = s.always ? ' (always)' : ''
   const idle = s.always ? `off until the next turn, which arms ${fmtDuration(s.alwaysMs)} (always)` : 'off (/keepwarm to arm it for 6h00m)'
   lines.push(`keepwarm    ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
@@ -1209,6 +1274,9 @@ export function freshState(): State {
 export const register: Register = (on, options) => {
   autoWarm = autoWarmFrom(options)
   pingFloor = pingFloorFrom(options)
+  const ownPrices = pricesFrom(options)
+  userPrices = ownPrices.prices
+  let pricesErrorTold = false
   const s = freshState()
   s.display = displayOf(options)
   let headless = false
@@ -1281,6 +1349,11 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     guardLoaded = false
     const r = await next(e)
+    if (ownPrices.error && !pricesErrorTold) {
+      pricesErrorTold = true
+      // Claude Code leads a mod's line with the mod's name, so the line does not repeat it.
+      $.ui.log(`the Prices option was ignored: ${ownPrices.error}. Every price is the built-in one.`)
+    }
     headless = !e.isInteractive
     // `display: status` leaves the row above the prompt to others and shows the state as a status entry.
     s.hasBand = s.display === 'band' && (e.surface === 'terminal' || e.surface === 'desktop')
@@ -1583,7 +1656,7 @@ export const register: Register = (on, options) => {
     const guard = s.guard
     const limits = s.limits
     const optedIn = guardLoaded && headless && sendHeadless && !explicitRefuse && !limits && e.origin.kind === 'sdk' && guard === 0
-    const under = guard !== 'warn' && usd != null && usd < guard
+    const under = guard !== 'warn' && usd != null && !reaches(usd, guard)
     const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, usd, s.lastModel, at) : null
     const roomy = verdict?.allow === true
     if (guard === 'warn' || unattended || under || optedIn || roomy) {
@@ -1741,6 +1814,8 @@ export const register: Register = (on, options) => {
     const u = e.usage
     if (u) {
       if (u.model) s.lastModel = u.model
+      // Kept for this turn's receipt: a later turn on another model can end while the usage read below is out.
+      const turnModel = s.lastModel
       tellUnpriced($, s)
       const prev = prevContext
       // A turn's usage is its responses summed, so a ten-step turn reports ten
@@ -1774,7 +1849,7 @@ export const register: Register = (on, options) => {
       const full = prev > 20000 && rewrote >= 0.5 * prev
       if (full || (sentCold && write > 0)) {
         // Priced per request when the steps reported usage; otherwise at the tier of the context the comeback re-sent.
-        const price = priceOf(s.lastModel, prev || s.ctx)
+        const price = priceOf(turnModel, prev || s.ctx)
         const usd = writes ? writes.priced ? writes.usd + writes.plainUsd * (turnTtl === SHORT_TTL_MS ? SHORT_WRITE_SHARE : 1) : null : price ? write * paidWriteRate(turnTtl, price, u) / 1e6 : null
         s.misses.push({ at: now, tokens: write, usd })
         // With always on, its own window governs renewal, shorter than three hours or not; the guard promised that one.

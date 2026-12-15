@@ -3,7 +3,7 @@ import type { Engine, Plugin, TestBody } from 'claude-code/testing'
 import type { CommandRunInput, ConfigSetInput, ModelForkResult, On, PromptSubmitInput, RenderPropsOf, SessionRateLimit, SessionStartInput, TurnCompleteInput, TurnUsage } from 'claude-code'
 
 import { statusIcons } from '../hooks/status-icons'
-import { autoWarmFrom, fmtDuration, freshState, parseDuration, pingFloorFrom, resetForClear, seedFromResume } from '../hooks/register'
+import { autoWarmFrom, fmtDuration, freshState, parseDuration, pingFloorFrom, pricesFrom, resetForClear, seedFromResume } from '../hooks/register'
 
 tier('user')
 
@@ -1371,7 +1371,7 @@ describe('prices', () => {
       const card = await $.command.run(run('cache-tax', ''))
       expect(card.text).toMatch('cold cost   n/a to re-write it (warm turn n/a)')
       expect(card.text).not.toMatch('break-even')
-      expect(w.logs).toEqual([`cache-tax: no price row for ${model} yet, so dollar figures show n/a. Token counts are unaffected.`])
+      expect(w.logs).toEqual([`cache-tax: no price row for ${model} yet, so dollar figures show n/a. Token counts are unaffected. The Prices option in /config can add a row.`])
     })
   }
 
@@ -6797,4 +6797,220 @@ describe('the cache lifetime Claude Code reports', () => {
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
     expect(w.logs).toEqual(['resumed with up to 200,000 tokens of context and no time of its last response, so the cache may be cold. If it is, this message re-writes them at $12.5/MTok = $2.50.'])
   })
+})
+
+describe('the Prices option', () => {
+  const big = { live: { tokens: 200000 } }
+  const card = async ($: Engine) => (await $.command.run(run('cache-tax', ''))).text ?? ''
+  const ignored = (logs: string[]) => logs.filter(line => line.includes('the Prices option was ignored'))
+  const own = (prices: string) => ({ options: { prices } })
+
+  test('reads JSON of model to three positive numbers, by the table\'s name or the full id', async () => {
+    expect(pricesFrom(undefined)).toEqual({ prices: {}, error: null })
+    expect(pricesFrom({})).toEqual({ prices: {}, error: null })
+    expect(pricesFrom({ prices: '' })).toEqual({ prices: {}, error: null })
+    expect(pricesFrom({ prices: '  ' })).toEqual({ prices: {}, error: null })
+    expect(pricesFrom({ prices: '{}' })).toEqual({ prices: {}, error: null })
+    expect(pricesFrom({ prices: '{"fable-5-3": [0.2, 16, 40]}' })).toEqual({ prices: { 'fable-5-3': [0.2, 16, 40] }, error: null })
+    expect(pricesFrom({ prices: '{"claude-fable-5-3[1m]": [0.2, 16, 40], "us.anthropic.claude-opus-5-5-v1:0": [1, 2, 3]}' }))
+      .toEqual({ prices: { 'fable-5-3': [0.2, 16, 40], 'opus-5-5': [1, 2, 3] }, error: null })
+    // One spelling typed twice is JSON's to settle before this mod sees it: the last one stands, as the README says.
+    expect(pricesFrom({ prices: '{"fable-5-3": [0.2, -16, 40], "fable-5-3": [0.2, 16, 40]}' })).toEqual({ prices: { 'fable-5-3': [0.2, 16, 40] }, error: null })
+  })
+
+  test('a row for a listed model replaces its price in the card and the guard, and the card says the price is yours', own('{"fable-5-1": [0.1, 12.5, 20]}'), async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [], big)
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    const text = await card($)
+    expect(text).toMatch('cold cost   $2.50 to re-write it (warm turn $0.02)')
+    expect(text).toMatch(/^prices      yours for this model, from the Prices option, not list price$/m)
+    // A negotiated rate is not for a screenshot: the card names no figure of the row.
+    expect(text).not.toMatch(/12\.5/)
+    await clock.advance(61 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Sending this re-writes up to 200,000 tokens at \$12\.5\/MTok = \$2\.50/)
+    expect(ignored(w.logs)).toEqual([])
+  })
+
+  test('a row for a model the table does not list prices it, with no missing-row notice', own('{"claude-fable-5-3": [0.2, 16, 40]}'), async ($, on) => {
+    mock.clock(on, { now: START })
+    const w = world(on, [], big)
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-3' }) }))
+    const text = await card($)
+    expect(text).toMatch('cold cost   $3.20 to re-write it (warm turn $0.04)')
+    expect(text).toMatch(/^prices      yours for this model, from the Prices option, not list price$/m)
+    expect(w.logs).toEqual([])
+  })
+
+  test('a model the option does not name keeps its built-in row, and its card says which models are yours', own('{"fable-5-3": [0.2, 16, 40], "claude-opus-5-5": [0.4, 8, 20]}'), async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], big)
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    const text = await card($)
+    expect(text).toMatch('cold cost   $4.00 to re-write it (warm turn $0.05)')
+    // The session's totals price each write by the model that made it, so a card on a list-price model still says so.
+    expect(text).toMatch(/^prices      list price for this model; the Prices option sets fable-5-3, opus-5-5, and this session's totals use it for those$/m)
+  })
+
+  test('a cold write paid at your row stays marked in the totals after a switch to a list-price model', own('{"claude-fable-5-3": [0.2, 16, 40]}'), async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [], big)
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-3' }) }))
+    await clock.advance(61 * MIN)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-3', cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await $.turn.complete(turn())
+    const text = await card($)
+    expect(text).toMatch(/1 cold write paid.*\$3\.20/)
+    expect(text).toMatch(/^prices      list price for this model; the Prices option sets fable-5-3, and this session's totals use it for those$/m)
+  })
+
+  for (const [setting, asks] of [['guard refuse 0.82', /= \$0\.82/], ['guard limits $0.82', /Asking because the rewrite reaches your \$0\.82 ceiling\./]] as const) {
+    test(`a rate that is no exact binary number still meets ${setting}, set at the price on screen`, own('{"fable-5-1": [0.1, 4.1, 20]}'), async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, [], { ...big, rateLimits: [weekly(10)] })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      // 200,000 tokens at $4.1 is $0.82 on paper and 0.8199999999999998 in binary.
+      expect(await card($)).toMatch('cold cost   $0.82 to re-write it')
+      expect(await card($)).toMatch('break-even  up to 41 pings')
+      await $.command.run(run('cache-tax', setting))
+      await clock.advance(61 * MIN)
+      expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(asks)
+      expect(w.entered).toEqual([])
+    })
+  }
+
+  test('a floor typed to the last digit of the estimate is still met: nothing is rounded before the comparison', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const haiku = 'claude-haiku-5-5'
+    const w = world(on, [], { live: { tokens: 200002 }, model: haiku, promptCache: { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN, recacheTokens: 200002 } })
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: haiku }) }))
+    // 200,002 tokens at the long-prompt five-minute rate, $0.625 per million.
+    await $.command.run(run('cache-tax', 'guard refuse 0.12500125'))
+    await clock.advance(6 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/= \$0\.13/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a model with no row of either kind says so beside the models that are yours', own('{"fable-5-3": [0.2, 16, 40]}'), async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], big)
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-opus-9' }) }))
+    const text = await card($)
+    expect(text).toMatch('cold cost   n/a to re-write it (warm turn n/a)')
+    expect(text).toMatch(/^prices      none for this model; the Prices option sets fable-5-3, and this session's totals use it for those$/m)
+  })
+
+  test('a resumed session is quoted at your row, not at Claude Code\'s list-price estimate', own('{"fable-5-1": [0.1, 12.5, 20]}'), async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], big)
+    await $.session.start(session)
+    await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true, estimated_cache_write_usd: 4 })
+    expect(w.logs).toEqual(['resuming cold. The first message re-writes 200,000 tokens, about $2.50. /clear and paste a summary if you only need the conclusions.'])
+  })
+
+  test('a row stands at every prompt length: the built-in long-prompt tier is not mixed in', own('{"haiku-5-5": [0.02, 0.4, 1]}'), async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { ...big, model: 'claude-haiku-5-5' })
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-haiku-5-5' }) }))
+    // 200,000 tokens is past the 100k tier, where the built-in row would quote $0.20.
+    expect(await card($)).toMatch('cold cost   $0.08 to re-write it (warm turn $0.00)')
+  })
+
+  test('on a five-minute cache the rewrite is quoted at 0.625 of your one-hour row', own('{"fable-5-1": [0.1, 16, 20]}'), async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { ...big, promptCache: { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN, recacheTokens: 200000 } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect(await card($)).toMatch('cold cost   $2.00 to re-write it (warm turn $0.02)')
+  })
+
+  test('a rewrite whose turn ends after a later turn on another model is priced at its own model\'s row', own('{"fable-5-1": [0.1, 16, 20]}'), async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    world(on, [], { ...big, usageGate: async () => {
+      if (!hold) return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    await $.prompt.submit(prompt('hi'))
+    hold = true
+    const rewriting = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await waiting
+    // A turn on a list-price model ends while the rewrite's own usage read is still out.
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-opus-5-5' }) }))
+    release()
+    await rewriting
+    // 200,000 tokens at your $16, not at the $8 of the model that answered last, which still prices what comes next.
+    const text = await card($)
+    expect(text).toMatch(/^session     1 cold write paid, \$3\.20/m)
+    expect(text).toMatch('cold cost   $1.60 to re-write it')
+  })
+
+  test('the idle budget is met at the figure on screen: five pings of $0.09 do not slip under $0.45', { options: { prices: '{"fable-5-1": [0.9, 4.5, 20]}', pingFloor: 1 } }, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    // Nothing but the read is billed, so each ping is $0.09 to the last digit.
+    const answer: ForkAnswer = { read: 100000, write: 0, out: 0, input: 0 }
+    const w = world(on, [answer, answer, answer, answer, answer], { live: { tokens: 100000 } })
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 100000, cache_creation_input_tokens: 0 }) }))
+    await $.command.run(run('keepwarm', '6h'))
+    await clock.advance(4 * 50 * MIN)
+    expect(w.forks.length).toBe(4)
+    // Four pings spent $0.36. A fifth makes $0.45 on paper and 0.44999999999999996 in the sum, which is the budget.
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(4)
+    expect(w.status.at(-1)).toMatch(/· ping skipped, idle budget \$0\.45 reached/)
+  })
+
+  const malformed: Array<[string, string, RegExp]> = [
+    ['JSON that does not parse', '{"fable-5-1": [0.1, 12.5, 20]', /it is not valid JSON/],
+    ['a negative number', '{"fable-5-1": [0.1, -12.5, 20]}', /the entry for fable-5-1 is not three positive numbers/],
+    ['a zero', '{"fable-5-1": [0, 12.5, 20]}', /the entry for fable-5-1 is not three positive numbers/],
+    ['a missing element', '{"fable-5-1": [0.1, 12.5]}', /the entry for fable-5-1 is not three positive numbers/],
+    ['a fourth element', '{"fable-5-1": [0.1, 12.5, 20, 30]}', /the entry for fable-5-1 is not three positive numbers/],
+    ['a row that is no array', '{"fable-5-1": 12.5}', /the entry for fable-5-1 is not three positive numbers/],
+    ['a number in quotes', '{"fable-5-1": [0.1, "12.5", 20]}', /the entry for fable-5-1 is not three positive numbers/],
+    ['an array where the object belongs', '[["fable-5-1", [0.1, 12.5, 20]]]', /it is not a JSON object/],
+    ['a bare number', '12.5', /it is not a JSON object/],
+    ['one model named twice', '{"fable-5-1": [0.1, 12.5, 20], "claude-fable-5-1": [0.3, 13, 21]}', /it names fable-5-1 twice/],
+    ['one bad row beside a good one', '{"fable-5-1": [0.1, 12.5, 20], "opus-5-5": [1, 2]}', /the entry for opus-5-5 is not three positive numbers/],
+    // The row itself is good: only the name is refused, where keying it first would fold the break into fable-5-1.
+    ['a line break inside a model name', '{"fable\\n5-1": [0.1, 12.5, 20]}', /a model name holds a character outside plain ASCII/],
+    ['a tab inside a model name', '{"fable\\t5-1": [0.1, 12.5, 20]}', /a model name holds a character outside plain ASCII/],
+    ['a Unicode line separator inside a model name', '{"fable\\u20285-1": [0.1, 12.5, 20]}', /a model name holds a character outside plain ASCII/],
+    ['a no-break space inside a model name', '{"fable\\u00a05-1": [0.1, 12.5, 20]}', /a model name holds a character outside plain ASCII/],
+    ['a C1 control inside a model name', '{"fable\\u00855-1": [0.1, 12.5, 20]}', /a model name holds a character outside plain ASCII/],
+    ['a zero-width space inside a model name', '{"fable-5-1\\u200b": [0.1, 12.5, 20]}', /a model name holds a character outside plain ASCII/],
+  ]
+  for (const [name, value, why] of malformed) {
+    test(`${name} is ignored whole: every built-in price stands, and one line says why`, own(value), async ($, on) => {
+      mock.clock(on, { now: START })
+      const w = world(on, [], big)
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      const text = await card($)
+      expect(text).toMatch('cold cost   $4.00 to re-write it (warm turn $0.05)')
+      expect(text).not.toMatch(/^prices /m)
+      await $.session.start(session)
+      expect(ignored(w.logs).length).toBe(1)
+      expect(ignored(w.logs)[0]).toMatch(why)
+      expect(ignored(w.logs)[0]).toMatch(/^the Prices option was ignored: .* Every price is the built-in one\.$/)
+      expect(ignored(w.logs)[0]).not.toMatch(/[\n\r]/)
+    })
+  }
 })

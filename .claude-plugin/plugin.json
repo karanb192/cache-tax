@@ -52,6 +52,12 @@
         "status"
       ],
       "default": "band"
+    },
+    "prices": {
+      "type": "string",
+      "title": "Prices",
+      "description": "Your own price rows as JSON: model to [cache read, 1h cache write, output] in dollars per million tokens, such as {\"fable-5-3\": [0.2, 16, 40]}. A row replaces the built-in one for that model, or adds a model the table does not list. Empty (the default) uses the built-in list prices.",
+      "default": ""
     }
   },
   "types": "./types/index.d.ts"
