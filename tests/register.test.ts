@@ -6955,8 +6955,10 @@ describe('the Prices option', () => {
     await $.turn.complete(turn({ usage: usage({ model: 'claude-opus-5-5' }) }))
     release()
     await rewriting
-    // 200,000 tokens at your $16, not at the $8 of the model that answered last.
-    expect(await card($)).toMatch(/^session     1 cold write paid, \$3\.20/m)
+    // 200,000 tokens at your $16, not at the $8 of the model that answered last, which still prices what comes next.
+    const text = await card($)
+    expect(text).toMatch(/^session     1 cold write paid, \$3\.20/m)
+    expect(text).toMatch('cold cost   $1.60 to re-write it')
   })
 
   test('the idle budget is met at the figure on screen: five pings of $0.09 do not slip under $0.45', { options: { prices: '{"fable-5-1": [0.9, 4.5, 20]}', pingFloor: 1 } }, async ($, on) => {
@@ -6988,8 +6990,12 @@ describe('the Prices option', () => {
     ['one model named twice', '{"fable-5-1": [0.1, 12.5, 20], "claude-fable-5-1": [0.3, 13, 21]}', /it names fable-5-1 twice/],
     ['one bad row beside a good one', '{"fable-5-1": [0.1, 12.5, 20], "opus-5-5": [1, 2]}', /the entry for opus-5-5 is not three positive numbers/],
     // The row itself is good: only the name is refused, where keying it first would fold the break into fable-5-1.
-    ['a line break inside a model name', '{"fable\\n5-1": [0.1, 12.5, 20]}', /a model name holds a line break or control character/],
-    ['a tab inside a model name', '{"fable\\t5-1": [0.1, 12.5, 20]}', /a model name holds a line break or control character/],
+    ['a line break inside a model name', '{"fable\\n5-1": [0.1, 12.5, 20]}', /a model name holds a character outside plain ASCII/],
+    ['a tab inside a model name', '{"fable\\t5-1": [0.1, 12.5, 20]}', /a model name holds a character outside plain ASCII/],
+    ['a Unicode line separator inside a model name', '{"fable\\u20285-1": [0.1, 12.5, 20]}', /a model name holds a character outside plain ASCII/],
+    ['a no-break space inside a model name', '{"fable\\u00a05-1": [0.1, 12.5, 20]}', /a model name holds a character outside plain ASCII/],
+    ['a C1 control inside a model name', '{"fable\\u00855-1": [0.1, 12.5, 20]}', /a model name holds a character outside plain ASCII/],
+    ['a zero-width space inside a model name', '{"fable-5-1\\u200b": [0.1, 12.5, 20]}', /a model name holds a character outside plain ASCII/],
   ]
   for (const [name, value, why] of malformed) {
     test(`${name} is ignored whole: every built-in price stands, and one line says why`, own(value), async ($, on) => {

@@ -246,8 +246,9 @@ export function pricesFrom(options: Record<string, unknown> | undefined): { pric
   if (!value || typeof value !== 'object' || Array.isArray(value)) return none('it is not a JSON object of model to [cache read, 1h cache write, output]')
   const rows: Array<[string, Price]> = []
   for (const [name, row] of Object.entries(value)) {
-    // Checked before the name is keyed: a line break would fold into a dash there and pass for another model's row.
-    if (/[\u0000-\u001f\u007f]/.test(name)) return none('a model name holds a line break or control character')
+    // A model id is plain ASCII. Anything else is refused before the name is keyed, where a line break, a Unicode
+    // line separator or a no-break space would fold into a dash and pass for another model's row.
+    if (!/^[\x20-\x7e]*$/.test(name)) return none('a model name holds a character outside plain ASCII, such as a line break')
     const family = familyOf(name)
     if (!family) return none('an entry names no model')
     if (rows.some(([seen]) => seen === family)) return none(`it names ${family} twice`)
