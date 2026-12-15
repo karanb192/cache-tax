@@ -34,7 +34,7 @@ const themeChange = (value: string): ConfigSetInput => ({ key: 'theme', value, p
 type ForkAnswer = null | ModelForkResult | { read: number; write: number; out?: number; input?: number }
 
 // Looser than the engine's type on purpose: the mod must cope with a report it cannot read.
-type PromptCacheFixture = { isWarm?: boolean; expiresAt?: unknown; ttl?: string; recacheTokens?: number }
+type PromptCacheFixture = { isWarm?: boolean; expiresAt?: unknown; ttl?: string; recacheTokens?: number; lastMissCauses?: unknown }
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
@@ -866,7 +866,7 @@ describe('guard', () => {
     s.ctx = 200000
     s.lastRequestAt = START - 2 * HOUR
     s.ackedAt = s.lastRequestAt
-    s.misses = [{ at: START, tokens: 200000, usd: 4 }]
+    s.misses = [{ at: START, seq: 1, tokens: 200000, usd: 4, causes: null }]
     let cancelled = false
     s.pending = { cancel: () => { cancelled = true } }
     resetForClear(s)
@@ -6133,7 +6133,7 @@ describe('the cache lifetime Claude Code reports', () => {
     await $.prompt.submit(prompt('hi'))
     await $.prompt.submit(prompt('hi'))
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
-    expect(w.logs.at(-1)).toBe('cold write of 200k tokens paid ($2.50). Keepwarm was not armed: this cache lasts 5m, and a ping every 50m cannot hold it.')
+    expect(w.logs.at(-1)).toBe('cold write of 200k tokens paid ($2.50). Claude Code named no cause for its latest miss. Keepwarm was not armed: this cache lasts 5m, and a ping every 50m cannot hold it.')
     expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(0)
@@ -7013,4 +7013,185 @@ describe('the Prices option', () => {
       expect(ignored(w.logs)[0]).not.toMatch(/[\n\r]/)
     })
   }
+})
+
+describe('why a cold write happened, as Claude Code reports it', () => {
+  const card = async ($: Engine) => (await $.command.run(run('cache-tax', ''))).text ?? ''
+  const big = { live: { tokens: 200000 } }
+  // A one-hour cache that is still warm: nothing in the clock predicts the rewrites below.
+  const report = (causes?: unknown): PromptCacheFixture => ({ isWarm: true, ttl: '1h', expiresAt: START + 2 * HOUR, recacheTokens: 200000, ...(causes === undefined ? {} : { lastMissCauses: causes }) })
+  const rewrite = () => turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) })
+  const paid = (logs: string[]) => logs.filter(line => line.startsWith('cold write of '))
+
+  test('a cold write the clock did not predict names the causes, on its line and on the card', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let current = report()
+    const w = world(on, [], { ...big, promptCache: () => current })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect(await card($)).not.toMatch(/^last miss /m)
+    await clock.advance(10 * MIN)
+    current = report(['model_changed', 'effort_changed'])
+    await $.turn.complete(rewrite())
+    expect(paid(w.logs)).toEqual(['cold write of 200k tokens paid ($4.00). Claude Code\'s likely cause for its latest miss: the model changed, the effort level changed. Keepwarm armed for up to 3h00m; pings may stop sooner at the idle spending limit. /keepwarm off to stop.'])
+    await clock.advance(12 * MIN)
+    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00\nlast miss   12m ago, 200k tokens\. Claude Code\'s likely cause for its latest miss: the model changed, the effort level changed$/m)
+  })
+
+  const said: Array<[string, unknown, string]> = [
+    ['the one-hour expiry', ['ttl_expired_1h'], 'Claude Code\'s likely cause for its latest miss: the one-hour cache had expired'],
+    ['the five-minute expiry', ['ttl_expired_5m'], 'Claude Code\'s likely cause for its latest miss: the five-minute cache had expired'],
+    ['the server side', ['likely_server_side'], 'Claude Code\'s likely cause for its latest miss: something on the server side, with no change on this one'],
+    ['a name this mod does not list, shown as it is spelled', ['overage_changed'], 'Claude Code\'s likely cause for its latest miss: overage changed'],
+    ['unknown, which is no cause', ['unknown'], 'Claude Code could not tell why its latest miss happened'],
+    ['unknown beside a cause, which leaves the cause', ['unknown', 'tools_changed'], 'Claude Code\'s likely cause for its latest miss: the tool list changed'],
+    ['an empty list', [], 'Claude Code named no cause for its latest miss'],
+    ['no list at all', undefined, 'Claude Code named no cause for its latest miss'],
+    ['a list that is a string', 'model_changed', 'Claude Code named no cause for its latest miss'],
+    ['entries that are no engine name, dropped beside one that is', ['Model\nChanged', 42, 'x'.repeat(41), 'model_changed', null], 'Claude Code\'s likely cause for its latest miss: the model changed'],
+    ['a name that is also a property of every object, shown as it is spelled', ['constructor'], "Claude Code\'s likely cause for its latest miss: constructor"],
+    ['one cause named twice', ['model_changed', 'model_changed'], 'Claude Code\'s likely cause for its latest miss: the model changed'],
+    ['more causes than fit, cut at four', ['model_changed', 'effort_changed', 'tools_changed', 'betas_changed', 'fast_mode_changed', 'system_prompt_changed'], 'Claude Code\'s likely cause for its latest miss: the model changed, the effort level changed, the tool list changed, a beta setting changed'],
+  ]
+  for (const [name, causes, text] of said) {
+    test(`the report says ${name}`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = report()
+      const w = world(on, [], { ...big, promptCache: () => current })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await clock.advance(10 * MIN)
+      current = report(causes)
+      await $.turn.complete(rewrite())
+      expect(paid(w.logs).length).toBe(1)
+      expect(paid(w.logs)[0]).toMatch(`cold write of 200k tokens paid ($4.00). ${text}. Keepwarm armed`)
+      expect(paid(w.logs)[0]).not.toMatch(/[\n\r]/)
+      expect((await card($)).split('\n')).toContain(`last miss   0m ago, 200k tokens. ${text}`)
+    })
+  }
+
+  test('with no cache report at all, neither the line nor the card speaks of a cause', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [], big)
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    await $.turn.complete(rewrite())
+    expect(paid(w.logs)).toEqual(['cold write of 200k tokens paid ($4.00). Keepwarm armed for up to 3h00m; pings may stop sooner at the idle spending limit. /keepwarm off to stop.'])
+    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00$/m)
+    expect(await card($)).not.toMatch(/^last miss /m)
+  })
+
+  test('causes reported on a turn that paid no cold write are not shown: the row is for a write this session paid', async ($, on) => {
+    mock.clock(on, { now: START })
+    const w = world(on, [], { ...big, promptCache: report(['model_changed']) })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.turn.complete(turn())
+    expect(paid(w.logs)).toEqual([])
+    expect(await card($)).not.toMatch(/^last miss /m)
+  })
+
+  test('a causes field the mod cannot read does not cost the lifetime', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [], { ...big, promptCache: { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN, lastMissCauses: 'model_changed' } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(2 * MIN)
+    expect(await card($)).toMatch(/^state       warm, 3m left \(5m cache\)$/m)
+  })
+
+  test('a lifetime the mod cannot read does not cost the causes', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let current: PromptCacheFixture = report()
+    const w = world(on, [], { ...big, promptCache: () => current })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    current = { isWarm: true, ttl: '30m', expiresAt: START + HOUR, lastMissCauses: ['model_changed'] }
+    await $.turn.complete(rewrite())
+    expect(paid(w.logs)[0]).toMatch('paid ($4.00). Claude Code\'s likely cause for its latest miss: the model changed.')
+  })
+
+  const step = async ($: Engine, turnId: string) => { for await (const c of $.turn.step({ turnId, index: 0, model: 'claude-fable-5-1', messageCount: 4 })) void c }
+
+  for (const [where, gates] of [['its usage read', 'usage'], ['the store read before it', 'store']] as const) {
+    test(`a rewrite held at ${where} while a later rewrite ends names no cause: the report's latest miss is no longer its own`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = report()
+      let hold = false
+      let release = () => {}
+      let opened = () => {}
+      const waiting = new Promise<void>(resolve => { opened = resolve })
+      const gate = async () => {
+        if (!hold) return
+        hold = false
+        await new Promise<void>(resolve => { release = resolve; opened() })
+      }
+      const w = world(on, [], { ...big, promptCache: () => current, ...(gates === 'usage' ? { usageGate: gate } : { store: new Map<string, unknown>(), storeGate: async (op: string, key: string) => { if (op === 'get' && key === 'always') await gate() } }) })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await clock.advance(10 * MIN)
+      // The first rewrite followed a model change.
+      current = report(['model_changed'])
+      hold = true
+      const first = $.turn.complete(rewrite())
+      await waiting
+      // A second one, after an effort change, ends while the first still waits. Claude Code's latest miss is now this one.
+      current = report(['effort_changed'])
+      await $.turn.complete(rewrite())
+      release()
+      await first
+      expect(paid(w.logs).map(line => line.replace(/\.( Keepwarm.*)?$/, ''))).toEqual([
+        "cold write of 200k tokens paid ($4.00). Claude Code\'s likely cause for its latest miss: the effort level changed",
+        'cold write of 200k tokens paid ($4.00)',
+      ])
+      // Both ended in the same millisecond and the first was recorded last; the row is still the later turn's.
+      expect(await card($)).toMatch(/^session     2 cold writes paid, \$8\.00\nlast miss   0m ago, 200k tokens\. Claude Code\'s likely cause for its latest miss: the effort level changed$/m)
+    })
+  }
+
+  test('a response of the next turn seen before the usage read is back leaves the rewrite without a cause', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let current = report()
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { ...big, promptCache: () => current, usageGate: async () => {
+      if (!hold) return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    current = report(['model_changed'])
+    hold = true
+    const first = $.turn.complete(rewrite())
+    await waiting
+    // The next turn's first response: whatever it missed on is now Claude Code's latest miss.
+    current = report(['tools_changed'])
+    await step($, 'next')
+    release()
+    await first
+    expect(paid(w.logs).map(line => line.replace(/ Keepwarm.*$/, ''))).toEqual(['cold write of 200k tokens paid ($4.00).'])
+    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00$/m)
+    expect(await card($)).not.toMatch(/^last miss /m)
+  })
+
+  test('a /clear starts the row afresh with the session\'s tally', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let current = report()
+    world(on, [], { ...big, promptCache: () => current })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    current = report(['model_changed'])
+    await $.turn.complete(rewrite())
+    expect(await card($)).toMatch(/^last miss /m)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    await $.session.start(session)
+    expect(await card($)).not.toMatch(/^last miss /m)
+  })
 })
