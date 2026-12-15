@@ -90,7 +90,11 @@ const LONG_PRICES: Record<string, Price> = {
 
 export type CacheReport = { ttlMs: number; expiresAt: number; asOf: number; empty?: boolean }
 type PingRecord = { at: number; read: number; write: number; input: number; output: number; usd: number | null; warm: boolean }
-type Miss = { at: number; tokens: number; usd: number | null }
+/**
+ * A cold write this session paid. `causes` is what Claude Code named as the likely causes of the last cache miss, in
+ * the usage read of the turn that paid it: empty when its report named none, null when it sent no cache report.
+ */
+type Miss = { at: number; tokens: number; usd: number | null; causes: string[] | null }
 /** warn, or refuse once when the cold-write estimate is at least this many dollars; 0 refuses any. */
 type GuardMode = 'warn' | number
 /** `/cache-tax guard limits`: ask only when a plan window has the reserve or less left, or the rewrite reaches the ceiling. */
@@ -548,6 +552,51 @@ function lapsesFirst(s: State): boolean {
 /** Why no ping goes out to a cache that lives a shorter time than the ping period. */
 function shortLifeText(s: State, every = s.every): string {
   return `this cache lasts ${ttlLabel(s)}, and a ping every ${fmtDuration(every)} cannot hold it`
+}
+
+/** The engine's words for a likely cause of a cache miss, in this mod's. Its list can grow: a name not here is shown as it is spelled. */
+const MISS_CAUSES: Record<string, string> = {
+  system_prompt_changed: 'the system prompt changed',
+  tools_changed: 'the tool list changed',
+  model_changed: 'the model changed',
+  fast_mode_changed: 'fast mode changed',
+  cache_scope_or_ttl_changed: 'the cache scope or lifetime changed',
+  betas_changed: 'a beta setting changed',
+  effort_changed: 'the effort level changed',
+  thinking_mode_changed: 'the thinking mode changed',
+  thinking_display_changed: 'the thinking display changed',
+  auto_mode_changed: 'auto mode changed',
+  ttl_expired_5m: 'the five-minute cache had expired',
+  ttl_expired_1h: 'the one-hour cache had expired',
+  likely_server_side: 'something on the server side, with no change on this one',
+}
+const MAX_MISS_CAUSES = 4
+
+/**
+ * The likely causes Claude Code names for the last cache miss, in a usage read: null when the read carries no cache
+ * report, empty when its report names none. Read apart from the lifetime (cacheReport), so a causes field this mod
+ * cannot read never costs the lifetime, and the other way round. Only names shaped like the engine's are kept, since
+ * they are printed.
+ */
+export function missCauses(usage: unknown): string[] | null {
+  if (!usage || typeof usage !== 'object') return null
+  const report = (usage as { promptCache?: unknown }).promptCache
+  if (!report || typeof report !== 'object') return null
+  const causes = (report as { lastMissCauses?: unknown }).lastMissCauses
+  if (!Array.isArray(causes)) return []
+  const named = causes.filter((c): c is string => typeof c === 'string' && /^[a-z][a-z0-9_]{0,39}$/.test(c))
+  return [...new Set(named)].slice(0, MAX_MISS_CAUSES)
+}
+
+/**
+ * What to say about a paid cold write's cause, or null with no cache report to go on. It is Claude Code's likely
+ * cause for the last miss it examined when that turn ended, and the wording keeps it that: a report, not proof.
+ */
+function causeText(causes: string[] | null): string | null {
+  if (!causes) return null
+  const named = causes.filter(c => c !== 'unknown').map(c => MISS_CAUSES[c] ?? c.replace(/_/g, ' '))
+  if (named.length) return `Likely cause, as Claude Code reports it: ${named.join(', ')}`
+  return causes.length ? 'Claude Code could not tell why the cache missed' : 'Claude Code named no cause for the miss'
 }
 
 /** The engine's report in a usage read, or null when it carries none this mod can read: both lifetimes it documents, and an expiry that is a time or absent. */
@@ -1253,6 +1302,10 @@ function card(s: State, now: number): string {
   const paid = priced.reduce((a, m) => a + (m.usd ?? 0), 0)
   const total = !unpriced ? fmtUsd(paid) : priced.length ? `${fmtUsd(paid)} and ${unpriced} with no price row` : 'no price row'
   lines.push(`session     ${s.misses.length} cold write${s.misses.length === 1 ? '' : 's'} paid, ${total}`)
+  // The latest by its own time: a turn whose usage read came back after a newer turn's is recorded after it.
+  const lastMiss = s.misses.reduce<Miss | null>((latest, m) => !latest || m.at >= latest.at ? m : latest, null)
+  const cause = lastMiss && causeText(lastMiss.causes)
+  if (lastMiss && cause) lines.push(`last miss   ${fmtDuration(now - lastMiss.at)} ago, ${fmtTok(lastMiss.tokens)} tokens. ${cause}`)
   const { read, written, pings: receiptCount, pingUsd, unpriced: unpricedPings } = s.sessionUsage
   const pingCost = unpricedPings && unpricedPings === receiptCount ? 'cost unavailable'
     : `~${fmtUsd(pingUsd)}` + (unpricedPings ? ` plus ${unpricedPings} unpriced` : '')
@@ -1851,7 +1904,9 @@ export const register: Register = (on, options) => {
         // Priced per request when the steps reported usage; otherwise at the tier of the context the comeback re-sent.
         const price = priceOf(turnModel, prev || s.ctx)
         const usd = writes ? writes.priced ? writes.usd + writes.plainUsd * (turnTtl === SHORT_TTL_MS ? SHORT_WRITE_SHARE : 1) : null : price ? write * paidWriteRate(turnTtl, price, u) / 1e6 : null
-        s.misses.push({ at: now, tokens: write, usd })
+        // The causes are this turn's own read's: Claude Code's figures as the turn ended, whichever turn's read lands last.
+        const causes = missCauses(usage)
+        s.misses.push({ at: now, tokens: write, usd, causes })
         // With always on, its own window governs renewal, shorter than three hours or not; the guard promised that one.
         // A window that could send no ping is not opened: the report just kept names the lifetime this turn wrote.
         // A turn whose read landed after a newer one's says nothing about the cache now, so it opens none.
@@ -1859,7 +1914,8 @@ export const register: Register = (on, options) => {
         const extend = wanted && pingsHold(s)
         if (extend) await startWindow($, s, AUTO_WARM_MS, s.every, offs, s.alwaysGen, sid)
         if (s.sid !== sid) return r
-        $.ui.log(`cold write of ${fmtTok(write)} tokens paid (${fmtUsd(usd)}).` +
+        const cause = causeText(causes)
+        $.ui.log(`cold write of ${fmtTok(write)} tokens paid (${fmtUsd(usd)}).` + (cause ? ` ${cause}.` : '') +
           (wanted && !extend ? ` Keepwarm was not armed: ${shortLifeText(s)}.` : '') +
           (extend ? pingFloor > 0 ? ` Keepwarm armed for up to ${fmtDuration(AUTO_WARM_MS)}` + (coldUsd(s) == null ? '' : '; pings may stop sooner at the idle spending limit') + '. /keepwarm off to stop.' : ` Keeping the cache warm for ${fmtDuration(AUTO_WARM_MS)} so it is not paid again today; /keepwarm off to stop.` : ''))
       } else if (sentCold && write === 0) $.ui.log(noRewriteText(s, now))
