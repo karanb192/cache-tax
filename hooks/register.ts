@@ -246,8 +246,9 @@ export function pricesFrom(options: Record<string, unknown> | undefined): { pric
   if (!value || typeof value !== 'object' || Array.isArray(value)) return none('it is not a JSON object of model to [cache read, 1h cache write, output]')
   const rows: Array<[string, Price]> = []
   for (const [name, row] of Object.entries(value)) {
-    // The name as the table would key it, and fit for the one line that reports it: no line break or control character.
-    const family = familyOf(name).replace(/[\u0000-\u001f\u007f]/g, '?')
+    // Checked before the name is keyed: a line break would fold into a dash there and pass for another model's row.
+    if (/[\u0000-\u001f\u007f]/.test(name)) return none('a model name holds a line break or control character')
+    const family = familyOf(name)
     if (!family) return none('an entry names no model')
     if (rows.some(([seen]) => seen === family)) return none(`it names ${family} twice`)
     if (!Array.isArray(row) || row.length !== 3 || !row.every(n => typeof n === 'number' && Number.isFinite(n) && n > 0)) {
@@ -330,9 +331,9 @@ function coldUsd(s: State): number | null {
 }
 
 /**
- * Whether a dollar figure reaches a floor or ceiling the user set. A rate such as 4.1 is no exact binary number:
- * 200,000 tokens at it come to a hair under $0.82, and a threshold set at the $0.82 on screen must still be met. A
- * billionth of a dollar covers that hair and decides nothing else.
+ * Whether a dollar figure reaches a floor, ceiling or budget. A rate such as 4.1 is no exact binary number: 200,000
+ * tokens at it come to a hair under $0.82, and a threshold set at the $0.82 on screen must still be met; five pings
+ * of $0.09 sum to a hair under $0.45. A billionth of a dollar covers that hair and decides nothing else.
  */
 function reaches(usd: number, threshold: number): boolean {
   return usd >= threshold - 1e-9
@@ -1126,7 +1127,7 @@ function underFloor(s: State): boolean {
   const rewrite = coldUsd(s)
   const ping = nextPingUsd(s)
   return pingFloor > 0 && s.ctx > 0 && rewrite != null && ping != null && s.idleSpentUsd != null &&
-    s.idleSpentUsd + ping >= rewrite / pingFloor
+    reaches(s.idleSpentUsd + ping, rewrite / pingFloor)
 }
 
 function skipText(s: State): string {
@@ -1812,6 +1813,8 @@ export const register: Register = (on, options) => {
     const u = e.usage
     if (u) {
       if (u.model) s.lastModel = u.model
+      // Kept for this turn's receipt: a later turn on another model can end while the usage read below is out.
+      const turnModel = s.lastModel
       tellUnpriced($, s)
       const prev = prevContext
       // A turn's usage is its responses summed, so a ten-step turn reports ten
@@ -1845,7 +1848,7 @@ export const register: Register = (on, options) => {
       const full = prev > 20000 && rewrote >= 0.5 * prev
       if (full || (sentCold && write > 0)) {
         // Priced per request when the steps reported usage; otherwise at the tier of the context the comeback re-sent.
-        const price = priceOf(s.lastModel, prev || s.ctx)
+        const price = priceOf(turnModel, prev || s.ctx)
         const usd = writes ? writes.priced ? writes.usd + writes.plainUsd * (turnTtl === SHORT_TTL_MS ? SHORT_WRITE_SHARE : 1) : null : price ? write * paidWriteRate(turnTtl, price, u) / 1e6 : null
         s.misses.push({ at: now, tokens: write, usd })
         // With always on, its own window governs renewal, shorter than three hours or not; the guard promised that one.
