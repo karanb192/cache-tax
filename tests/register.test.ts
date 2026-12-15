@@ -866,7 +866,7 @@ describe('guard', () => {
     s.ctx = 200000
     s.lastRequestAt = START - 2 * HOUR
     s.ackedAt = s.lastRequestAt
-    s.misses = [{ at: START, tokens: 200000, usd: 4, causes: null }]
+    s.misses = [{ at: START, seq: 1, tokens: 200000, usd: 4, causes: null }]
     let cancelled = false
     s.pending = { cancel: () => { cancelled = true } }
     resetForClear(s)
@@ -6133,7 +6133,7 @@ describe('the cache lifetime Claude Code reports', () => {
     await $.prompt.submit(prompt('hi'))
     await $.prompt.submit(prompt('hi'))
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
-    expect(w.logs.at(-1)).toBe('cold write of 200k tokens paid ($2.50). Claude Code named no cause for the miss. Keepwarm was not armed: this cache lasts 5m, and a ping every 50m cannot hold it.')
+    expect(w.logs.at(-1)).toBe('cold write of 200k tokens paid ($2.50). Claude Code named no cause for its latest miss. Keepwarm was not armed: this cache lasts 5m, and a ping every 50m cannot hold it.')
     expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(0)
@@ -7033,24 +7033,25 @@ describe('why a cold write happened, as Claude Code reports it', () => {
     await clock.advance(10 * MIN)
     current = report(['model_changed', 'effort_changed'])
     await $.turn.complete(rewrite())
-    expect(paid(w.logs)).toEqual(['cold write of 200k tokens paid ($4.00). Likely cause, as Claude Code reports it: the model changed, the effort level changed. Keepwarm armed for up to 3h00m; pings may stop sooner at the idle spending limit. /keepwarm off to stop.'])
+    expect(paid(w.logs)).toEqual(['cold write of 200k tokens paid ($4.00). Claude Code\'s likely cause for its latest miss: the model changed, the effort level changed. Keepwarm armed for up to 3h00m; pings may stop sooner at the idle spending limit. /keepwarm off to stop.'])
     await clock.advance(12 * MIN)
-    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00\nlast miss   12m ago, 200k tokens\. Likely cause, as Claude Code reports it: the model changed, the effort level changed$/m)
+    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00\nlast miss   12m ago, 200k tokens\. Claude Code\'s likely cause for its latest miss: the model changed, the effort level changed$/m)
   })
 
   const said: Array<[string, unknown, string]> = [
-    ['the one-hour expiry', ['ttl_expired_1h'], 'Likely cause, as Claude Code reports it: the one-hour cache had expired'],
-    ['the five-minute expiry', ['ttl_expired_5m'], 'Likely cause, as Claude Code reports it: the five-minute cache had expired'],
-    ['the server side', ['likely_server_side'], 'Likely cause, as Claude Code reports it: something on the server side, with no change on this one'],
-    ['a name this mod does not list, shown as it is spelled', ['overage_changed'], 'Likely cause, as Claude Code reports it: overage changed'],
-    ['unknown, which is no cause', ['unknown'], 'Claude Code could not tell why the cache missed'],
-    ['unknown beside a cause, which leaves the cause', ['unknown', 'tools_changed'], 'Likely cause, as Claude Code reports it: the tool list changed'],
-    ['an empty list', [], 'Claude Code named no cause for the miss'],
-    ['no list at all', undefined, 'Claude Code named no cause for the miss'],
-    ['a list that is a string', 'model_changed', 'Claude Code named no cause for the miss'],
-    ['entries that are no engine name, dropped beside one that is', ['Model\nChanged', 42, 'x'.repeat(41), 'model_changed', null], 'Likely cause, as Claude Code reports it: the model changed'],
-    ['one cause named twice', ['model_changed', 'model_changed'], 'Likely cause, as Claude Code reports it: the model changed'],
-    ['more causes than fit, cut at four', ['model_changed', 'effort_changed', 'tools_changed', 'betas_changed', 'fast_mode_changed', 'system_prompt_changed'], 'Likely cause, as Claude Code reports it: the model changed, the effort level changed, the tool list changed, a beta setting changed'],
+    ['the one-hour expiry', ['ttl_expired_1h'], 'Claude Code\'s likely cause for its latest miss: the one-hour cache had expired'],
+    ['the five-minute expiry', ['ttl_expired_5m'], 'Claude Code\'s likely cause for its latest miss: the five-minute cache had expired'],
+    ['the server side', ['likely_server_side'], 'Claude Code\'s likely cause for its latest miss: something on the server side, with no change on this one'],
+    ['a name this mod does not list, shown as it is spelled', ['overage_changed'], 'Claude Code\'s likely cause for its latest miss: overage changed'],
+    ['unknown, which is no cause', ['unknown'], 'Claude Code could not tell why its latest miss happened'],
+    ['unknown beside a cause, which leaves the cause', ['unknown', 'tools_changed'], 'Claude Code\'s likely cause for its latest miss: the tool list changed'],
+    ['an empty list', [], 'Claude Code named no cause for its latest miss'],
+    ['no list at all', undefined, 'Claude Code named no cause for its latest miss'],
+    ['a list that is a string', 'model_changed', 'Claude Code named no cause for its latest miss'],
+    ['entries that are no engine name, dropped beside one that is', ['Model\nChanged', 42, 'x'.repeat(41), 'model_changed', null], 'Claude Code\'s likely cause for its latest miss: the model changed'],
+    ['a name that is also a property of every object, shown as it is spelled', ['constructor'], "Claude Code\'s likely cause for its latest miss: constructor"],
+    ['one cause named twice', ['model_changed', 'model_changed'], 'Claude Code\'s likely cause for its latest miss: the model changed'],
+    ['more causes than fit, cut at four', ['model_changed', 'effort_changed', 'tools_changed', 'betas_changed', 'fast_mode_changed', 'system_prompt_changed'], 'Claude Code\'s likely cause for its latest miss: the model changed, the effort level changed, the tool list changed, a beta setting changed'],
   ]
   for (const [name, causes, text] of said) {
     test(`the report says ${name}`, async ($, on) => {
@@ -7109,42 +7110,74 @@ describe('why a cold write happened, as Claude Code reports it', () => {
     await clock.advance(10 * MIN)
     current = { isWarm: true, ttl: '30m', expiresAt: START + HOUR, lastMissCauses: ['model_changed'] }
     await $.turn.complete(rewrite())
-    expect(paid(w.logs)[0]).toMatch('paid ($4.00). Likely cause, as Claude Code reports it: the model changed.')
+    expect(paid(w.logs)[0]).toMatch('paid ($4.00). Claude Code\'s likely cause for its latest miss: the model changed.')
   })
 
-  test('a rewrite whose usage read lands after a later rewrite\'s keeps its own causes, and the card shows the later write', async ($, on) => {
+  const step = async ($: Engine, turnId: string) => { for await (const c of $.turn.step({ turnId, index: 0, model: 'claude-fable-5-1', messageCount: 4 })) void c }
+
+  for (const [where, gates] of [['its usage read', 'usage'], ['the store read before it', 'store']] as const) {
+    test(`a rewrite held at ${where} while a later rewrite ends names no cause: the report's latest miss is no longer its own`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = report()
+      let hold = false
+      let release = () => {}
+      let opened = () => {}
+      const waiting = new Promise<void>(resolve => { opened = resolve })
+      const gate = async () => {
+        if (!hold) return
+        hold = false
+        await new Promise<void>(resolve => { release = resolve; opened() })
+      }
+      const w = world(on, [], { ...big, promptCache: () => current, ...(gates === 'usage' ? { usageGate: gate } : { store: new Map<string, unknown>(), storeGate: async (op: string, key: string) => { if (op === 'get' && key === 'always') await gate() } }) })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await clock.advance(10 * MIN)
+      // The first rewrite followed a model change.
+      current = report(['model_changed'])
+      hold = true
+      const first = $.turn.complete(rewrite())
+      await waiting
+      // A second one, after an effort change, ends while the first still waits. Claude Code's latest miss is now this one.
+      current = report(['effort_changed'])
+      await $.turn.complete(rewrite())
+      release()
+      await first
+      expect(paid(w.logs).map(line => line.replace(/\.( Keepwarm.*)?$/, ''))).toEqual([
+        "cold write of 200k tokens paid ($4.00). Claude Code\'s likely cause for its latest miss: the effort level changed",
+        'cold write of 200k tokens paid ($4.00)',
+      ])
+      // Both ended in the same millisecond and the first was recorded last; the row is still the later turn's.
+      expect(await card($)).toMatch(/^session     2 cold writes paid, \$8\.00\nlast miss   0m ago, 200k tokens\. Claude Code\'s likely cause for its latest miss: the effort level changed$/m)
+    })
+  }
+
+  test('a response of the next turn seen before the usage read is back leaves the rewrite without a cause', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     let current = report()
-    let late: PromptCacheFixture | null = null
     let hold = false
     let release = () => {}
     let opened = () => {}
     const waiting = new Promise<void>(resolve => { opened = resolve })
-    const w = world(on, [], { ...big, promptCache: () => { const read = late ?? current; late = null; return read }, usageGate: async () => {
+    const w = world(on, [], { ...big, promptCache: () => current, usageGate: async () => {
       if (!hold) return
       hold = false
       await new Promise<void>(resolve => { release = resolve; opened() })
-      // What Claude Code held as the first rewrite's turn ended.
-      late = report(['model_changed'])
     } })
     await $.session.start(session)
     await $.turn.complete(turn())
     await clock.advance(10 * MIN)
+    current = report(['model_changed'])
     hold = true
     const first = $.turn.complete(rewrite())
     await waiting
-    await clock.advance(5 * MIN)
-    current = report(['effort_changed'])
-    await $.turn.complete(rewrite())
+    // The next turn's first response: whatever it missed on is now Claude Code's latest miss.
+    current = report(['tools_changed'])
+    await step($, 'next')
     release()
     await first
-    // The late one opens no keepwarm window, so its line ends at the cause.
-    expect(paid(w.logs).map(line => line.replace(/\.( Keepwarm.*)?$/, ''))).toEqual([
-      'cold write of 200k tokens paid ($4.00). Likely cause, as Claude Code reports it: the effort level changed',
-      'cold write of 200k tokens paid ($4.00). Likely cause, as Claude Code reports it: the model changed',
-    ])
-    // The first rewrite was recorded last; the row still shows the one that happened last.
-    expect(await card($)).toMatch(/^last miss   0m ago, 200k tokens\. Likely cause, as Claude Code reports it: the effort level changed$/m)
+    expect(paid(w.logs).map(line => line.replace(/ Keepwarm.*$/, ''))).toEqual(['cold write of 200k tokens paid ($4.00).'])
+    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00$/m)
+    expect(await card($)).not.toMatch(/^last miss /m)
   })
 
   test('a /clear starts the row afresh with the session\'s tally', async ($, on) => {
