@@ -49,9 +49,9 @@ class CacheTax(unittest.TestCase):
         tax.record(first, BREAK)
         tax.record(dict(EVENT, turn_id="back", request_id="tool"), BREAK + SECOND)
         self.assertEqual(tax.receipt("thread-A"), (BREAK + SECOND, 120000, 0))
-        self.assertIn("First 0/120,000 cached", self.show(BREAK + SECOND))
+        self.assertIn("First seen 0/120,000 cached", self.show(BREAK + SECOND))
         tax.record(dict(EVENT, turn_id="next", request_id="next"), BREAK + 2 * SECOND)
-        self.assertIn("First 20,000/100,000 cached", self.show(BREAK + 2 * SECOND))
+        self.assertIn("First seen 20,000/100,000 cached", self.show(BREAK + 2 * SECOND))
 
     def test_warning_boundaries_and_clock_rollback(self):
         tax.record(EVENT, 0)
@@ -60,6 +60,7 @@ class CacheTax(unittest.TestCase):
             with self.subTest(now=now, size=size):
                 self.assertEqual("/new" in self.show(now, size=size), expected)
         self.assertIn("time unknown", self.show(-1))
+        self.assertIn("2d ago", self.show(48 * 3600 * SECOND))
         self.assertNotIn("/new", self.show(BREAK, size=None))
 
     def test_new_model_and_context_drive_scenario_only(self):
@@ -132,6 +133,30 @@ class CacheTax(unittest.TestCase):
             path.write_text(bad)
             self.assertIsNone(tax.settings())
             self.assertIn("using defaults", self.show(options=tax.settings()))
+
+    def test_lost_write_labels_only_the_first_observation(self):
+        tax.record(EVENT, 0)
+        with closing(sqlite3.connect(tax.database())) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            event = dict(EVENT, request_id="lost", turn_id="next", token_usage=None)
+            self.assertEqual(self.invoke("record", json.dumps(event)), "")
+        tax.record(dict(EVENT, request_id="follow-up", turn_id="next"), SECOND)
+        self.assertIn("First seen 20,000/100,000 cached", self.show(SECOND))
+
+    def test_missing_state_fields_do_not_break_resource_reads(self):
+        tax.record(EVENT, 0)
+        for data in [{"thread": None}, {"thread": {"model": None, "usage": None}},
+                     {"thread": {"usage": {"context": None}}}, {"account": None},
+                     {"account": {"rate_limits": None}}]:
+            params = {"uri": tax.URI, "_meta": {"com.openai/codex-statusline-state": data}}
+            result = tax.respond("resources/read", params, tax.DEFAULTS)
+            self.assertIn("awaiting request", result["contents"][0]["text"])
+        for window in [dict(window_minutes=300), dict(window_minutes=300, used_percent=None)]:
+            data = state()
+            data["account"] = {"rate_limits": [dict(limit_id="codex", primary_limit=window)]}
+            result = json.dumps(tax.footer(data, 0, tax.DEFAULTS))
+            self.assertIn("20,000/100,000 cached", result)
+            self.assertNotIn("% left", result)
 
     def test_plan_headroom(self):
         data = state()

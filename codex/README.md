@@ -1,6 +1,6 @@
 # Cache Tax for Codex CLI
 
-You come back to a long thread with a quick question. How much more could it cost if Codex has to read the whole context again? The status line gives you an estimate before you send. After you send, it shows how much of the first request actually came from cache.
+You come back to a long thread with a quick question. How much more could it cost if Codex has to read the whole context again? The status line gives you an estimate before you send. After you send, it shows how much of the first request it recorded came from cache.
 
 ## Install
 
@@ -22,10 +22,12 @@ codex plugin add cache-tax@cache-tax
 | `6h ago` | Time since the last completed model call observed in this thread. Tool follow-ups reset the clock. |
 | `New task? /new` | Six hours have passed and the current context is at least 50,000 tokens. Start a new thread for unrelated work. Continue here if you need the history. |
 | `Cold +19.00 std cr` | For 100,000 context tokens on GPT-6.3 Astra, zero reuse would cost 19 more Standard credits than full reuse. |
-| `First 20,000/100,000 cached` | The first completed model call of the latest observed turn read 20,000 of its 100,000 input tokens from cache. Even if a later tool call hits 99%, the receipt stays until the next turn gets a result. |
+| `First seen 20,000/100,000 cached` | The first completed call recorded for this turn read 20,000 of its 100,000 input tokens from cache. Even if a later tool call hits 99%, the receipt stays until the next turn gets a result. |
 | `100,000 ctx` | Current context size reported by Codex. It can differ from the first call's input. |
 
-The warning is a reminder. Codex supplies [counts for each attempt](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/hooks/schema/generated/model-request.command.input.schema.json) but no expiry time. A low read can also reflect new input or a changed prefix. Failed attempts, subagents and compaction requests do not generate receipts. Missing usage shows as unknown. If the hook stops running, the last observation can go stale.
+The warning is a reminder. Codex supplies [counts for each attempt](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/hooks/schema/generated/model-request.command.input.schema.json) but no expiry time. A low read can also reflect new input or a changed prefix. Failed attempts, subagents and compaction requests do not generate receipts. Missing usage shows as unknown.
+
+The hook has no sequence number within a turn. A skipped write or out-of-order delivery can make a tool follow-up the first call recorded. A duplicate of a middle call can reset the clock. If the hook stops running, the last observation can go stale.
 
 The price compares two scenarios for the current context at [Standard credit rates](https://learn.chatgpt.com/docs/pricing). For Astra above, 0.1 million tokens × (200 − 10) credits per million = 19 credits. It excludes new input, output, tools and speed multipliers. A model switch updates the estimate while the receipt still describes the earlier call. Models outside the [rate table](cache_tax.py) show token counts only. This estimate cannot tell you the actual charge, savings or percentage of a subscription.
 

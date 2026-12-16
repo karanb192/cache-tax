@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -10,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 URI = "ui://cache-tax/footer"
+VERSION = json.loads(Path(__file__).with_name("plugin.json").read_text(encoding="utf-8"))["version"]
 DEFAULTS = {"warn_after_minutes": 360, "warn_tokens": 50_000}
 # Standard credits per million input tokens (ordinary, cached).
 # https://learn.chatgpt.com/docs/pricing, 2026-12-16
@@ -78,6 +80,8 @@ def record(event, now):
 
 
 def receipt(thread_id):
+    if not thread_id:
+        return None
     path = database()
     if not path.exists():
         return None
@@ -106,6 +110,8 @@ def age_label(seconds):
         return "<1m"
     if seconds < 3600:
         return f"{seconds // 60}m"
+    if seconds >= 48 * 3600:
+        return f"{seconds // 86400}d"
     return f"{seconds // 3600}h"
 
 
@@ -113,10 +119,27 @@ def text(label, color="primary"):
     return {"type": "text", "props": {"color": color}, "children": [label]}
 
 
+def headroom(account):
+    for snapshot in account.get("rate_limits") or []:
+        if not snapshot or snapshot.get("limit_id") != "codex":
+            continue
+        for window in (snapshot.get("primary_limit"), snapshot.get("secondary_limit")):
+            if not window or window.get("window_minutes") not in (300, 10080):
+                continue
+            used = window.get("used_percent")
+            if type(used) not in (int, float) or not math.isfinite(used) or used < 0:
+                continue
+            name = "5h" if window["window_minutes"] == 300 else "week"
+            yield text(f"{name} {max(0, 100 - used):.0f}% left", "status-limit")
+        break
+
+
 def footer(state, now, options):
-    thread = state.get("thread", {})
-    model = thread.get("model", {})
-    used = thread.get("usage", {}).get("context", {}).get("used_tokens")
+    thread = state.get("thread") or {}
+    model = thread.get("model") or {}
+    usage = thread.get("usage") or {}
+    tokens = (usage.get("context") or {}).get("used_tokens")
+    used = tokens if isinstance(tokens, int) and count(tokens) else None
     parts = []
     try:
         row = receipt(thread.get("id"))
@@ -132,17 +155,17 @@ def footer(state, now, options):
         age = age_label(elapsed) + " ago" if elapsed >= 0 else "time unknown"
         limits = options or DEFAULTS
         if (elapsed >= limits["warn_after_minutes"] * 60
-                and count(used) and used >= limits["warn_tokens"]):
+                and used is not None and used >= limits["warn_tokens"]):
             parts.append(text(f"{age} · New task? /new", "yellow"))
         else:
             parts.append(text(age, "status-metadata"))
         if total is None:
-            parts.append(text("First · reuse unknown"))
+            parts.append(text("First seen · reuse unknown"))
         else:
-            parts.append(text(f"First {cached:,}/{total:,} cached", "cyan"))
-    if count(used):
+            parts.append(text(f"First seen {cached:,}/{total:,} cached", "cyan"))
+    if used is not None:
         parts.append(text(f"{used:,} ctx", "status-usage"))
-        rates = RATES.get(model.get("id"))
+        rates = RATES.get(model.get("id") or "")
         if rates and used:
             extra = used * (rates[0] - rates[1]) / 1_000_000
             amount = f"+{extra:.2f}" if extra >= 0.01 else "<0.01"
@@ -150,29 +173,26 @@ def footer(state, now, options):
     if options is None:
         parts.append(text("Check codex.json · using defaults", "yellow"))
     parts.append(text(model.get("display_name") or "Codex", "status-model"))
-    for snapshot in state.get("account", {}).get("rate_limits", []):
-        if snapshot.get("limit_id") == "codex":
-            for window in (snapshot.get("primary_limit"), snapshot.get("secondary_limit")):
-                if window and window.get("window_minutes") in (300, 10080):
-                    name = "5h" if window["window_minutes"] == 300 else "week"
-                    left = max(0, 100 - window["used_percent"])
-                    parts.append(text(f"{name} {left:.0f}% left", "status-limit"))
-            break
+    parts.extend(headroom(state.get("account") or {}))
     return {"type": "row", "props": {"gap": 2, "rowGap": 0, "wrap": "wrap"},
             "children": parts}
+
+
+class UnknownMethod(Exception):
+    pass
 
 
 def respond(method, params, options):
     if method == "initialize":
         return {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "cache-tax", "version": "0.1.0"}}
+                "serverInfo": {"name": "cache-tax", "version": VERSION}}
     if method == "ping":
         return {}
     if method == "tools/list":
         entry = {"type": "statusline", "resourceUri": URI}
         return {"tools": [{
             "name": "statusline", "title": "Cache Tax",
-            "description": "Display the Cache Tax footer in Codex CLI.",
+            "description": "Codex CLI status line only. Do not call from the model.",
             "inputSchema": {"type": "object", "properties": {}},
             "_meta": {"openai/ui": {"entrypoints": [entry]}},
         }]}
@@ -184,10 +204,10 @@ def respond(method, params, options):
     if method == "resources/templates/list":
         return {"resourceTemplates": []}
     if method == "resources/read" and params.get("uri") == URI:
-        state = params.get("_meta", {}).get("com.openai/codex-statusline-state", {})
-        tree = footer(state, time.time_ns(), options)
+        state = (params.get("_meta") or {}).get("com.openai/codex-statusline-state")
+        tree = footer(state or {}, time.time_ns(), options)
         return {"contents": [{**resource, "text": json.dumps(tree)}]}
-    raise LookupError
+    raise UnknownMethod
 
 
 def serve():
@@ -205,9 +225,9 @@ def serve():
                 reply["result"] = respond(message["method"], message.get("params", {}), options)
         except json.JSONDecodeError:
             reply["error"] = {"code": -32700, "message": "Parse error"}
-        except LookupError:
+        except UnknownMethod:
             reply["error"] = {"code": -32601, "message": "Unknown method or resource"}
-        except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+        except (ValueError, TypeError, AttributeError, LookupError, OverflowError, RecursionError):
             reply["error"] = {"code": -32602, "message": "Invalid parameters"}
         print(json.dumps(reply), flush=True)
 
