@@ -1998,7 +1998,8 @@ export const register: Register = (on, options) => {
       // saw: the guard stays quiet under 50,000 tokens. Its own write is still scored, at the lifetime its own read named.
       // An overtaken turn's read is still the latest look at the engine, so the report and the live context size it
       // brings are kept like any read's. What is the turn's own is not the newest: its summed usage is no context
-      // size for now, its write is scored at the lifetime known when it ended, and it opens no window.
+      // size for now, its write is scored at the lifetime known when it ended, and it opens a window only while no
+      // later turn's end has taken its read and that lifetime holds a ping (see `wanted` and `extend` below).
       const freshest = cacheSeq >= s.usageLanded
       // Whether this turn may open a window is a question of turns, not of reads (State.turnEnded): an overtaken
       // turn's read lands with the higher number and must not take the window from the turn that overtook it, and a
