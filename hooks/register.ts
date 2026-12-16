@@ -971,7 +971,7 @@ async function observeRow($: EngineInterface, s: State, row: Row, n: number, wan
  *
  * Turning on reads what the row is drawn with first, so no draw uses a default. While a row is on the status entry is
  * cleared for the whole session and every surface that asks draws the row, so each change redraws them all. A read
- * that fails leaves things as they are, and the next word tries again.
+ * that fails turns no row on, writes the status entry back if it was cleared, and leaves the retry to the next word.
  */
 async function settleDisplay($: EngineInterface, s: State, row: Row) {
   if (row.settling) return
@@ -1004,7 +1004,16 @@ async function settleDisplay($: EngineInterface, s: State, row: Row) {
       } else return
     }
   } catch {
-    // Nothing to undo: the row is on only once its settings are read, and the status entry is written back last.
+    // A read failed. The row is on only once its settings are read, so there is none to undo; but with no row on,
+    // a status entry cleared for an earlier one must not stay cleared. It is written back here, and the read that
+    // failed is left to the next word.
+    if (!s.hasBand && row.cleared) {
+      const now = await Promise.resolve($.clock.now()).catch(() => null)
+      if (now != null && !s.hasBand) {
+        row.cleared = false
+        updateStatus($, s, now)
+      }
+    }
   } finally {
     row.settling = false
   }

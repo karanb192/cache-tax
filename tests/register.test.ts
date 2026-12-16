@@ -520,12 +520,14 @@ describe('cache indicator', () => {
       await $.session.start(session)
       await $.turn.complete(turn())
       await $.command.run(run('keepwarm', '90m'))
+      const clearedBefore = w.status.filter(text => text === undefined).length
       const attaching = $.session.attach(desktop)
       await holding
       await $.session.detach({ ...desktop, reason: 'detach' })
       release()
       await attaching
       expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+      expect(w.status.filter(text => text === undefined).length).toBe(clearedBefore)
     })
 
     test('a terminal session keeps its row when a desktop client comes and goes', async ($, on) => {
@@ -618,6 +620,67 @@ describe('cache indicator', () => {
       return { ...g, arm: () => { state.hold = true }, wait: () => { if (!state.hold) return Promise.resolve(); state.hold = false; return g.wait() } }
     }
 
+    // The tsconfig loads no DOM or Node types; the runtime has a real setTimeout to let a released draw finish.
+    const settled = () => new Promise<void>(r => { (globalThis as unknown as { setTimeout(fn: () => void, ms: number): unknown }).setTimeout(r, 20) })
+
+    // What is beneath the mod's own row, held on request: the first draw waits on `first`, every later one on `later`.
+    const beneath = (on: On) => {
+      const first = once()
+      const state = { draws: 0, reached: () => {}, letThrough: () => {} }
+      const redrawWaiting = new Promise<void>(resolve => { state.reached = resolve })
+      const later = new Promise<void>(resolve => { state.letThrough = resolve })
+      on('ui.render', { plugin: 'cache-tax', component: 'AbovePrompt' }, async ($, e) => {
+        if (++state.draws === 1) await first.wait()
+        else { state.reached(); await later }
+        return $.ui.resolve(e).Text({ children: [''] })
+      })
+      return { first, redrawWaiting, letThrough: () => state.letThrough(), draws: () => state.draws }
+    }
+
+    test('what is beneath the row can be held: a held first draw keeps the mount waiting', async ($, on) => {
+      mock.clock(on, { now: START })
+      const b = beneath(on)
+      world(on, [])
+      await $.session.start(session)
+      await arm($)
+      await $.session.attach(desktop)
+      b.first.arm()
+      let mounted = false
+      const mounting = $.ui.mount({ ...band, surface: 'desktop' }).then(ui => { mounted = true; return ui })
+      await b.first.holding
+      await settled()
+      expect(mounted).toBe(false)
+      b.letThrough()
+      b.first.release()
+      const ui = await mounting
+      expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
+    })
+
+    test('a desktop draw that waited on what is beneath it does not bring the row back after the app left', async ($, on) => {
+      mock.clock(on, { now: START })
+      const b = beneath(on)
+      const w = world(on, [])
+      await $.session.start(session)
+      await arm($)
+      await $.session.attach(desktop)
+      b.first.arm()
+      const mounting = $.ui.mount({ ...band, surface: 'desktop' })
+      await b.first.holding
+      await $.session.detach({ ...desktop, reason: 'detach' })
+      const cleared = w.status.filter(text => text === undefined).length
+      // Later draws stay held beneath, so the only draw that resumes is the one from before the detach.
+      b.first.release()
+      await b.redrawWaiting
+      await settled()
+      expect(w.status.filter(text => text === undefined).length).toBe(cleared)
+      expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+      // A redraw is a new request from the desktop surface, so once those are let through the row is back.
+      b.letThrough()
+      const ui = await mounting
+      expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
+      expect(w.status.at(-1)).toBeUndefined()
+    })
+
     test('the status entry is written back when the app leaves, returns and leaves again while the row waits on its settings', async ($, on) => {
       const clock = once()
       on('clock.now', async () => { await clock.wait(); return { value: START } })
@@ -644,6 +707,31 @@ describe('cache indicator', () => {
       expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
       const ui = await $.ui.mount({ ...band, surface: 'mobile' })
       expect(await ui.find({ type: 'Text', text: /^warm$/ })).toBeFalsy()
+    })
+
+    test('a settings read that fails after the app left and came back writes the status entry back', async ($, on) => {
+      const clock = once()
+      on('clock.now', async () => { await clock.wait(); return { value: START } })
+      on('clock.after', () => new Promise<{ value: void }>(() => {}))
+      on('clock.every', () => new Promise<{ value: void }>(() => {}))
+      let fail = false
+      const w = world(on, [], { themeFails: () => fail })
+      await $.session.start(session)
+      await arm($)
+      await $.session.attach(desktop)
+      expect(w.status.at(-1)).toBeUndefined()
+      clock.arm()
+      const leaving = $.session.detach({ ...desktop, reason: 'detach' })
+      await clock.holding
+      await $.session.attach(desktop)
+      fail = true
+      clock.release()
+      await leaving
+      expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+      fail = false
+      const ui = await $.ui.mount({ ...band, surface: 'desktop' })
+      expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
+      expect(w.status.at(-1)).toBeUndefined()
     })
 
     test('a settings read that fails leaves the status entry and does not block the row for good', async ($, on) => {
