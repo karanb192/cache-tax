@@ -560,6 +560,22 @@ describe('cache indicator', () => {
       expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
     })
 
+    test('a client that detaches before its attach has finished leaves no row behind', async ($, on) => {
+      mock.clock(on, { now: START })
+      const g = gate()
+      const w = world(on, [], { rosterGate: op => op === 'attach' ? g.wait() : Promise.resolve() })
+      await $.session.start(session)
+      await arm($)
+      const attaching = $.session.attach(desktop)
+      await g.holding
+      await $.session.detach({ ...desktop, reason: 'detach' })
+      g.release()
+      await attaching
+      expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+      const ui = await $.ui.mount({ ...band, surface: 'desktop' })
+      expect(await ui.find({ type: 'Svg' })).toBeFalsy()
+    })
+
     test('a client that attaches while the session start waits keeps its row', async ($, on) => {
       mock.clock(on, { now: START })
       const g = gate()
