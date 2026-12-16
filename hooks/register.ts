@@ -1991,10 +1991,12 @@ export const register: Register = (on, options) => {
       // brings are kept like any read's. What is the turn's own is not the newest: its summed usage is no context
       // size for now, its write is scored at the lifetime known when it ended, and it opens no window.
       const freshest = cacheSeq >= s.usageLanded
-      const newest = !overtaken && freshest
+      // Whether this is the latest turn to have ended is a question of turns, not of reads: an overtaken turn's read
+      // lands with the higher number, and must not take the window from the turn that overtook it.
+      const latestTurn = turnSeq >= s.turnLanded
       const turnTtl = overtaken ? endTtl : cacheReport(usage, cacheAsOf)?.ttlMs ?? ttlOf(s)
       keepCacheReport(s, usage, cacheAsOf, cacheSeq)
-      if (freshest && (newest || (live && live > 0))) {
+      if (freshest && (!overtaken || (live && live > 0))) {
         s.usageLanded = cacheSeq
         s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
       }
@@ -2011,8 +2013,8 @@ export const register: Register = (on, options) => {
         s.misses.push({ at: now, seq: turnSeq, tokens: write, usd, causes })
         // With always on, its own window governs renewal, shorter than three hours or not; the guard promised that one.
         // A window that could send no ping is not opened: the report just kept names the lifetime this turn wrote.
-        // A turn whose read landed after a newer one's says nothing about the cache now, so it opens none.
-        const wanted = newest && autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs
+        // A turn that a later turn's end has followed says nothing about the cache now, so it opens none.
+        const wanted = latestTurn && autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs
         const extend = wanted && pingsHold(s)
         if (extend) await startWindow($, s, AUTO_WARM_MS, s.every, offs, s.alwaysGen, sid)
         if (s.sid !== sid) return r

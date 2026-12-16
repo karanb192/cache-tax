@@ -6998,6 +6998,48 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(await card($)).toMatch(/^context     60,000 tokens$/m)
   })
 
+  test('a turn that waited on the store and reads first does not take the window from the cold write that overtook it', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const gates = { store: false, usage: false }
+    let releaseStore = () => {}
+    let releaseUsage = () => {}
+    let storeHeld = () => {}
+    let usageHeld = () => {}
+    const atStore = new Promise<void>(resolve => { storeHeld = resolve })
+    const atUsage = new Promise<void>(resolve => { usageHeld = resolve })
+    const w = world(on, [warm], { ...big, store: new Map<string, unknown>(), promptCache: hour(START + 4 * HOUR),
+      storeGate: async (op, key) => {
+        if (!gates.store || op !== 'get' || key !== 'always') return
+        gates.store = false
+        await new Promise<void>(resolve => { releaseStore = resolve; storeHeld() })
+      },
+      usageGate: async () => {
+        if (!gates.usage) return
+        gates.usage = false
+        await new Promise<void>(resolve => { releaseUsage = resolve; usageHeld() })
+      } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    await $.prompt.submit(prompt('hi'))
+    gates.store = true
+    const first = $.turn.complete(turn())
+    await atStore
+    // The next turn pays the rewrite, and its own usage read is held.
+    gates.usage = true
+    const second = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await atUsage
+    // The first turn now reads, after the second began to, and lands first.
+    releaseStore()
+    await first
+    releaseUsage()
+    await second
+    expect(await card($)).toMatch(/^keepwarm    on, 3h00m left/m)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+  })
+
   test('a turn that waited on the store does not bring back an always switch a later turn read as off', async ($, on) => {
     mock.clock(on, { now: START })
     const store = new Map<string, unknown>([['always', 168 * HOUR]])
