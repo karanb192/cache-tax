@@ -65,7 +65,10 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   // surface is the client the engine would name `<surface>:default`, unless one of that surface is already attached.
   const roster = new Map<string, Surface>(opts.roster ?? [])
   // A read takes the roster first and is delivered, or fails, after the gate.
+  // How often each was asked of the engine beneath the mod.
+  const calls = { surfaces: 0, attach: 0, detach: 0 }
   on('session.surfaces', async () => {
+    calls.surfaces++
     const value = [...new Set(roster.values())]
     await opts.surfacesGate?.()
     if (opts.surfacesFail?.()) throw new Error('roster unavailable')
@@ -77,8 +80,8 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
     return { cwd: e.cwd }
   })
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
-  on('session.attach', async ($, e) => { roster.set(e.clientId, e.surface); await opts.rosterGate?.('attach', e.clientId); return { clientId: e.clientId } })
-  on('session.detach', async ($, e) => { roster.delete(e.clientId); await opts.rosterGate?.('detach', e.clientId); return { clientId: e.clientId } })
+  on('session.attach', async ($, e) => { calls.attach++; roster.set(e.clientId, e.surface); await opts.rosterGate?.('attach', e.clientId); return { clientId: e.clientId } })
+  on('session.detach', async ($, e) => { calls.detach++; roster.delete(e.clientId); await opts.rosterGate?.('detach', e.clientId); return { clientId: e.clientId } })
   on('session.id', () => ({ value: typeof opts.sid === 'function' ? opts.sid() : opts.sid ?? 'S1' }))
   on('session.version', () => ({ value: opts.version ?? { version: '1.2.3', builtAt: 'test-build' } }))
   on('session.model', async () => { await opts.modelGate?.(); return { value: (typeof opts.model === 'function' ? opts.model() : opts.model) ?? 'claude-fable-5-1' } })
@@ -116,7 +119,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
     const value: ModelForkResult = { isAnswered: true, text: 'warm', usage: { input_tokens: a.input ?? 2, output_tokens: a.out ?? 1, cache_read_input_tokens: a.read, cache_creation_input_tokens: a.write } }
     return { value }
   })
-  return { forks, status, logs, entered, reads, registered }
+  return { forks, status, logs, entered, reads, registered, calls }
 }
 
 const warm: ForkAnswer = { read: 200000, write: 0 }
@@ -767,6 +770,76 @@ describe('cache indicator', () => {
       const ui = await $.ui.mount({ ...band, surface: 'desktop' })
       expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
       expect(w.status.at(-1)).toBeUndefined()
+    })
+
+    describe('the other events of the session namespace, heard by the hook that hears attach and detach', () => {
+      // The kit skips a hook beneath that throws and fails the call with `no implementation for <event>`: that is the
+      // failure a caller gets from beneath, with or without the mod.
+      const failure = (work: Promise<unknown>) => work.then(() => null, (error: unknown) => String(error instanceof Error ? error.message : error))
+
+      test('an unrelated event reaches what is beneath with its argument and comes back with its answer, with no roster read', async ($, on) => {
+        mock.clock(on, { now: START })
+        const w = world(on, [])
+        const seen: unknown[] = []
+        on('session.stop', ($, e) => { seen.push(e); return { isTurnRunning: true } })
+        on('session.load', ($, e) => { seen.push(e); return { skip: 'held beneath' } })
+        await $.session.start(session)
+        await arm($)
+        const before = { ...w.calls }
+        expect(await $.session.stop({ isTurnRunning: false, source: 'user', via: 'client' })).toEqual({ isTurnRunning: true })
+        expect(await $.session.load({ id: 'S9' })).toEqual({ skip: 'held beneath' })
+        expect(seen).toEqual([{ isTurnRunning: false, source: 'user', via: 'client' }, { id: 'S9' }])
+        expect(w.calls).toEqual(before)
+        expect(w.reads).toEqual({ theme: 0, env: 0 })
+        expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+      })
+
+      test('an unrelated event that fails beneath fails the same way, with no roster read', async ($, on) => {
+        mock.clock(on, { now: START })
+        const w = world(on, [])
+        on('session.stop', () => { throw new Error('stop failed beneath') })
+        await $.session.start(session)
+        await arm($)
+        const before = { ...w.calls }
+        expect(await failure($.session.stop({ isTurnRunning: true }))).toBe('no implementation for session.stop')
+        expect(w.calls).toEqual(before)
+      })
+
+      // The roster read the mod makes is itself an event of this namespace: one read beneath per join or leave shows
+      // the hook does no roster work on hearing it.
+      test('an attach and a detach are each handed beneath once and answered from there, with one roster read each', async ($, on) => {
+        mock.clock(on, { now: START })
+        const w = world(on, [])
+        await $.session.start(session)
+        await arm($)
+        const before = { ...w.calls }
+        expect(await $.session.attach(desktop)).toEqual({ clientId: 'desktop:default' })
+        expect(w.calls).toEqual({ surfaces: before.surfaces + 1, attach: before.attach + 1, detach: before.detach })
+        expect(await $.session.detach({ ...desktop, reason: 'detach' })).toEqual({ clientId: 'desktop:default' })
+        expect(w.calls).toEqual({ surfaces: before.surfaces + 2, attach: before.attach + 1, detach: before.detach + 1 })
+      })
+
+      test('an attach that fails beneath fails the same way, is not handed on again and reads no roster', async ($, on) => {
+        mock.clock(on, { now: START })
+        const w = world(on, [], { rosterGate: op => op === 'attach' ? Promise.reject(new Error('attach refused beneath')) : Promise.resolve() })
+        await $.session.start(session)
+        await arm($)
+        const before = { ...w.calls }
+        expect(await failure($.session.attach(desktop))).toBe('no implementation for session.attach')
+        expect(w.calls).toEqual({ ...before, attach: before.attach + 1 })
+        expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+      })
+
+      test('Display status reads no roster at the start, on an attach or on a detach', { options: { display: 'status' } }, async ($, on) => {
+        mock.clock(on, { now: START })
+        const w = world(on, [])
+        await $.session.start({ ...session, surface: 'terminal' })
+        await arm($)
+        expect(await $.session.attach(desktop)).toEqual({ clientId: 'desktop:default' })
+        expect(await $.session.detach({ ...desktop, reason: 'detach' })).toEqual({ clientId: 'desktop:default' })
+        expect(w.calls).toEqual({ surfaces: 0, attach: 1, detach: 1 })
+        expect(w.status.at(-1)).toMatch(/keepwarm 1h30m left/)
+      })
     })
 
     describe('a roster that cannot be read', () => {

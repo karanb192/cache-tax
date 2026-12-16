@@ -1046,6 +1046,13 @@ async function settleRow($: EngineInterface, s: State, row: Row, start?: { surfa
   if (surfaces) await observeRow($, s, row, n, surfaces.some(drawsRow))
 }
 
+/** A client joined or left: what is beneath answers first, then the roster is read, numbered after that answer. */
+async function joined<R>($: EngineInterface, s: State, row: Row, beneath: R | Promise<R>): Promise<R> {
+  const r = await beneath
+  await settleRow($, s, row)
+  return r
+}
+
 /** Outdates any ping in flight: /clear, a resume, compaction or stop replaced the state it was sent for. Re-arming or extending the window does not, so a ping out at that moment still counts; a main request outdates it through the request clock. */
 function outdate(s: State) {
   s.gen++
@@ -1592,17 +1599,12 @@ export const register: Register = (on, options) => {
   })
 
   // A session run through the SDK, as the desktop app runs its own, starts with no surface, so whether there is a row
-  // is settled again whenever a client joins or leaves.
-  on('session.attach', async ($, e, next) => {
-    const r = await next(e)
-    await settleRow($, s, row)
-    return r
-  })
-
-  on('session.detach', async ($, e, next) => {
-    const r = await next(e)
-    await settleRow($, s, row)
-    return r
+  // is settled again whenever a client joins or leaves. The two events are heard through the namespace, not by name:
+  // a name a build does not know refuses the whole module, and this pattern always selects `session.start`. Every
+  // other event of the namespace is handed on at once, untouched and unread, with what is beneath answering as is.
+  on('session.*', ($, e, next) => {
+    if (next.event !== 'session.attach' && next.event !== 'session.detach') return next(e)
+    return joined($, s, row, next(e))
   })
 
   on('session.start', async ($, e, next) => {
