@@ -2025,7 +2025,8 @@ export const register: Register = (on, options) => {
         s.misses.push({ at: now, seq: turnSeq, tokens: write, usd, causes })
         // With always on, its own window governs renewal, shorter than three hours or not; the guard promised that one.
         // A window that could send no ping is not opened: the report just kept names the lifetime this turn wrote.
-        // A turn that a later turn's end has followed says nothing about the cache now, so it opens none.
+        // A turn whose usage read comes back after a later turn's says nothing about the cache now, so it opens none.
+        // While the later turn's read is still out, the earlier turn may still open one (State.turnEnded).
         const wanted = latestTurn && autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs && s.commandGen === commands
         // An overtaken turn read a later turn's report, so the lifetime known when it ended must hold a ping too.
         const extend = wanted && pingsHold(s) && (!overtaken || s.every < endTtl)
