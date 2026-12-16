@@ -1037,13 +1037,16 @@ export async function readSurfaces($: Pick<EngineInterface, 'session'>): Promise
  * the SDK, as the desktop app runs its own, starts with no surface. The roster is the engine's, so no client is tracked
  * here. The read is numbered as it begins.
  *
- * Where the roster cannot be read, a session's start goes by the surface it started on, still as the word of when the
- * read began, and a later read changes nothing: what was last seen stands.
+ * Where the roster cannot be read, a later read changes nothing: what was last seen stands. A session's start goes by
+ * the surface it started on, which is word from when the start was raised, before anything beneath it was awaited: it
+ * carries the number taken then, so a client that joined or left while the start waited is the newer word.
  */
-async function settleRow($: EngineInterface, s: State, row: Row, start?: { surface: unknown }) {
+async function settleRow($: EngineInterface, s: State, row: Row, start?: { surface: unknown; order: number }) {
   const n = ++row.order
-  const surfaces = s.display === 'band' ? await readSurfaces($) ?? (start ? [start.surface] : null) : []
+  if (s.display !== 'band') return observeRow($, s, row, n, false)
+  const surfaces = await readSurfaces($)
   if (surfaces) await observeRow($, s, row, n, surfaces.some(drawsRow))
+  else if (start) await observeRow($, s, row, start.order, drawsRow(start.surface))
 }
 
 /** A client joined or left: what is beneath answers first, then the roster is read, numbered after that answer. */
@@ -1609,6 +1612,8 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     guardLoaded = false
+    // Numbered before anything beneath is awaited: the start surface is only used where the roster cannot be read.
+    const startOrder = ++row.order
     const r = await next(e)
     if (ownPrices.error && !pricesErrorTold) {
       pricesErrorTold = true
@@ -1617,7 +1622,7 @@ export const register: Register = (on, options) => {
     }
     headless = !e.isInteractive
     // `display: status` leaves the row above the prompt to others and shows the state as a status entry.
-    await settleRow($, s, row, e)
+    await settleRow($, s, row, { surface: e.surface, order: startOrder })
     const now = await seat($, s)
     const sid = s.sid
     const windowGen = s.windowGen

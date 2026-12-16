@@ -917,6 +917,40 @@ describe('cache indicator', () => {
         expect(w.status.at(-1)).toBeUndefined()
       })
 
+      test('a start held beneath whose read then fails does not undo an attach that landed while it waited', async ($, on) => {
+        mock.clock(on, { now: START })
+        const g = gate()
+        let fail = false
+        const w = world(on, [], { startGate: g.wait, surfacesFail: () => fail })
+        const starting = $.session.start(session)
+        await g.holding
+        await $.session.attach(desktop)
+        fail = true
+        g.release()
+        await starting
+        await arm($)
+        // No draw has been asked for, so nothing but the attach can have turned the row on.
+        expect(w.status.at(-1)).toBeUndefined()
+        expect(w.status.some(text => typeof text === 'string')).toBe(false)
+      })
+
+      test('a start held beneath whose read then fails does not undo a detach that landed while it waited', async ($, on) => {
+        mock.clock(on, { now: START })
+        const g = gate()
+        let fail = false
+        const w = world(on, [], { startGate: g.wait, surfacesFail: () => fail })
+        const starting = $.session.start({ ...session, surface: 'desktop' })
+        await g.holding
+        await $.session.detach({ ...desktop, reason: 'detach' })
+        fail = true
+        g.release()
+        await starting
+        await arm($)
+        // The session started on the desktop app, which has left: the start surface is the older word.
+        expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+        expect(w.reads).toEqual({ theme: 0, env: 0 })
+      })
+
       test('a start whose read fails late does not undo a desktop draw that came while it was out', async ($, on) => {
         mock.clock(on, { now: START })
         const g = once()
