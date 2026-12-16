@@ -1258,9 +1258,12 @@ function holds(s: State, now: number): boolean {
   return autoWarm || s.always || s.deadline > now
 }
 
-/** What the guard says about keepwarm after a paid cold write; `then` is the wording of the refusal. */
-function holdNote(s: State, now: number, then: boolean): string {
-  if (nothingCached(s)) return 'keepwarm has nothing to hold unless this send writes a cache'
+/**
+ * What the guard says about keepwarm after a paid cold write; `then` is the wording of the refusal, and `empty` is
+ * whether the question it follows said nothing was cached.
+ */
+function holdNote(s: State, now: number, then: boolean, empty = nothingCached(s)): string {
+  if (empty) return 'keepwarm has nothing to hold unless this send writes a cache'
   if (!holds(s, now)) return 'keepwarm stays off (/keepwarm to arm it)'
   if (!pingsHold(s, holdEvery(s))) return `keepwarm sends no pings: ${shortLifeText(s, holdEvery(s))}`
   if (pingFloor > 0) return `keepwarm will be armed for up to ${fmtDuration(holdMs(s, now))}` + (coldUsd(s) == null ? '' : ', but may stop sooner at the idle spending limit')
@@ -1762,11 +1765,12 @@ export const register: Register = (on, options) => {
     // Ask before the turn starts: the button lets this very prompt through, still the user's own.
     const send = sendLabel(s)
     const asking = verdict && !verdict.allow ? ` Asking because ${verdict.why}.` : ''
-    // The words are settled before anyone is asked. A turn that ends while the dialog is open can change what is
-    // cached, and the answer is to this question, with these figures.
+    // What the question says of the cache is settled before anyone is asked: a turn that ends while the dialog is open
+    // can change what is cached, and the answer is to this question, with these figures. What keepwarm will do is a
+    // promise, so the refusal reads it after the answer, when a window may have been armed, stopped or run out.
     const told = guardText(s, at)
-    const thenNote = holdNote(s, at, true)
-    const savedNote = usd == null || nothingCached(s) ? '' : ` (${fmtUsd(usd)} saved)`
+    const empty = nothingCached(s)
+    const savedNote = usd == null || empty ? '' : ` (${fmtUsd(usd)} saved)`
     const answer = await ask($, `cache-tax: ${told}${asking} ${saveText(s, at)} Send it anyway?`, send)
     // A person can take minutes to answer. If /clear or a resume moved the process to another conversation meanwhile, the
     // answer belongs to the old one: nothing is sent, scored or stored under the new id.
@@ -1780,7 +1784,7 @@ export const register: Register = (on, options) => {
     s.ackedAt = s.lastRequestAt
     if (s.lastResponseAt) await $.store.set(ackedKey(s), s.lastResponseAt)
     const override = headless && sendHeadless && (explicitRefuse || limits) && e.origin.kind === 'sdk' ? ` Headless prompts: send is overridden by guard ${limits ? 'limits' : 'refuse'}. Use /cache-tax guard default to restore the default.` : ''
-    const reason = `cache-tax: ${told}${asking} Send it again to pay it, and ${thenNote}. Or /clear and start from a note.${override}`
+    const reason = `cache-tax: ${told}${asking} Send it again to pay it, and ${holdNote(s, at, true, empty)}. Or /clear and start from a note.${override}`
     if (headless) $.ui.log(reason)
     return { drop: reason }
   })

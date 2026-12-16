@@ -7314,6 +7314,17 @@ describe('when Claude Code reports nothing cached', () => {
     expect(asked[0]!.options).toEqual(['Send anyway', "Don't send"])
   })
 
+  test('guard test on a five-minute cache quotes the five-minute write', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { ...big, promptCache: { isWarm: false, ttl: '5m' } })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('cache-tax', 'guard test'))
+    await $.prompt.submit(prompt('hi'))
+    expect(asked[0]!.question).toMatch('this send pays ordinary input on 200,000 tokens, about $2.00, as every send does; if it writes a cache, up to $2.50.')
+  })
+
   // The question can stay open for minutes, and a turn that ends meanwhile brings a new report.
   const held = (on: On) => {
     let answer = (_: string | null) => {}
@@ -7377,5 +7388,22 @@ describe('when Claude Code reports nothing cached', () => {
     await $.turn.complete(turn())
     dialog.answer("Don't send")
     expect((await pending).drop).toBe('cache-tax: not sent, nothing paid ($4.00 saved). Send it again to be asked again, or /clear and start from a note.')
+  })
+
+  test('a window armed while the question is open is the one the refusal promises', { options: { autoWarm: 'off' } }, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [warm, warm], big)
+    const dialog = held(on)
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    const pending = $.prompt.submit(prompt('hi'))
+    await dialog.open
+    await $.command.run(run('keepwarm', '3h'))
+    dialog.answer(null)
+    const drop = (await pending).drop ?? ''
+    expect(drop).toMatch(/went cold 2h00m ago\./)
+    expect(drop).toMatch(/Send it again to pay it, and keepwarm will be armed for up to 3h00m/)
+    expect(drop).not.toMatch(/keepwarm stays off/)
   })
 })
