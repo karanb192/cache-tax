@@ -97,7 +97,7 @@ Prices sets your own price rows, for a model the built-in table does not list ye
 - A resumed session is quoted at your row too, where Claude Code's own resume estimate would be at list price.
 - Like every option it is read when Claude Code starts, so a change needs a restart. It is a plugin option, not a file or an environment variable: [what the mod can reach](#what-it-can-reach) is unchanged.
 
-Display picks where the state shows while keepwarm is armed. `band` (the default) is the row above the prompt, with a text icon in terminals and the cube on Desktop; a session with no terminal or Desktop surface to draw that row shows the same text in the status entry under the prompt instead, one choice for the whole session. `status` always puts the text in the status entry and draws no row: use it when another mod owns the space above the prompt. There is no setting that hides it: pings cost tokens, so the screen always says when they run.
+Display picks where the state shows while keepwarm is armed. `band` (the default) is the row above the prompt, with a text icon in terminals and the cube on Desktop; a session with no terminal or Desktop surface to draw that row shows the same text in the status entry under the prompt instead, one choice for the whole session. `status` always puts the text in the status entry and draws no row: use it when another mod owns the space above the prompt. There is no setting that turns both off: pings cost tokens, so an armed session always carries the row or the status entry. That holds for the session, not for every screen: while the row is on, a surface that never asks to draw it shows neither.
 
 ## How it works
 
