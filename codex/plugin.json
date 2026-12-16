@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "cache-tax",
+  "version": "0.1.0",
+  "description": "See the cost of losing cache reuse before you send and how much input Codex reused when you came back.",
+  "license": "MIT",
+  "extensions": {
+    "com.openai": {
+      "hooks": "./hooks/hooks.json",
+      "interface": {
+        "displayName": "Cache Tax",
+        "shortDescription": "Cache warnings and receipts in the Codex CLI status line"
+      }
+    }
+  }
+}
