@@ -446,6 +446,20 @@ describe('cache indicator', () => {
       expect(w.reads).toEqual({ theme: 1, env: 1 })
     })
 
+    test('the theme and NO_COLOR are read again each time the session gains its row', async ($, on) => {
+      mock.clock(on, { now: START })
+      const w = world(on, [])
+      await $.session.start(session)
+      await arm($)
+      await $.session.attach(desktop)
+      expect(w.reads).toEqual({ theme: 1, env: 1 })
+      await $.session.detach({ ...desktop, reason: 'detach' })
+      expect(w.reads).toEqual({ theme: 1, env: 1 })
+      await $.session.attach(desktop)
+      expect(w.status.at(-1)).toBeUndefined()
+      expect(w.reads).toEqual({ theme: 2, env: 2 })
+    })
+
     test('a desktop ask for the row draws it where the roster never names the app', async ($, on) => {
       mock.clock(on, { now: START })
       const w = world(on, [])
@@ -620,24 +634,23 @@ describe('cache indicator', () => {
       return { ...g, arm: () => { state.hold = true }, wait: () => { if (!state.hold) return Promise.resolve(); state.hold = false; return g.wait() } }
     }
 
-    // The tsconfig loads no DOM or Node types; the runtime has a real setTimeout to let a released draw finish.
-    const settled = () => new Promise<void>(r => { (globalThis as unknown as { setTimeout(fn: () => void, ms: number): unknown }).setTimeout(r, 20) })
-
     // What is beneath the mod's own row, held on request: the first draw waits on `first`, every later one on `later`.
+    // The first draw answers with the text set while it was held, so a drawing that shows that text waited for it.
     const beneath = (on: On) => {
       const first = once()
-      const state = { draws: 0, reached: () => {}, letThrough: () => {} }
+      const state = { draws: 0, text: '', reached: () => {}, letThrough: () => {} }
       const redrawWaiting = new Promise<void>(resolve => { state.reached = resolve })
       const later = new Promise<void>(resolve => { state.letThrough = resolve })
       on('ui.render', { plugin: 'cache-tax', component: 'AbovePrompt' }, async ($, e) => {
-        if (++state.draws === 1) await first.wait()
+        const isFirst = ++state.draws === 1
+        if (isFirst) await first.wait()
         else { state.reached(); await later }
-        return $.ui.resolve(e).Text({ children: [''] })
+        return $.ui.resolve(e).Text({ children: [isFirst ? state.text : ''] })
       })
-      return { first, redrawWaiting, letThrough: () => state.letThrough(), draws: () => state.draws }
+      return { first, redrawWaiting, letThrough: () => state.letThrough(), draws: () => state.draws, say: (text: string) => { state.text = text } }
     }
 
-    test('what is beneath the row can be held: a held first draw keeps the mount waiting', async ($, on) => {
+    test('what is beneath the row can be held: the drawing shows what a held first draw answered after its release', async ($, on) => {
       mock.clock(on, { now: START })
       const b = beneath(on)
       world(on, [])
@@ -645,14 +658,14 @@ describe('cache indicator', () => {
       await arm($)
       await $.session.attach(desktop)
       b.first.arm()
-      let mounted = false
-      const mounting = $.ui.mount({ ...band, surface: 'desktop' }).then(ui => { mounted = true; return ui })
+      const mounting = $.ui.mount({ ...band, surface: 'desktop' })
       await b.first.holding
-      await settled()
-      expect(mounted).toBe(false)
+      b.say('said while held')
       b.letThrough()
       b.first.release()
       const ui = await mounting
+      expect(b.draws()).toBe(1)
+      expect(await ui.find({ type: 'Text', text: /^said while held$/ })).toBeTruthy()
       expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
     })
 
@@ -668,10 +681,11 @@ describe('cache indicator', () => {
       await b.first.holding
       await $.session.detach({ ...desktop, reason: 'detach' })
       const cleared = w.status.filter(text => text === undefined).length
-      // Later draws stay held beneath, so the only draw that resumes is the one from before the detach.
+      // The redraw the detach asked for starts only once the held draw has answered, so its arrival beneath is the
+      // sign that the held draw's own work is over. It stays held there, so nothing later has run yet.
+      expect(b.draws()).toBe(1)
       b.first.release()
       await b.redrawWaiting
-      await settled()
       expect(w.status.filter(text => text === undefined).length).toBe(cleared)
       expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
       // A redraw is a new request from the desktop surface, so once those are let through the row is back.
