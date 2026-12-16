@@ -6788,6 +6788,87 @@ describe('the cache lifetime Claude Code reports', () => {
       await clock.advance(50 * MIN)
       expect(w.forks.length).toBe(1)
     })
+
+    test('a five-minute lifetime read as the timer fires does not lower the price the guard decides on', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = hour(START + HOUR)
+      const w = world(on, [warm], { ...big, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 3'))
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '3h'))
+      await clock.advance(10 * MIN)
+      current = fiveMin(START + 15 * MIN)
+      await step($, 'long')
+      await clock.advance(51 * MIN)
+      expect(w.forks.length).toBe(0)
+      // The clock follows the shorter lifetime; the rewrite is still quoted at the hour's rate, over the $3 floor.
+      expect(await card($)).toMatch(/^state       COLD, last request 51m ago$/m)
+      expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/re-writes up to 200,000 tokens at \$20\/MTok = \$4\.00/)
+      expect(w.entered).toEqual([])
+      // The turn's own report then names five minutes, and the quote follows it.
+      await $.turn.complete(turn())
+      await clock.advance(6 * MIN)
+      expect(await card($)).toMatch(/^cold cost   \$2\.50 to re-write it/m)
+    })
+
+    test('a report of nothing cached read as the timer fires stops the ping, until a turn reports a cache again', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current: PromptCacheFixture = hour(START + HOUR)
+      const w = world(on, [warm, warm], { ...big, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '3h'))
+      await clock.advance(10 * MIN)
+      // A response of a turn still running left nothing cached, and its tool then runs for an hour.
+      current = { isWarm: false, ttl: '1h' }
+      await step($, 'long')
+      await clock.advance(51 * MIN)
+      expect(w.forks.length).toBe(0)
+      expect(await card($)).toMatch(/^state       nothing cached, as Claude Code reports for the last request, 51m ago$/m)
+      expect(w.status.at(-1)).toContain('keepwarm paused')
+      expect((await $.prompt.submit(prompt('hi'))).drop).toMatch('Claude Code reports nothing cached after the last request.')
+      current = hour(START + 2 * HOUR + MIN)
+      await $.turn.complete(turn())
+      expect(await card($)).toMatch(/^state       warm, /m)
+      await clock.advance(50 * MIN)
+      expect(w.forks.length).toBe(1)
+    })
+  })
+
+  test('a cold write whose turn waited on the store while the next turn ended opens no window, and keeps its price and the later model', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let current = fiveMin(START + 5 * MIN)
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { ...big, store: new Map<string, unknown>(), promptCache: () => current, storeGate: async (op, key) => {
+      if (!hold || op !== 'get' || key !== 'always') return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    await $.prompt.submit(prompt('hi'))
+    await $.prompt.submit(prompt('hi'))
+    expect(w.entered).toEqual(['hi'])
+    hold = true
+    const rewriting = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await waiting
+    // The next turn, on another model, ends on the one-hour cache while the rewrite's turn still waits on the store.
+    current = hour(START + 70 * MIN)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-opus-5-5' }) }))
+    release()
+    await rewriting
+    const text = await card($)
+    expect(text).toMatch(/^session     1 cold write paid, \$2\.50$/m)
+    expect(text).toMatch(/^keepwarm    off /m)
+    expect(text.split('\n')[0]).toBe('claude-opus-5-5')
+    expect(w.logs.join('\n')).not.toMatch(/Keepwarm armed|Keeping the cache warm/)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(0)
   })
 
   test('a session resumed with no time of its last response quotes the five-minute rate beside the five-minute price', async ($, on) => {
