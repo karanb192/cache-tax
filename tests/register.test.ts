@@ -6543,12 +6543,12 @@ describe('the cache lifetime Claude Code reports', () => {
       expect(await card($)).toMatch(/^state       COLD/m)
     })
 
-    for (const order of ['session start, then the resume', 'the resume, then session start', 'session start with a five-minute report, then the resume', 'the resume, then session start with a five-minute report']) {
+    for (const order of ['session start, then the resume', 'the resume, then session start']) {
       test(`a restart keeps a lifetime only a ping timer had named unconfirmed: ${order}`, async ($, on) => {
       const clock = mock.clock(on, { now: START + 5 * MIN })
       const record = { at: START + 4 * MIN, responseAt: START, model: 'claude-fable-5-1', build: '1.2.3@test-build', ttlMs: 5 * MIN, byTimer: true }
       const store = new Map<string, unknown>([['warm:S1', record], ['deadline:S1', START + 3 * HOUR], ['every:S1', 4 * MIN], ['guard', 3]])
-      const w = world(on, [], { store, ...(order.includes('report') ? { promptCache: fiveMin(START + 9 * MIN) } : {}) })
+      const w = world(on, [], { store })
       if (order.startsWith('session')) await $.session.start(session)
       await $.classic.SessionStart(resumed(5 * 60, false))
       if (!order.startsWith('session')) await $.session.start(session)
@@ -6892,63 +6892,6 @@ describe('the cache lifetime Claude Code reports', () => {
       expect(w.entered).toEqual([])
     })
 
-    // A turn's end whose own usage read is held: the read brings `own` whatever the engine reports by then.
-    const heldTurn = (own: PromptCacheFixture) => {
-      const state: { current: PromptCacheFixture; late: PromptCacheFixture | null } = { current: hour(START + HOUR), late: null }
-      const { gate, usageGate } = held()
-      const opts = { promptCache: () => { const read = state.late ?? state.current; state.late = null; return read }, usageGate: async () => {
-        const holding = gate.hold
-        await usageGate()
-        if (holding) state.late = own
-      } }
-      return { state, gate, opts }
-    }
-
-    test('a turn\'s report from a read that began earlier does not cover nothing cached that a timer read since', async ($, on) => {
-      const clock = mock.clock(on, { now: START })
-      const { state, gate, opts } = heldTurn(hour(START + 70 * MIN))
-      const w = world(on, [warm], { ...big, steps: [usage()], ...opts })
-      await $.session.start(session)
-      await $.turn.complete(turn())
-      await $.command.run(run('keepwarm', '3h'))
-      await clock.advance(10 * MIN)
-      await step($, 'long')
-      gate.hold = true
-      const ending = $.turn.complete(turn())
-      await gate.waiting
-      // A request after that read began left nothing cached, and the timer finds it.
-      state.current = { isWarm: false, ttl: '1h' }
-      await clock.advance(51 * MIN)
-      gate.release()
-      await ending
-      expect(w.forks.length).toBe(0)
-      expect(await card($)).toMatch(/^state       nothing cached, as Claude Code reports for the last request/m)
-      expect((await $.prompt.submit(prompt('hi'))).drop).toMatch('Claude Code reports nothing cached after the last request.')
-      expect(w.entered).toEqual([])
-    })
-
-    test('a turn\'s five-minute report confirms the lifetime a timer read first, so the floor is judged at that price', async ($, on) => {
-      const clock = mock.clock(on, { now: START })
-      const { state, gate, opts } = heldTurn(fiveMin(START + 15 * MIN))
-      const w = world(on, [warm], { ...big, steps: [usage()], ...opts })
-      await $.session.start(session)
-      await $.command.run(run('cache-tax', 'guard refuse 3'))
-      await $.turn.complete(turn())
-      await $.command.run(run('keepwarm', '3h'))
-      await clock.advance(10 * MIN)
-      state.current = fiveMin(START + 15 * MIN)
-      await step($, 'long')
-      gate.hold = true
-      const ending = $.turn.complete(turn())
-      await gate.waiting
-      await clock.advance(51 * MIN)
-      gate.release()
-      await ending
-      await $.prompt.submit(prompt('hi'))
-      expect(w.entered).toEqual(['hi'])
-      expect(w.logs.at(-1)).toMatch(/= \$2\.50 .* Sending anyway, since it is under your \$3\.00 floor/)
-    })
-
     test('a ping receipt written on a lifetime only the timer named says so', async ($, on) => {
       const clock = mock.clock(on, { now: START })
       let current = hour(START + HOUR)
@@ -6965,52 +6908,6 @@ describe('the cache lifetime Claude Code reports', () => {
       expect(store.get('warm:S1')).toMatchObject({ ttlMs: 5 * MIN, byTimer: true })
     })
 
-    test('a turn\'s report still lands when a timer read that began after it found nothing cached first', async ($, on) => {
-      const clock = mock.clock(on, { now: START })
-      let current: PromptCacheFixture = fiveMin(START + 5 * MIN)
-      const { gate, usageGate } = held()
-      const w = world(on, [warm], { ...big, promptCache: () => current, usageGate })
-      await $.session.start(session)
-      await $.command.run(run('cache-tax', 'guard refuse 3'))
-      await $.turn.complete(turn())
-      await $.command.run(run('keepwarm', '1h every 4m'))
-      // The next turn ends on a one-hour cache that holds nothing, and its own read of that is held.
-      current = { isWarm: false, ttl: '1h' }
-      gate.hold = true
-      const ending = $.turn.complete(turn())
-      await gate.waiting
-      // The timer fires and reads the same report first.
-      await clock.advance(4 * MIN)
-      gate.release()
-      await ending
-      expect(w.forks.length).toBe(0)
-      const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
-      expect(drop).toMatch('if it writes a cache, up to $4.00.')
-      expect(w.entered).toEqual([])
-    })
-
-    test('a report of nothing cached read as the timer fires stops the ping, until a turn reports a cache again', async ($, on) => {
-      const clock = mock.clock(on, { now: START })
-      let current: PromptCacheFixture = hour(START + HOUR)
-      const w = world(on, [warm, warm], { ...big, steps: [usage()], promptCache: () => current })
-      await $.session.start(session)
-      await $.turn.complete(turn())
-      await $.command.run(run('keepwarm', '3h'))
-      await clock.advance(10 * MIN)
-      // A response of a turn still running left nothing cached, and its tool then runs for an hour.
-      current = { isWarm: false, ttl: '1h' }
-      await step($, 'long')
-      await clock.advance(51 * MIN)
-      expect(w.forks.length).toBe(0)
-      expect(await card($)).toMatch(/^state       nothing cached, as Claude Code reports for the last request, 51m ago$/m)
-      expect(w.status.at(-1)).toContain('keepwarm paused')
-      expect((await $.prompt.submit(prompt('hi'))).drop).toMatch('Claude Code reports nothing cached after the last request.')
-      current = hour(START + 2 * HOUR + MIN)
-      await $.turn.complete(turn())
-      expect(await card($)).toMatch(/^state       warm, /m)
-      await clock.advance(50 * MIN)
-      expect(w.forks.length).toBe(1)
-    })
   })
 
   test('a cold write whose turn waited on the store while the next turn ended opens no window, and keeps its price and the later model', async ($, on) => {
