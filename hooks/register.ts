@@ -2001,7 +2001,7 @@ export const register: Register = (on, options) => {
       // Whether this turn may open a window is a question of turns, not of reads (State.turnEnded): an overtaken
       // turn's read lands with the higher number and must not take the window from the turn that overtook it, and a
       // turn whose read comes back before a later turn's is still the latest to have ended.
-      const latestTurn = !overtaken && turnSeq >= s.turnEnded
+      const latestTurn = turnSeq >= s.turnEnded
       if (turnSeq > s.turnEnded) s.turnEnded = turnSeq
       const turnTtl = overtaken ? endTtl : cacheReport(usage, cacheAsOf)?.ttlMs ?? ttlOf(s)
       keepCacheReport(s, usage, cacheAsOf, cacheSeq)
@@ -2024,12 +2024,13 @@ export const register: Register = (on, options) => {
         // A window that could send no ping is not opened: the report just kept names the lifetime this turn wrote.
         // A turn that a later turn's end has followed says nothing about the cache now, so it opens none.
         const wanted = latestTurn && autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs
-        const extend = wanted && pingsHold(s)
+        // An overtaken turn read a later turn's report, so the lifetime known when it ended must hold a ping too.
+        const extend = wanted && pingsHold(s) && (!overtaken || s.every < endTtl)
         if (extend) await startWindow($, s, AUTO_WARM_MS, s.every, offs, s.alwaysGen, sid)
         if (s.sid !== sid) return r
         const cause = causeText(causes)
         $.ui.log(`cold write of ${fmtTok(write)} tokens paid (${fmtUsd(usd)}).` + (cause ? ` ${cause}.` : '') +
-          (wanted && !extend ? ` Keepwarm was not armed: ${shortLifeText(s)}.` : '') +
+          (wanted && !pingsHold(s) ? ` Keepwarm was not armed: ${shortLifeText(s)}.` : '') +
           (extend ? pingFloor > 0 ? ` Keepwarm armed for up to ${fmtDuration(AUTO_WARM_MS)}` + (coldUsd(s) == null ? '' : '; pings may stop sooner at the idle spending limit') + '. /keepwarm off to stop.' : ` Keeping the cache warm for ${fmtDuration(AUTO_WARM_MS)} so it is not paid again today; /keepwarm off to stop.` : ''))
       } else if (sentCold && write === 0) $.ui.log(noRewriteText(s, now))
     }

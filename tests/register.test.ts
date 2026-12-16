@@ -7040,6 +7040,51 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(w.forks.length).toBe(1)
   })
 
+  for (const ended of ['one hour', 'five minutes'] as const) {
+    test(`a cold write overtaken at the store whose read lands first opens its window only if its own lifetime could be held: ${ended}`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = ended === 'one hour' ? hour(START + HOUR) : fiveMin(START + 5 * MIN)
+      const gates = { store: false, usage: false }
+      let releaseStore = () => {}
+      let releaseUsage = () => {}
+      let storeHeld = () => {}
+      let usageHeld = () => {}
+      const atStore = new Promise<void>(resolve => { storeHeld = resolve })
+      const atUsage = new Promise<void>(resolve => { usageHeld = resolve })
+      const w = world(on, [warm], { ...big, store: new Map<string, unknown>(), promptCache: () => current,
+        storeGate: async (op, key) => {
+          if (!gates.store || op !== 'get' || key !== 'always') return
+          gates.store = false
+          await new Promise<void>(resolve => { releaseStore = resolve; storeHeld() })
+        },
+        usageGate: async () => {
+          if (!gates.usage) return
+          gates.usage = false
+          await new Promise<void>(resolve => { releaseUsage = resolve; usageHeld() })
+        } })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await clock.advance(3 * HOUR)
+      await $.prompt.submit(prompt('hi'))
+      await $.prompt.submit(prompt('hi'))
+      gates.store = true
+      const rewriting = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+      await atStore
+      // The next turn ends on the one-hour cache and its read is held; the rewrite's turn then reads, and lands first.
+      current = hour(START + 4 * HOUR)
+      gates.usage = true
+      const next = $.turn.complete(turn())
+      await atUsage
+      releaseStore()
+      await rewriting
+      releaseUsage()
+      await next
+      await clock.advance(50 * MIN)
+      expect(w.forks.length).toBe(ended === 'one hour' ? 1 : 0)
+      expect(w.logs.join('\n')).not.toMatch(/Keepwarm was not armed/)
+    })
+  }
+
   test('a cold write whose read comes back before the next turn\'s read still opens its window', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     let holding = false
