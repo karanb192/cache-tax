@@ -11,7 +11,6 @@ from contextlib import closing
 from pathlib import Path
 
 URI = "ui://cache-tax/footer"
-VERSION = json.loads(Path(__file__).with_name("plugin.json").read_text(encoding="utf-8"))["version"]
 DEFAULTS = {"warn_after_minutes": 360, "warn_tokens": 50_000}
 # Standard credits per million input tokens (ordinary, cached).
 # https://learn.chatgpt.com/docs/pricing, 2026-12-16
@@ -121,10 +120,10 @@ def text(label, color="primary"):
 
 def headroom(account):
     for snapshot in account.get("rate_limits") or []:
-        if not snapshot or snapshot.get("limit_id") != "codex":
+        if not isinstance(snapshot, dict) or snapshot.get("limit_id") != "codex":
             continue
         for window in (snapshot.get("primary_limit"), snapshot.get("secondary_limit")):
-            if not window or window.get("window_minutes") not in (300, 10080):
+            if not isinstance(window, dict) or window.get("window_minutes") not in (300, 10080):
                 continue
             used = window.get("used_percent")
             if type(used) not in (int, float) or not math.isfinite(used) or used < 0:
@@ -165,7 +164,8 @@ def footer(state, now, options):
             parts.append(text(f"First seen {cached:,}/{total:,} cached", "cyan"))
     if used is not None:
         parts.append(text(f"{used:,} ctx", "status-usage"))
-        rates = RATES.get(model.get("id") or "")
+        model_id = model.get("id")
+        rates = RATES.get(model_id) if isinstance(model_id, str) else None
         if rates and used:
             extra = used * (rates[0] - rates[1]) / 1_000_000
             amount = f"+{extra:.2f}" if extra >= 0.01 else "<0.01"
@@ -182,10 +182,19 @@ class UnknownMethod(Exception):
     pass
 
 
+def version():
+    try:
+        manifest = json.loads(Path(__file__).with_name("plugin.json").read_text(encoding="utf-8"))
+        value = manifest.get("version") if isinstance(manifest, dict) else None
+        return value if isinstance(value, str) and value else "unknown"
+    except (OSError, ValueError, RecursionError):
+        return "unknown"
+
+
 def respond(method, params, options):
     if method == "initialize":
         return {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "cache-tax", "version": VERSION}}
+                "serverInfo": {"name": "cache-tax", "version": version()}}
     if method == "ping":
         return {}
     if method == "tools/list":

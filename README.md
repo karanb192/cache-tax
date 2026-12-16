@@ -5,7 +5,7 @@
 
 # Cache Tax for Claude Code
 
-**Using Codex CLI?** [Install Cache Tax for Codex](codex/README.md) to see the potential cost of a cold send and how many tokens the first call reused. The Codex plugin runs separately and sends no pings.
+**Using Codex CLI?** [Install Cache Tax for Codex](codex/README.md) to see the potential cost of a cold send and the cache read on the first recorded call. The Codex plugin runs separately and sends no pings.
 
 **Keep Claude Code's prompt cache warm during breaks.**
 

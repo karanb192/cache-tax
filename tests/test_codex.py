@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -151,6 +152,11 @@ class CacheTax(unittest.TestCase):
             params = {"uri": tax.URI, "_meta": {"com.openai/codex-statusline-state": data}}
             result = tax.respond("resources/read", params, tax.DEFAULTS)
             self.assertIn("awaiting request", result["contents"][0]["text"])
+        for data in [{"thread": {"id": "thread-A", "usage": None}},
+                     {"thread": {"id": "thread-A", "model": {"id": []},
+                                 "usage": {"context": {"used_tokens": 1}}}},
+                     {**state(), "account": {"rate_limits": ["invalid"]}}]:
+            self.assertIn("20,000/100,000 cached", json.dumps(tax.footer(data, 0, tax.DEFAULTS)))
         for window in [dict(window_minutes=300), dict(window_minutes=300, used_percent=None)]:
             data = state()
             data["account"] = {"rate_limits": [dict(limit_id="codex", primary_limit=window)]}
@@ -174,6 +180,19 @@ class CacheTax(unittest.TestCase):
                            input=payload, text=True, check=True, capture_output=True)
         self.assertEqual(p.stderr, "")
         return p.stdout
+
+    def test_manifest_unavailable_during_update(self):
+        script = self.root / "cache_tax.py"
+        shutil.copyfile(tax.__file__, script)
+        with patch.object(tax, "__file__", str(script)):
+            for contents in [None, "{", "{}", "[]", '{"version":false}']:
+                if contents is not None:
+                    (self.root / "plugin.json").write_text(contents)
+                self.assertEqual(self.invoke("record", json.dumps(EVENT)), "")
+                reply = self.invoke("statusline", '{"method":"initialize","id":1}')
+                self.assertEqual(json.loads(reply)["result"]["serverInfo"]["version"], "unknown")
+                self.assertEqual(tax.receipt("thread-A")[1:], (100000, 20000))
+                tax.database().unlink()
 
     def test_private_storage_and_fail_open(self):
         event = dict(EVENT, cwd="sensitive", error="sensitive", transcript_path="sensitive")
