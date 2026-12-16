@@ -1907,6 +1907,8 @@ export const register: Register = (on, options) => {
     const turnSeq = e.agentId ? 0 : ++s.mainSeq
     // The lifetime this turn's write is priced at if a later turn's end is read first (see `overtaken` below).
     const endTtl = ttlOf(s)
+    // A /keepwarm typed after this turn ended is newer than anything the turn decides: its window is not replaced.
+    const commands = s.commandGen
     const r = await next(e)
     if (e.agentId || s.sid !== sid || s.sessionUsage !== sessionUsage) return r
     if (e.usage) {
@@ -2023,7 +2025,7 @@ export const register: Register = (on, options) => {
         // With always on, its own window governs renewal, shorter than three hours or not; the guard promised that one.
         // A window that could send no ping is not opened: the report just kept names the lifetime this turn wrote.
         // A turn that a later turn's end has followed says nothing about the cache now, so it opens none.
-        const wanted = latestTurn && autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs
+        const wanted = latestTurn && autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs && s.commandGen === commands
         // An overtaken turn read a later turn's report, so the lifetime known when it ended must hold a ping too.
         const extend = wanted && pingsHold(s) && (!overtaken || s.every < endTtl)
         if (extend) await startWindow($, s, AUTO_WARM_MS, s.every, offs, s.alwaysGen, sid)
