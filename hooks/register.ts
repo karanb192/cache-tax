@@ -654,6 +654,30 @@ function isCold(s: State, now: number): boolean {
   return s.lastRequestAt > 0 && !awaitingPrefix(s) && now >= expiryOf(s)
 }
 
+/**
+ * Whether Claude Code's report for the last request says it left nothing cached. The guard still treats the next send
+ * as cold, but its words change: nothing "went cold", no warm turn was on offer, and with prompt caching turned off no
+ * send ever writes or reads a cache, so each one pays ordinary input and not sending one saves nothing on the next.
+ */
+function nothingCached(s: State): boolean {
+  return Boolean(s.cache?.empty) && s.cache?.asOf === s.lastRequestAt && s.lastRequestAt > 0
+}
+
+/** What the context costs as ordinary input, the price of a send with prompt caching off: half the one-hour write rate. */
+function plainUsd(s: State): number | null {
+  const price = priceOf(s.lastModel, s.ctx)
+  return price ? s.ctx * price[1] / 2 / 1e6 : null
+}
+
+/** The two prices a send can have when nothing is cached, since the report does not say why nothing was. */
+function emptyCostText(s: State): string {
+  const tokens = s.ctx.toLocaleString('en-US')
+  const plain = plainUsd(s)
+  const cold = coldUsd(s)
+  if (plain == null || cold == null) return `If prompt caching is off, this send pays ordinary input on ${tokens} tokens, as every send does; if it writes a cache, it pays the cache-write rate.`
+  return `If prompt caching is off, this send pays ordinary input on ${tokens} tokens, about ${fmtUsd(plain)}, as every send does; if it writes a cache, up to ${fmtUsd(cold)}.`
+}
+
 function costText(s: State): string {
   const price = priceOf(s.lastModel, s.ctx)
   const rate = price ? `$${writeRate(price, ttlOf(s))}/MTok` : 'the cache-write rate'
@@ -663,11 +687,13 @@ function costText(s: State): string {
 }
 
 function guardText(s: State, now: number): string {
+  if (nothingCached(s)) return `Claude Code reports nothing cached after the last request. ${emptyCostText(s)}`
   return `the prompt cache went cold ${fmtDuration(now - expiryOf(s))} ago. ${costText(s)}`
 }
 
 /** What each answer saves. The dialog's options are bare labels, so the question carries it. */
 function saveText(s: State, now: number): string {
+  if (nothingCached(s)) return `${KEEP_LABEL} pays nothing now, and saves nothing if caching is off, since the next send costs the same; after ${SEND_LABEL}, keepwarm has nothing to hold unless this send writes a cache.`
   const cold = coldUsd(s)
   const warm = warmUsd(s)
   if (holds(s, now) && !pingsHold(s, holdEvery(s))) return `${KEEP_LABEL} ${cold == null ? 'pays nothing' : `saves ${fmtUsd(cold)}`}; after ${SEND_LABEL}, keepwarm sends no pings: ${shortLifeText(s, holdEvery(s))}.`
@@ -681,7 +707,8 @@ function saveText(s: State, now: number): string {
 
 function sendLabel(s: State): string {
   const cold = coldUsd(s)
-  return cold == null ? SEND_LABEL : `${SEND_LABEL} (${fmtUsd(cold)})`
+  // With nothing cached the price is one of two, so the button names none.
+  return cold == null || nothingCached(s) ? SEND_LABEL : `${SEND_LABEL} (${fmtUsd(cold)})`
 }
 
 /** Asks in the engine's own dialog, Send anyway first; null when it is dismissed or no one can be asked. */
@@ -1233,6 +1260,7 @@ function holds(s: State, now: number): boolean {
 
 /** What the guard says about keepwarm after a paid cold write; `then` is the wording of the refusal. */
 function holdNote(s: State, now: number, then: boolean): string {
+  if (nothingCached(s)) return 'keepwarm has nothing to hold unless this send writes a cache'
   if (!holds(s, now)) return 'keepwarm stays off (/keepwarm to arm it)'
   if (!pingsHold(s, holdEvery(s))) return `keepwarm sends no pings: ${shortLifeText(s, holdEvery(s))}`
   if (pingFloor > 0) return `keepwarm will be armed for up to ${fmtDuration(holdMs(s, now))}` + (coldUsd(s) == null ? '' : ', but may stop sooner at the idle spending limit')
@@ -1287,12 +1315,14 @@ function card(s: State, now: number): string {
   if (awaitingPrefix(s)) lines.push('state       reset by compaction, waiting for the first turn')
   else if (s.resumedAt) lines.push(mayBeCold(s, now) ? 'state       unknown, resumed without the time of its last response' : `state       resumed without the time of its last response, warm for up to ${fmtDuration(s.resumedAt + ttlOf(s) - now)} more`)
   else if (!s.lastRequestAt) lines.push('state       no request yet this session')
+  else if (isCold(s, now) && nothingCached(s)) lines.push(`state       nothing cached, as Claude Code reports for the last request, ${fmtDuration(now - s.lastRequestAt)} ago`)
   else if (isCold(s, now)) lines.push(`state       COLD, last request ${fmtDuration(now - s.lastRequestAt)} ago`)
   else lines.push(`state       warm, ${fmtDuration(expiryOf(s) - now)} left` +
     (s.cache ? ` (${ttlLabel(s)} cache)` : '') +
     (s.restoredPingAt === s.lastRequestAt ? ' (estimated from the last warm ping before restart)' : ''))
   lines.push(`context     ${s.ctx.toLocaleString('en-US')} tokens`)
-  lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
+  if (nothingCached(s)) lines.push(`cold cost   ${fmtUsd(coldUsd(s))} if the next send writes a cache, ${fmtUsd(plainUsd(s))} as ordinary input if prompt caching is off`)
+  else lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
   // A card is screenshotted and shared: figures at a rate the user typed must not pass for list price. The rates
   // themselves stay off it, since a negotiated rate is not for a screenshot. The session's totals price each write and
   // ping by the model that made it, so a session with any row of its own says which models those are.
@@ -1740,7 +1770,7 @@ export const register: Register = (on, options) => {
       s.coldWritePending = true
       return next(e)
     }
-    if (answer !== null) return { drop: `cache-tax: not sent, nothing paid${usd == null ? '' : ` (${fmtUsd(usd)} saved)`}. Send it again to be asked again, or /clear and start from a note.` }
+    if (answer !== null) return { drop: `cache-tax: not sent, nothing paid${usd == null || nothingCached(s) ? '' : ` (${fmtUsd(usd)} saved)`}. Send it again to be asked again, or /clear and start from a note.` }
     // No dialog to answer (dismissed, or a run with no one to ask): refuse once, the resend pays.
     s.ackedAt = s.lastRequestAt
     if (s.lastResponseAt) await $.store.set(ackedKey(s), s.lastResponseAt)

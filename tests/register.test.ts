@@ -6248,8 +6248,8 @@ describe('the cache lifetime Claude Code reports', () => {
     await $.turn.complete(turn())
     await $.command.run(run('keepwarm', '1h every 4m'))
     await clock.advance(MIN)
-    expect(await card($)).toMatch(/^state       COLD, last request 1m ago$/m)
-    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1m ago/)
+    expect(await card($)).toMatch(/^state       nothing cached, as Claude Code reports for the last request, 1m ago$/m)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/^cache-tax: Claude Code reports nothing cached after the last request\./)
     await clock.advance(4 * MIN)
     expect(w.forks.length).toBe(0)
     expect(w.entered).toEqual([])
@@ -7195,3 +7195,111 @@ describe('why a cold write happened, as Claude Code reports it', () => {
     expect(await card($)).not.toMatch(/^last miss /m)
   })
 })
+
+describe('when Claude Code reports nothing cached', () => {
+  const card = async ($: Engine) => (await $.command.run(run('cache-tax', ''))).text ?? ''
+  const big = { live: { tokens: 200000 } }
+  // What a session with prompt caching turned off reports after every turn: a lifetime and no expiry.
+  const empty: PromptCacheFixture = { isWarm: false, ttl: '1h' }
+  const untrue = /went cold|warm turn would have cost|saves \$|\(\$[0-9.]+ saved\)/
+  const prices = 'If prompt caching is off, this send pays ordinary input on 200,000 tokens, about $2.00, as every send does; if it writes a cache, up to $4.00.'
+
+  test('the question says so, gives both prices, and promises no saving', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [], { ...big, promptCache: empty })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * MIN)
+    const r = await $.prompt.submit(prompt('hi'))
+    expect(asked.length).toBe(1)
+    expect(asked[0]!.question).toMatch(`cache-tax: Claude Code reports nothing cached after the last request. ${prices}`)
+    expect(asked[0]!.question).toMatch("Don't send pays nothing now, and saves nothing if caching is off, since the next send costs the same; after Send anyway, keepwarm has nothing to hold unless this send writes a cache. Send it anyway?")
+    expect(asked[0]!.question).not.toMatch(untrue)
+    // One of two prices would be paid, so the button names neither.
+    expect(asked[0]!.options).toEqual(['Send anyway', "Don't send"])
+    expect(r.drop).toBe('cache-tax: not sent, nothing paid. Send it again to be asked again, or /clear and start from a note.')
+    expect(w.entered).toEqual([])
+  })
+
+  test('with no one to ask, the refusal says the same and promises no warming', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [], { ...big, promptCache: empty })
+    answering(on, null)
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * MIN)
+    const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
+    expect(drop).toMatch(`cache-tax: Claude Code reports nothing cached after the last request. ${prices}`)
+    expect(drop).toMatch('Send it again to pay it, and keepwarm has nothing to hold unless this send writes a cache. Or /clear and start from a note.')
+    expect(drop).not.toMatch(untrue)
+  })
+
+  test('guard warn prints the same two prices and sends', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [], { ...big, promptCache: empty })
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard warn'))
+    await $.turn.complete(turn())
+    await clock.advance(3 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    const line = w.logs.at(-1) ?? ''
+    expect(line).toMatch(`Claude Code reports nothing cached after the last request. ${prices} Sending anyway`)
+    expect(line).toMatch('keepwarm has nothing to hold unless this send writes a cache.')
+    expect(line).not.toMatch(untrue)
+    expect(w.entered).toEqual(['hi'])
+  })
+
+  test('the card names the state and both prices', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [], { ...big, promptCache: empty })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * MIN)
+    const text = await card($)
+    expect(text).toMatch(/^state       nothing cached, as Claude Code reports for the last request, 3m ago$/m)
+    expect(text).toMatch(/^cold cost   \$4\.00 if the next send writes a cache, \$2\.00 as ordinary input if prompt caching is off$/m)
+    expect(text).not.toMatch(/COLD|warm turn/)
+  })
+
+  test('a model with no price row gets the sentence without figures', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [], { ...big, model: 'claude-future-9', promptCache: empty })
+    answering(on, null)
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-future-9' }) }))
+    await clock.advance(3 * MIN)
+    const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
+    expect(drop).toMatch('Claude Code reports nothing cached after the last request. If prompt caching is off, this send pays ordinary input on 200,000 tokens, as every send does; if it writes a cache, it pays the cache-write rate.')
+    expect(drop).not.toMatch(/n\/a|\$/)
+  })
+
+  test('once another request is timed, the old report no longer speaks for the cache', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [], { ...big, promptCache: empty })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(2 * MIN)
+    // A response of the next turn: the cache clock moves, and the report describes the request before it.
+    for await (const c of $.turn.step({ turnId: 'next', index: 0, model: 'claude-fable-5-1', messageCount: 4 })) void c
+    await clock.advance(61 * MIN)
+    expect(await card($)).toMatch(/^state       COLD, last request 1h01m ago$/m)
+    expect(await card($)).toMatch(/^cold cost   \$4\.00 to re-write it \(warm turn \$0\.05\)$/m)
+  })
+
+  test('a later turn that reports a cache brings the ordinary wording back', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let current: PromptCacheFixture = empty
+    world(on, [], { ...big, promptCache: () => current })
+    answering(on, null)
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * MIN)
+    current = { isWarm: true, ttl: '1h', expiresAt: START + 63 * MIN }
+    await $.turn.complete(turn())
+    await clock.advance(70 * MIN)
+    expect(await card($)).toMatch(/^state       COLD, last request 1h10m ago$/m)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 10m ago\. Sending this re-writes up to 200,000 tokens at \$20\/MTok = \$4\.00 \(a warm turn would have cost \$0\.05\)\./)
+  })
+})
+
