@@ -582,6 +582,17 @@ describe('cache indicator', () => {
       expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
     })
 
+    test('a phone already drawing gets the row when the desktop app attaches', async ($, on) => {
+      mock.clock(on, { now: START })
+      world(on, [])
+      await $.session.start(session)
+      await arm($)
+      const phone = await $.ui.mount({ ...band, surface: 'mobile' })
+      expect(await phone.find({ type: 'Text', text: /^warm$/ })).toBeFalsy()
+      await $.session.attach(desktop)
+      expect(await phone.find({ type: 'Text', text: /^warm$/ })).toBeTruthy()
+    })
+
     test('a roster read that returns after a newer one has landed does not undo it', async ($, on) => {
       mock.clock(on, { now: START })
       let hold = false
