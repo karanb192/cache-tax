@@ -38,7 +38,7 @@ type PromptCacheFixture = { isWarm?: boolean; expiresAt?: unknown; ttl?: string;
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; envGate?: () => Promise<void>; startGate?: () => Promise<void>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
@@ -48,7 +48,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
     on('store.keys', () => ({ value: [...store.keys()] }))
   } else mock.store(on, {})
   const reads = { theme: 0, env: 0 }
-  on('env.get', ($, e) => { reads.env++; return { value: e.name === 'NO_COLOR' && opts.noColor ? '1' : undefined } })
+  on('env.get', async ($, e) => { reads.env++; await opts.envGate?.(); return { value: e.name === 'NO_COLOR' && opts.noColor ? '1' : undefined } })
   on('config.list', async () => {
     reads.theme++
     await opts.themeGate?.()
@@ -59,10 +59,10 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   const status: Array<string | undefined> = []
   const logs: string[] = []
   const entered: string[] = []
-  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.start', async ($, e) => { await opts.startGate?.(); return { cwd: e.cwd } })
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
-  on('session.attach', ($, e) => ({ clientId: e.clientId }))
-  on('session.detach', ($, e) => ({ clientId: e.clientId }))
+  on('session.attach', async ($, e) => { await opts.rosterGate?.('attach', e.clientId); return { clientId: e.clientId } })
+  on('session.detach', async ($, e) => { await opts.rosterGate?.('detach', e.clientId); return { clientId: e.clientId } })
   on('session.id', () => ({ value: typeof opts.sid === 'function' ? opts.sid() : opts.sid ?? 'S1' }))
   on('session.version', () => ({ value: opts.version ?? { version: '1.2.3', builtAt: 'test-build' } }))
   on('session.model', async () => { await opts.modelGate?.(); return { value: (typeof opts.model === 'function' ? opts.model() : opts.model) ?? 'claude-fable-5-1' } })
@@ -517,6 +517,101 @@ describe('cache indicator', () => {
       const ui = await $.ui.mount({ plugin: 'cache-tax', surface: 'terminal', component: 'AbovePrompt', props: bandProps })
       expect(await ui.find({ type: 'Text', text: /^\[>\]$/ })).toBeTruthy()
       expect(w.reads).toEqual({ theme: 1, env: 1 })
+    })
+
+    // Holds one awaited call open: `wait` is the gate, `holding` resolves once the call is inside it.
+    const gate = () => {
+      let release = () => {}
+      let held = () => {}
+      const holding = new Promise<void>(resolve => { held = resolve })
+      return { holding, release: () => release(), wait: () => new Promise<void>(resolve => { release = resolve; held() }) }
+    }
+    const arm = async ($: Parameters<TestBody>[0]) => {
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '90m'))
+    }
+    const band = { plugin: 'cache-tax', component: 'AbovePrompt', props: bandProps } as const
+
+    test('a row already mounted and empty shows the cube when the desktop app attaches', async ($, on) => {
+      mock.clock(on, { now: START })
+      world(on, [])
+      await $.session.start(session)
+      await arm($)
+      const ui = await $.ui.mount({ ...band, surface: 'desktop' })
+      expect(await ui.find({ type: 'Svg' })).toBeFalsy()
+      await $.session.attach(desktop)
+      expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
+    })
+
+    test('a detach that finishes after the same client attached again leaves the row on', async ($, on) => {
+      mock.clock(on, { now: START })
+      const g = gate()
+      const w = world(on, [], { rosterGate: op => op === 'detach' ? g.wait() : Promise.resolve() })
+      await $.session.start(session)
+      await arm($)
+      await $.session.attach(desktop)
+      const leaving = $.session.detach({ ...desktop, reason: 'detach' })
+      await g.holding
+      await $.session.attach(desktop)
+      g.release()
+      await leaving
+      expect(w.status.at(-1)).toBeUndefined()
+      const ui = await $.ui.mount({ ...band, surface: 'desktop' })
+      expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
+    })
+
+    test('a client that attaches while the session start waits keeps its row', async ($, on) => {
+      mock.clock(on, { now: START })
+      const g = gate()
+      const w = world(on, [], { startGate: g.wait })
+      const starting = $.session.start(session)
+      await g.holding
+      await $.session.attach(desktop)
+      g.release()
+      await starting
+      await arm($)
+      expect(w.status.every(text => text === undefined)).toBe(true)
+      const ui = await $.ui.mount({ ...band, surface: 'desktop' })
+      expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
+    })
+
+    test('a session that starts on the desktop surface gives the row up when that client detaches', async ($, on) => {
+      mock.clock(on, { now: START })
+      const w = world(on, [])
+      await $.session.start({ ...session, surface: 'desktop' })
+      await arm($)
+      expect(w.status.at(-1)).toBeUndefined()
+      await $.session.detach({ ...desktop, reason: 'detach' })
+      expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+    })
+
+    test('a phone that drew the row beside the desktop app loses it when the desktop app leaves', async ($, on) => {
+      mock.clock(on, { now: START })
+      const w = world(on, [])
+      await $.session.start(session)
+      await arm($)
+      await $.session.attach(desktop)
+      await $.session.attach({ surface: 'mobile', clientId: 'mobile:default' })
+      const phone = await $.ui.mount({ ...band, surface: 'mobile' })
+      expect(await phone.find({ type: 'Text', text: /^warm$/ })).toBeTruthy()
+      await $.session.detach({ ...desktop, reason: 'detach' })
+      expect(await phone.find({ type: 'Text', text: /^warm$/ })).toBeFalsy()
+      expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+    })
+
+    test('a theme change that lands while NO_COLOR is read is the theme the row is drawn in', async ($, on) => {
+      mock.clock(on, { now: START })
+      const g = gate()
+      world(on, [], { envGate: g.wait })
+      await $.session.start(session)
+      await arm($)
+      const attaching = $.session.attach(desktop)
+      await g.holding
+      await $.config.set(themeChange('light'))
+      g.release()
+      await attaching
+      const ui = await $.ui.mount({ ...band, surface: 'desktop' })
+      expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.light.warm.svg)
     })
   })
 

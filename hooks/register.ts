@@ -913,10 +913,14 @@ function displayText(s: State, now: number): string | undefined {
   return `${window} · ${fmtTok(s.ctx)} tokens` + (cost == null ? '' : ` · ${ttlLabel(s)} rewrite up to ${fmtUsd(cost)}`)
 }
 
-/** The theme and NO_COLOR a row is drawn with, read once when a session gains its row. */
-async function bandPrefs($: EngineInterface): Promise<{ light: boolean; noColor: boolean }> {
+/**
+ * Reads what a row is drawn with when a session gains its row, and resolves to whether NO_COLOR is set. The theme is
+ * handed over as soon as it is read, so a theme change that lands while NO_COLOR is read is not written over.
+ */
+async function bandPrefs($: EngineInterface, onTheme: (light: boolean) => void): Promise<boolean> {
   const theme = (await $.config.list()).find(row => row.key === 'theme')?.value
-  return { light: typeof theme === 'string' && theme.startsWith('light'), noColor: Boolean(await $.env.get('NO_COLOR')) }
+  onTheme(typeof theme === 'string' && theme.startsWith('light'))
+  return Boolean(await $.env.get('NO_COLOR'))
 }
 
 function updateStatus($: EngineInterface, s: State, now: number) {
@@ -1485,23 +1489,24 @@ export const register: Register = (on, options) => {
     ] })
   })
 
-  // The clients that draw a row above the prompt, by id. A session run through the SDK, as the desktop app runs its
-  // own, starts with no surface, so its row is decided when the app attaches and not at session.start.
+  // Who draws a row above the prompt: the terminal a session starts in, which never detaches, and the clients that
+  // attach to it, by id. A session run through the SDK, as the desktop app runs its own, starts with no surface, so
+  // its row is decided as clients come and go. The roster is kept as each event arrives, before anything waits, so
+  // an attach or detach that is slow to finish cannot undo a newer one.
   const bandClients = new Set<string>()
-  let startedWithBand = false
+  let terminalBand = false
   const drawsBand = (surface: unknown) => surface === 'terminal' || surface === 'desktop'
+  const wantsBand = () => s.display === 'band' && (terminalBand || bandClients.size > 0)
 
   on('session.attach', async ($, e, next) => {
+    if (drawsBand(e.surface)) bandClients.add(e.clientId)
     const r = await next(e)
-    if (s.display !== 'band' || !drawsBand(e.surface)) return r
-    bandClients.add(e.clientId)
+    if (!wantsBand()) return r
     if (!s.hasBand) {
       s.hasBand = true
-      const prefs = await bandPrefs($)
-      // The client can leave while these are read; the status entry is then the display again.
+      noColor = await bandPrefs($, value => { light = value })
+      // Everyone that draws a row can leave while these are read; that detach wrote the status entry again.
       if (!s.hasBand) return r
-      light = prefs.light
-      noColor = prefs.noColor
       $.ui.status(undefined)
     }
     $.ui.invalidate('ui.render')
@@ -1509,9 +1514,12 @@ export const register: Register = (on, options) => {
   })
 
   on('session.detach', async ($, e, next) => {
+    const drew = bandClients.delete(e.clientId)
     const r = await next(e)
-    if (!bandClients.delete(e.clientId) || bandClients.size || startedWithBand) return r
+    if (!drew || wantsBand() || !s.hasBand) return r
     s.hasBand = false
+    // While a row is on, every surface that asks draws it, since the status entry is cleared: redraw them without it.
+    $.ui.invalidate('ui.render')
     const now = await $.clock.now()
     if (!s.hasBand) updateStatus($, s, now)
     return r
@@ -1519,6 +1527,9 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     guardLoaded = false
+    // A start surface other than the terminal is a client like any other, under the id the engine gives an unnamed one.
+    terminalBand = e.surface === 'terminal'
+    if (e.surface !== 'terminal' && drawsBand(e.surface)) bandClients.add(`${e.surface}:default`)
     const r = await next(e)
     if (ownPrices.error && !pricesErrorTold) {
       pricesErrorTold = true
@@ -1526,14 +1537,12 @@ export const register: Register = (on, options) => {
       $.ui.log(`the Prices option was ignored: ${ownPrices.error}. Every price is the built-in one.`)
     }
     headless = !e.isInteractive
-    // `display: status` leaves the row above the prompt to others and shows the state as a status entry.
-    startedWithBand = s.display === 'band' && drawsBand(e.surface)
-    s.hasBand = startedWithBand
-    if (s.hasBand) {
-      const prefs = await bandPrefs($)
-      light = prefs.light
-      noColor = prefs.noColor
-      $.ui.status(undefined)
+    // `display: status` leaves the row above the prompt to others and shows the state as a status entry. A client
+    // that attached while this start waited has already turned the row on, and is not undone here.
+    if (wantsBand() && !s.hasBand) {
+      s.hasBand = true
+      noColor = await bandPrefs($, value => { light = value })
+      if (s.hasBand) $.ui.status(undefined)
     }
     const now = await seat($, s)
     const sid = s.sid
