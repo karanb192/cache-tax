@@ -6542,6 +6542,23 @@ describe('the cache lifetime Claude Code reports', () => {
       await clock.advance(4 * MIN)
       expect(await card($)).toMatch(/^state       COLD/m)
     })
+
+    for (const order of ['session start, then the resume', 'the resume, then session start']) {
+      test(`a restart keeps a lifetime only a ping timer had named unconfirmed: ${order}`, async ($, on) => {
+      const clock = mock.clock(on, { now: START + 5 * MIN })
+      const record = { at: START + 4 * MIN, responseAt: START, model: 'claude-fable-5-1', build: '1.2.3@test-build', ttlMs: 5 * MIN, byTimer: true }
+      const store = new Map<string, unknown>([['warm:S1', record], ['deadline:S1', START + 3 * HOUR], ['every:S1', 4 * MIN], ['guard', 3]])
+      const w = world(on, [], { store })
+      if (order.startsWith('session')) await $.session.start(session)
+      await $.classic.SessionStart(resumed(5 * 60, false))
+      if (!order.startsWith('session')) await $.session.start(session)
+      await clock.advance(4 * MIN)
+      const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
+      expect(drop).toMatch(/= \$2\.5\d/)
+      expect(drop).toMatch(/judged at the one-hour price, \$4\.0\d\./)
+      expect(w.entered).toEqual([])
+      })
+    }
   })
 
   test('status() names the lifetime its cold figure rests on', { plugins: [peek] }, async ($, on) => {
@@ -6788,6 +6805,444 @@ describe('the cache lifetime Claude Code reports', () => {
       await clock.advance(50 * MIN)
       expect(w.forks.length).toBe(1)
     })
+
+    test('a five-minute lifetime read as the timer fires does not lower the price the guard decides on', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = hour(START + HOUR)
+      const w = world(on, [warm], { ...big, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 3'))
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '3h'))
+      await clock.advance(10 * MIN)
+      current = fiveMin(START + 15 * MIN)
+      await step($, 'long')
+      await clock.advance(51 * MIN)
+      expect(w.forks.length).toBe(0)
+      // The clock and the price shown follow the shorter lifetime; the $3 floor is judged at the hour's rate.
+      expect(await card($)).toMatch(/^state       COLD, last request 51m ago$/m)
+      const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
+      expect(drop).toMatch(/re-writes up to 200,000 tokens at \$12\.5\/MTok = \$2\.50/)
+      expect(drop).toMatch('The five-minute lifetime was read by a ping timer and no turn has confirmed it, so this was judged at the one-hour price, $4.00.')
+      expect(w.entered).toEqual([])
+      // The turn's own report then names five minutes: confirmed, so the $3 floor is judged at $2.50.
+      await $.turn.complete(turn())
+      await clock.advance(6 * MIN)
+      expect(await card($)).toMatch(/^cold cost   \$2\.50 to re-write it/m)
+      await $.prompt.submit(prompt('confirmed'))
+      expect(w.entered).toEqual(['confirmed'])
+      expect(w.logs.at(-1)).toMatch(/Sending anyway, since it is under your \$3\.00 floor/)
+      expect(w.logs.at(-1)).not.toMatch(/judged at/)
+    })
+
+    test('a floor over both prices lets the send through while only a timer has named five minutes', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = hour(START + HOUR)
+      const w = world(on, [warm], { ...big, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 5'))
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '3h'))
+      await clock.advance(10 * MIN)
+      current = fiveMin(START + 15 * MIN)
+      await step($, 'long')
+      await clock.advance(51 * MIN)
+      await $.prompt.submit(prompt('hi'))
+      expect(w.entered).toEqual(['hi'])
+      expect(w.logs.at(-1)).toMatch(/= \$2\.50 .* Sending anyway, since it is under your \$5\.00 floor/)
+      expect(w.logs.at(-1)).not.toMatch(/judged at/)
+    })
+
+    test('the limits ceiling is judged at the hour\'s rate too while only a timer has named five minutes', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = hour(START + HOUR)
+      const w = world(on, [warm], { ...big, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard limits $3'))
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '3h'))
+      await clock.advance(10 * MIN)
+      current = fiveMin(START + 15 * MIN)
+      await step($, 'long')
+      await clock.advance(51 * MIN)
+      const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
+      expect(drop).toMatch('Asking because the rewrite reaches your $3.00 ceiling. The five-minute lifetime was read by a ping timer')
+      expect(w.entered).toEqual([])
+    })
+
+    test('compaction keeps a lifetime only the timer named unconfirmed until a turn reports one', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current: PromptCacheFixture | undefined = hour(START + HOUR)
+      const w = world(on, [warm], { ...big, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 3'))
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '3h'))
+      await clock.advance(10 * MIN)
+      current = fiveMin(START + 15 * MIN)
+      await step($, 'long')
+      await clock.advance(51 * MIN)
+      await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+      // The turn after the summary brings no report this mod can read, so the timer's lifetime still stands.
+      current = undefined
+      await $.turn.complete(turn())
+      await clock.advance(6 * MIN)
+      const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
+      expect(drop).toMatch(/judged at the one-hour price, \$4\.00\./)
+      expect(w.entered).toEqual([])
+    })
+
+    test('a ping receipt written on a lifetime only the timer named says so', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = hour(START + HOUR)
+      const store = new Map<string, unknown>()
+      const w = world(on, [warm], { ...big, store, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '1h every 4m'))
+      await clock.advance(MIN)
+      current = fiveMin(START + 6 * MIN)
+      await step($, 'long')
+      await clock.advance(4 * MIN)
+      expect(w.forks.length).toBe(1)
+      expect(store.get('warm:S1')).toMatchObject({ ttlMs: 5 * MIN, byTimer: true })
+    })
+
+  })
+
+  test('a cold write whose turn waited on the store while the next turn ended opens no window, and keeps its price and the later model', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let current = fiveMin(START + 5 * MIN)
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { ...big, store: new Map<string, unknown>(), promptCache: () => current, storeGate: async (op, key) => {
+      if (!hold || op !== 'get' || key !== 'always') return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    await $.prompt.submit(prompt('hi'))
+    await $.prompt.submit(prompt('hi'))
+    expect(w.entered).toEqual(['hi'])
+    hold = true
+    const rewriting = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await waiting
+    // The next turn, on another model, ends on the one-hour cache while the rewrite's turn still waits on the store.
+    current = hour(START + 70 * MIN)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-opus-5-5' }) }))
+    release()
+    await rewriting
+    const text = await card($)
+    expect(text).toMatch(/^session     1 cold write paid, \$2\.50$/m)
+    expect(text).toMatch(/^keepwarm    off /m)
+    expect(text.split('\n')[0]).toBe('claude-opus-5-5')
+    expect(w.logs.join('\n')).not.toMatch(/Keepwarm armed|Keeping the cache warm/)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(0)
+  })
+
+  test('a turn that waited on the store still brings the live context size its late read sees', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const live = { tokens: 49000 }
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { live, store: new Map<string, unknown>(), storeGate: async (op, key) => {
+      if (!hold || op !== 'get' || key !== 'always') return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    hold = true
+    const first = $.turn.complete(turn())
+    await waiting
+    await $.turn.complete(turn())
+    // Another response has grown the context past the guard's 50,000 tokens by the time the first turn reads.
+    live.tokens = 55000
+    release()
+    await first
+    expect(await card($)).toMatch(/^context     55,000 tokens$/m)
+    await clock.advance(61 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a turn that waited on the store does not give its own summed usage as the context size', async ($, on) => {
+    mock.clock(on, { now: START })
+    const live: { tokens?: number } = { tokens: 60000 }
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    world(on, [], { live, store: new Map<string, unknown>(), storeGate: async (op, key) => {
+      if (!hold || op !== 'get' || key !== 'always') return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    hold = true
+    const first = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 1000, cache_creation_input_tokens: 0 }) }))
+    await waiting
+    await $.turn.complete(turn())
+    // The host stops reporting a live size: the overtaken turn's own small counts are not the context now.
+    live.tokens = undefined
+    release()
+    await first
+    expect(await card($)).toMatch(/^context     60,000 tokens$/m)
+  })
+
+  test('a turn that waited on the store and reads first does not take the window from the cold write that overtook it', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const gates = { store: false, usage: false }
+    let releaseStore = () => {}
+    let releaseUsage = () => {}
+    let storeHeld = () => {}
+    let usageHeld = () => {}
+    const atStore = new Promise<void>(resolve => { storeHeld = resolve })
+    const atUsage = new Promise<void>(resolve => { usageHeld = resolve })
+    const w = world(on, [warm], { ...big, store: new Map<string, unknown>(), promptCache: hour(START + 4 * HOUR),
+      storeGate: async (op, key) => {
+        if (!gates.store || op !== 'get' || key !== 'always') return
+        gates.store = false
+        await new Promise<void>(resolve => { releaseStore = resolve; storeHeld() })
+      },
+      usageGate: async () => {
+        if (!gates.usage) return
+        gates.usage = false
+        await new Promise<void>(resolve => { releaseUsage = resolve; usageHeld() })
+      } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    await $.prompt.submit(prompt('hi'))
+    gates.store = true
+    const first = $.turn.complete(turn())
+    await atStore
+    // The next turn pays the rewrite, and its own usage read is held.
+    gates.usage = true
+    const second = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await atUsage
+    // The first turn now reads, after the second began to, and lands first.
+    releaseStore()
+    await first
+    releaseUsage()
+    await second
+    expect(await card($)).toMatch(/^keepwarm    on, 3h00m left/m)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+  })
+
+  for (const ended of ['one hour', 'five minutes'] as const) {
+    test(`a cold write overtaken at the store whose read lands first opens its window only if its own lifetime could be held: ${ended}`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = ended === 'one hour' ? hour(START + HOUR) : fiveMin(START + 5 * MIN)
+      const gates = { store: false, usage: false }
+      let releaseStore = () => {}
+      let releaseUsage = () => {}
+      let storeHeld = () => {}
+      let usageHeld = () => {}
+      const atStore = new Promise<void>(resolve => { storeHeld = resolve })
+      const atUsage = new Promise<void>(resolve => { usageHeld = resolve })
+      const w = world(on, [warm], { ...big, store: new Map<string, unknown>(), promptCache: () => current,
+        storeGate: async (op, key) => {
+          if (!gates.store || op !== 'get' || key !== 'always') return
+          gates.store = false
+          await new Promise<void>(resolve => { releaseStore = resolve; storeHeld() })
+        },
+        usageGate: async () => {
+          if (!gates.usage) return
+          gates.usage = false
+          await new Promise<void>(resolve => { releaseUsage = resolve; usageHeld() })
+        } })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await clock.advance(3 * HOUR)
+      await $.prompt.submit(prompt('hi'))
+      await $.prompt.submit(prompt('hi'))
+      gates.store = true
+      const rewriting = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+      await atStore
+      // The next turn ends on the one-hour cache and its read is held; the rewrite's turn then reads, and lands first.
+      current = hour(START + 4 * HOUR)
+      gates.usage = true
+      const next = $.turn.complete(turn())
+      await atUsage
+      releaseStore()
+      await rewriting
+      releaseUsage()
+      await next
+      await clock.advance(50 * MIN)
+      expect(w.forks.length).toBe(ended === 'one hour' ? 1 : 0)
+      expect(w.logs.join('\n')).not.toMatch(/Keepwarm was not armed/)
+    })
+  }
+
+  test('a /keepwarm typed while a cold write\'s usage read is out keeps its window', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [warm, warm, warm, warm], { ...big, promptCache: hour(START + 4 * HOUR), usageGate: async () => {
+      if (!hold) return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    await $.prompt.submit(prompt('hi'))
+    hold = true
+    const rewriting = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await waiting
+    await $.command.run(run('keepwarm', '10m every 4m'))
+    release()
+    await rewriting
+    expect(await card($)).toMatch(/^keepwarm    on, 10m left/m)
+    expect(w.logs.join('\n')).not.toMatch(/Keepwarm armed for up to 3h/)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(2)
+  })
+
+  test('with two cold writes overlapping, the second to land does not replace a /keepwarm typed since the first armed', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const gates = { store: false, usage: false }
+    let releaseStore = () => {}
+    let releaseUsage = () => {}
+    let storeHeld = () => {}
+    let usageHeld = () => {}
+    const atStore = new Promise<void>(resolve => { storeHeld = resolve })
+    const atUsage = new Promise<void>(resolve => { usageHeld = resolve })
+    const w = world(on, [warm, warm, warm, warm], { ...big, store: new Map<string, unknown>(), promptCache: hour(START + 4 * HOUR),
+      storeGate: async (op, key) => {
+        if (!gates.store || op !== 'get' || key !== 'always') return
+        gates.store = false
+        await new Promise<void>(resolve => { releaseStore = resolve; storeHeld() })
+      },
+      usageGate: async () => {
+        if (!gates.usage) return
+        gates.usage = false
+        await new Promise<void>(resolve => { releaseUsage = resolve; usageHeld() })
+      } })
+    const rewrite = usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    await $.prompt.submit(prompt('hi'))
+    gates.store = true
+    const first = $.turn.complete(turn({ usage: rewrite }))
+    await atStore
+    gates.usage = true
+    const second = $.turn.complete(turn({ usage: rewrite }))
+    await atUsage
+    releaseStore()
+    await first
+    expect(await card($)).toMatch(/^keepwarm    on, 3h00m left/m)
+    await $.command.run(run('keepwarm', '10m every 4m'))
+    releaseUsage()
+    await second
+    expect(await card($)).toMatch(/^keepwarm    on, 10m left/m)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(2)
+  })
+
+  test('a cold write whose read comes back before the next turn\'s read still opens its window', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let holding = false
+    const releases: Array<() => void> = []
+    const arrivals: Array<() => void> = []
+    const arrived = [0, 1].map(() => new Promise<void>(resolve => { arrivals.push(resolve) }))
+    const w = world(on, [warm], { ...big, promptCache: hour(START + 4 * HOUR), usageGate: async () => {
+      if (!holding) return
+      await new Promise<void>(resolve => { releases.push(resolve); arrivals[releases.length - 1]?.() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    await $.prompt.submit(prompt('hi'))
+    holding = true
+    const rewriting = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await arrived[0]
+    // The next turn ends and begins its own read before the rewrite's read is back; the reads then return in order.
+    const next = $.turn.complete(turn())
+    await arrived[1]
+    holding = false
+    releases[0]!()
+    await rewriting
+    releases[1]!()
+    await next
+    expect(await card($)).toMatch(/^keepwarm    on, 3h00m left/m)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+  })
+
+  test('a turn that waited on the store does not bring back an always switch a later turn read as off', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['always', 168 * HOUR]])
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    world(on, [warm, warm], { ...big, store, storeGate: async (op, key) => {
+      if (!hold || op !== 'get' || key !== 'always') return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect(await card($)).toMatch(/^keepwarm    on, .* \(always\)$/m)
+    hold = true
+    const first = $.turn.complete(turn())
+    await waiting
+    // Another session turns always off, and the next turn here reads that.
+    store.delete('always')
+    await $.turn.complete(turn())
+    const after = await card($)
+    expect(after).not.toMatch(/\(always\)/)
+    release()
+    await first
+    expect(await card($)).toBe(after)
+  })
+
+  test('a turn whose read of the always switch was not the latest does not renew over a window set since', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [warm, warm], { ...big, store, storeGate: async (op, key) => {
+      if (!hold || op !== 'get' || key !== 'always') return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    hold = true
+    const first = $.turn.complete(turn())
+    await waiting
+    // Another session turns always on; the next turn here reads that, and then a ten-minute window is set by hand.
+    store.set('always', true)
+    await $.turn.complete(turn())
+    expect(await card($)).toMatch(/\(always\)$/m)
+    await $.command.run(run('keepwarm', '10m'))
+    const after = await card($)
+    release()
+    await first
+    expect(await card($)).toBe(after)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(0)
   })
 
   test('a session resumed with no time of its last response quotes the five-minute rate beside the five-minute price', async ($, on) => {
