@@ -1371,7 +1371,7 @@ describe('prices', () => {
       const card = await $.command.run(run('cache-tax', ''))
       expect(card.text).toMatch('cold cost   n/a to re-write it (warm turn n/a)')
       expect(card.text).not.toMatch('break-even')
-      expect(w.logs).toEqual([`cache-tax: no price row for ${model} yet, so dollar figures show n/a. Token counts are unaffected. The Prices option in /config can add a row.`])
+      expect(w.logs).toEqual([`no price row for ${model} yet, so dollar figures show n/a. Token counts are unaffected. The Prices option in /config can add a row.`])
     })
   }
 

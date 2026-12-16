@@ -342,7 +342,7 @@ function fmtTok(n: number): string {
 function tellUnpriced($: EngineInterface, s: State) {
   if (!s.lastModel || s.unpricedTold === s.lastModel || priceOf(s.lastModel, s.ctx)) return
   s.unpricedTold = s.lastModel
-  $.ui.log(`cache-tax: no price row for ${s.lastModel} yet, so dollar figures show n/a. Token counts are unaffected. The Prices option in /config can add a row.`)
+  $.ui.log(`no price row for ${s.lastModel} yet, so dollar figures show n/a. Token counts are unaffected. The Prices option in /config can add a row.`)
 }
 
 /**
