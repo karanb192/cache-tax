@@ -1680,7 +1680,7 @@ export const register: Register = (on, options) => {
       tellUnpriced($, s)
       const sid = s.sid
       const send = sendLabel(s)
-      const answer = await ask($, `cache-tax test, as if the cache were cold: ${costText(s)} ${saveText(s, now)} Send it anyway?`, send)
+      const answer = await ask($, `cache-tax test, as if the cache were cold: ${nothingCached(s) ? emptyCostText(s) : costText(s)} ${saveText(s, now)} Send it anyway?`, send)
       // The answer can take minutes, and the cache may have gone cold while the question was open. The clock is read
       // before the conversation check, so nothing awaits between that check and the send.
       const answeredAt = await $.clock.now()
@@ -1762,7 +1762,12 @@ export const register: Register = (on, options) => {
     // Ask before the turn starts: the button lets this very prompt through, still the user's own.
     const send = sendLabel(s)
     const asking = verdict && !verdict.allow ? ` Asking because ${verdict.why}.` : ''
-    const answer = await ask($, `cache-tax: ${guardText(s, at)}${asking} ${saveText(s, at)} Send it anyway?`, send)
+    // The words are settled before anyone is asked. A turn that ends while the dialog is open can change what is
+    // cached, and the answer is to this question, with these figures.
+    const told = guardText(s, at)
+    const thenNote = holdNote(s, at, true)
+    const savedNote = usd == null || nothingCached(s) ? '' : ` (${fmtUsd(usd)} saved)`
+    const answer = await ask($, `cache-tax: ${told}${asking} ${saveText(s, at)} Send it anyway?`, send)
     // A person can take minutes to answer. If /clear or a resume moved the process to another conversation meanwhile, the
     // answer belongs to the old one: nothing is sent, scored or stored under the new id.
     if (s.sid !== submitSid) return { drop: MOVED_TEXT }
@@ -1770,12 +1775,12 @@ export const register: Register = (on, options) => {
       s.coldWritePending = true
       return next(e)
     }
-    if (answer !== null) return { drop: `cache-tax: not sent, nothing paid${usd == null || nothingCached(s) ? '' : ` (${fmtUsd(usd)} saved)`}. Send it again to be asked again, or /clear and start from a note.` }
+    if (answer !== null) return { drop: `cache-tax: not sent, nothing paid${savedNote}. Send it again to be asked again, or /clear and start from a note.` }
     // No dialog to answer (dismissed, or a run with no one to ask): refuse once, the resend pays.
     s.ackedAt = s.lastRequestAt
     if (s.lastResponseAt) await $.store.set(ackedKey(s), s.lastResponseAt)
     const override = headless && sendHeadless && (explicitRefuse || limits) && e.origin.kind === 'sdk' ? ` Headless prompts: send is overridden by guard ${limits ? 'limits' : 'refuse'}. Use /cache-tax guard default to restore the default.` : ''
-    const reason = `cache-tax: ${guardText(s, at)}${asking} Send it again to pay it, and ${holdNote(s, at, true)}. Or /clear and start from a note.${override}`
+    const reason = `cache-tax: ${told}${asking} Send it again to pay it, and ${thenNote}. Or /clear and start from a note.${override}`
     if (headless) $.ui.log(reason)
     return { drop: reason }
   })
