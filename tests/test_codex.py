@@ -191,7 +191,8 @@ class CacheTax(unittest.TestCase):
                 self.assertEqual(self.invoke("record", json.dumps(EVENT)), "")
                 reply = self.invoke("statusline", '{"method":"initialize","id":1}')
                 self.assertEqual(json.loads(reply)["result"]["serverInfo"]["version"], "unknown")
-                self.assertEqual(tax.receipt("thread-A")[1:], (100000, 20000))
+                row = tax.receipt("thread-A")
+                self.assertEqual(row and row[1:], (100000, 20000))
                 tax.database().unlink()
 
     def test_private_storage_and_fail_open(self):

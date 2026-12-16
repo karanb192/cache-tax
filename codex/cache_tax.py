@@ -126,7 +126,9 @@ def headroom(account):
             if not isinstance(window, dict) or window.get("window_minutes") not in (300, 10080):
                 continue
             used = window.get("used_percent")
-            if type(used) not in (int, float) or not math.isfinite(used) or used < 0:
+            if not isinstance(used, (int, float)) or isinstance(used, bool) or used < 0:
+                continue
+            if isinstance(used, float) and not math.isfinite(used):
                 continue
             name = "5h" if window["window_minutes"] == 300 else "week"
             yield text(f"{name} {max(0, 100 - used):.0f}% left", "status-limit")
