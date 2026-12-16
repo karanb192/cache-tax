@@ -1987,12 +1987,14 @@ export const register: Register = (on, options) => {
       if (s.sid !== sid || s.sessionUsage !== sessionUsage) return r
       // An older turn's read landing after a newer one's must not bring back the report or the smaller context it
       // saw: the guard stays quiet under 50,000 tokens. Its own write is still scored, at the lifetime its own read named.
-      // Nor may an overtaken turn: the report and the context it read are a later turn's, so it scores its own write,
-      // at the lifetime known when it ended, and opens no window.
-      const newest = !overtaken && cacheSeq >= s.usageLanded
+      // An overtaken turn's read is still the latest look at the engine, so the report and the live context size it
+      // brings are kept like any read's. What is the turn's own is not the newest: its summed usage is no context
+      // size for now, its write is scored at the lifetime known when it ended, and it opens no window.
+      const freshest = cacheSeq >= s.usageLanded
+      const newest = !overtaken && freshest
       const turnTtl = overtaken ? endTtl : cacheReport(usage, cacheAsOf)?.ttlMs ?? ttlOf(s)
       keepCacheReport(s, usage, cacheAsOf, cacheSeq)
-      if (newest) {
+      if (freshest && (newest || (live && live > 0))) {
         s.usageLanded = cacheSeq
         s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
       }

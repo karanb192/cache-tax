@@ -6945,6 +6945,59 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(w.forks.length).toBe(0)
   })
 
+  test('a turn that waited on the store still brings the live context size its late read sees', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const live = { tokens: 49000 }
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { live, store: new Map<string, unknown>(), storeGate: async (op, key) => {
+      if (!hold || op !== 'get' || key !== 'always') return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    hold = true
+    const first = $.turn.complete(turn())
+    await waiting
+    await $.turn.complete(turn())
+    // Another response has grown the context past the guard's 50,000 tokens by the time the first turn reads.
+    live.tokens = 55000
+    release()
+    await first
+    expect(await card($)).toMatch(/^context     55,000 tokens$/m)
+    await clock.advance(61 * MIN)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a turn that waited on the store does not give its own summed usage as the context size', async ($, on) => {
+    mock.clock(on, { now: START })
+    const live: { tokens?: number } = { tokens: 60000 }
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    world(on, [], { live, store: new Map<string, unknown>(), storeGate: async (op, key) => {
+      if (!hold || op !== 'get' || key !== 'always') return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    hold = true
+    const first = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 1000, cache_creation_input_tokens: 0 }) }))
+    await waiting
+    await $.turn.complete(turn())
+    // The host stops reporting a live size: the overtaken turn's own small counts are not the context now.
+    live.tokens = undefined
+    release()
+    await first
+    expect(await card($)).toMatch(/^context     60,000 tokens$/m)
+  })
+
   test('a turn that waited on the store does not bring back an always switch a later turn read as off', async ($, on) => {
     mock.clock(on, { now: START })
     const store = new Map<string, unknown>([['always', 168 * HOUR]])
