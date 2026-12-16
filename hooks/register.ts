@@ -89,10 +89,10 @@ const LONG_PRICES: Record<string, Price> = {
 }
 
 /**
- * `quoteTtlMs` is set only on what a ping timer's read left (keepWhatNarrows): the lifetime the last report of a main
- * turn or of startup named, which a rewrite is still quoted at.
+ * `byTimer` marks a lifetime shorter than the last one a turn reported that a ping timer's read alone has named
+ * (keepWhatNarrows). The clock follows it; the guard does not let a send through on the lower price it brings.
  */
-export type CacheReport = { ttlMs: number; expiresAt: number; asOf: number; empty?: boolean; quoteTtlMs?: number }
+export type CacheReport = { ttlMs: number; expiresAt: number; asOf: number; empty?: boolean; byTimer?: boolean }
 type PingRecord = { at: number; read: number; write: number; input: number; output: number; usd: number | null; warm: boolean }
 /**
  * A cold write this session paid. `seq` is the turn's place among main requests (State.mainSeq), which orders the
@@ -159,6 +159,12 @@ export type State = {
    * a higher number than the later turn's and describes the later turn, so the number alone would call it the newest.
    */
   turnLanded: number
+  /**
+   * The shared always switch is read from the store as a turn ends. Each read is numbered as it begins, and one that
+   * began before the last one applied is older news: another session may have turned the switch off in between.
+   */
+  alwaysRead: number
+  alwaysLanded: number
   usageLanded: number
   cacheLanded: number
   /** When the last main turn's response ended: what a resumed process's seconds_since_last_response counts from. */
@@ -350,7 +356,19 @@ function writeRate(price: Price, ttlMs: number): number {
 
 function coldUsd(s: State): number | null {
   const price = priceOf(s.lastModel, s.ctx)
-  return price ? s.ctx * writeRate(price, quoteTtlOf(s)) / 1e6 : null
+  return price ? s.ctx * writeRate(price, ttlOf(s)) / 1e6 : null
+}
+
+/**
+ * The rewrite figure the guard's floor and the limits ceiling are judged on. A lifetime a ping timer's read alone has
+ * shortened makes the rewrite cheaper on evidence no turn confirmed, and a send must not pass on that: until a turn's
+ * own report names the lifetime, the send is judged at the one-hour rate. Every other figure follows the lifetime in
+ * force, so the price shown, the ping budget and the break-even row are what they were.
+ */
+function judgedUsd(s: State): number | null {
+  const price = priceOf(s.lastModel, s.ctx)
+  if (!price) return null
+  return s.ctx * (s.cache?.byTimer ? price[1] : writeRate(price, ttlOf(s))) / 1e6
 }
 
 /**
@@ -526,7 +544,7 @@ function breakEvenPings(s: State): number | null {
   const price = priceOf(s.lastModel, s.ctx)
   if (!price || s.ctx <= 0) return null
   // The sliver keeps a quotient that is a whole number on paper (4.1 / 0.1) from landing a hair under it.
-  return Math.floor(writeRate(price, quoteTtlOf(s)) / price[0] + 1e-9)
+  return Math.floor(writeRate(price, ttlOf(s)) / price[0] + 1e-9)
 }
 
 function awaitingPrefix(s: State): boolean {
@@ -536,16 +554,6 @@ function awaitingPrefix(s: State): boolean {
 /** The lifetime the engine last reported for this conversation's cache; an hour until it reports one. */
 function ttlOf(s: State): number {
   return s.cache?.ttlMs ?? TTL_MS
-}
-
-/**
- * The lifetime a rewrite is quoted at. A ping timer's read can shorten the lifetime the clock counts, which only
- * makes the mod ask sooner; the five-minute write is also the cheaper one, and a price lowered on that read alone
- * could slip a send under the guard's floor or the limits ceiling. So the quote keeps the lifetime of the last
- * report a main turn brought until the next one.
- */
-function quoteTtlOf(s: State): number {
-  return s.cache?.quoteTtlMs ?? ttlOf(s)
 }
 
 function ttlLabel(s: State): string {
@@ -662,18 +670,22 @@ function keepCacheReport(s: State, usage: unknown, asOf: number, seq: number) {
  * may describe a request this mod never timed and would quiet the guard, and the expiry is the engine's for its last
  * request, which need not be this mod's last ping. The shorter lifetime is counted from the last request or ping the
  * mod timed, as between any two reports (see expiryOf); a report of nothing cached is cold from that same request.
- * The price of a rewrite is not lowered on this read (quoteTtlOf).
+ * A shorter lifetime is marked `byTimer`, and it outranks an older read still out, as a turn's report does. Nothing
+ * cached alone does not: a turn's report from a read that began earlier still lands, since it is the confirmed one
+ * and the timer reads again before every ping.
  */
 function keepWhatNarrows(s: State, usage: unknown, seq: number) {
   if (seq < s.cacheLanded) return
   const report = cacheReport(usage, 0)
   if (!report) return
+  const shorter = report.ttlMs < ttlOf(s)
   const emptied = report.empty === true && !(s.cache?.empty && s.cache.asOf === s.lastRequestAt)
-  if (report.ttlMs >= ttlOf(s) && !emptied) return
-  s.cacheLanded = seq
+  if (!shorter && !emptied) return
+  if (shorter) s.cacheLanded = seq
   s.cache = {
-    ttlMs: Math.min(report.ttlMs, ttlOf(s)), expiresAt: 0, quoteTtlMs: quoteTtlOf(s),
+    ttlMs: Math.min(report.ttlMs, ttlOf(s)), expiresAt: 0,
     ...(emptied ? { asOf: s.lastRequestAt, empty: true } : { asOf: 0 }),
+    ...(shorter || s.cache?.byTimer ? { byTimer: true } : {}),
   }
 }
 
@@ -707,7 +719,7 @@ function emptyCostText(s: State): string {
 
 function costText(s: State): string {
   const price = priceOf(s.lastModel, s.ctx)
-  const rate = price ? `$${writeRate(price, quoteTtlOf(s))}/MTok` : 'the cache-write rate'
+  const rate = price ? `$${writeRate(price, ttlOf(s))}/MTok` : 'the cache-write rate'
   const warm = warmUsd(s)
   return `Sending this re-writes up to ${s.ctx.toLocaleString('en-US')} tokens at ${rate} = ${fmtUsd(coldUsd(s))}` +
     (warm == null ? '' : ` (a warm turn would have cost ${fmtUsd(warm)})`) + '.'
@@ -830,7 +842,7 @@ function mayBeCold(s: State, now: number): boolean {
 /** The line for a resumed session whose last response time never arrived: the cache may be cold, and this is what that would cost. */
 function unknownText(s: State): string {
   const price = priceOf(s.lastModel, s.ctx)
-  const rate = price ? `$${writeRate(price, quoteTtlOf(s))}/MTok` : 'the cache-write rate'
+  const rate = price ? `$${writeRate(price, ttlOf(s))}/MTok` : 'the cache-write rate'
   return `resumed with up to ${s.ctx.toLocaleString('en-US')} tokens of context and no time of its last response, so the cache may be cold. ` +
     `If it is, this message re-writes them at ${rate} = ${fmtUsd(coldUsd(s))}.`
 }
@@ -841,7 +853,7 @@ function markCompacted($: EngineInterface, s: State) {
   s.compacted = true
   s.prefixReady = false
   // The report described the prefix that was summarized away; its lifetime still holds for the next one.
-  if (s.cache) s.cache = { ttlMs: s.cache.ttlMs, expiresAt: 0, asOf: 0 }
+  if (s.cache) s.cache = { ttlMs: s.cache.ttlMs, expiresAt: 0, asOf: 0, ...(s.cache.byTimer ? { byTimer: true } : {}) }
   s.transcript = 0
   s.ackedAt = 0
   s.restoredPingAt = 0
@@ -1221,7 +1233,7 @@ async function ping($: EngineInterface, s: State) {
   s.lastRequestAt = now
   // A receipt for the one-hour cache keeps the shape every earlier release wrote; a shorter lifetime is named, so a
   // restart does not read the ping as good for an hour.
-  const record = { at: now, responseAt: s.lastResponseAt, model, build: s.build, ...(ttlOf(s) === TTL_MS ? {} : { ttlMs: ttlOf(s) }) }
+  const record = { at: now, responseAt: s.lastResponseAt, model, build: s.build, ...(ttlOf(s) === TTL_MS ? {} : { ttlMs: ttlOf(s) }), ...(s.cache?.byTimer ? { byTimer: true } : {}) }
   // Receipt storage is optional: a failed write must not interrupt warming in this process.
   const save = sid && model && s.build && s.lastResponseAt ? persist($, s, `${KEY_WARM}:${sid}`, record).catch(() => {}) : undefined
   await Promise.all([save, arm($, s)])
@@ -1388,7 +1400,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -1568,7 +1580,8 @@ export const register: Register = (on, options) => {
             s.restoredPingAt = at
             s.waitForTurn = true
             // The receipt names its lifetime where the resume fields named none: the ping held the cache that long.
-            if (!s.cache && receiptTtl(stored) === SHORT_TTL_MS) s.cache = { ttlMs: SHORT_TTL_MS, expiresAt: 0, asOf: 0 }
+            // A lifetime only a ping timer had named stays marked, so the restart does not turn it into a confirmed one.
+            if (!s.cache && receiptTtl(stored) === SHORT_TTL_MS) s.cache = { ttlMs: SHORT_TTL_MS, expiresAt: 0, asOf: 0, ...((stored as { byTimer?: unknown }).byTimer === true ? { byTimer: true } : {}) }
           }
         }
       }
@@ -1779,8 +1792,9 @@ export const register: Register = (on, options) => {
     const guard = s.guard
     const limits = s.limits
     const optedIn = guardLoaded && headless && sendHeadless && !explicitRefuse && !limits && e.origin.kind === 'sdk' && guard === 0
-    const under = guard !== 'warn' && usd != null && !reaches(usd, guard)
-    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, usd, s.lastModel, at) : null
+    const judged = judgedUsd(s)
+    const under = guard !== 'warn' && judged != null && !reaches(judged, guard)
+    const verdict = limits && !unattended ? limitsVerdict(limits, s.plan, judged, s.lastModel, at) : null
     const roomy = verdict?.allow === true
     if (guard === 'warn' || unattended || under || optedIn || roomy) {
       const why = optedIn ? ', since Headless prompts is set to send' : unattended ? `, since this ${e.origin.kind} prompt cannot be sent again` : under ? `, since it is under your ${fmtUsd(guard)} floor`
@@ -1791,7 +1805,10 @@ export const register: Register = (on, options) => {
     }
     // Ask before the turn starts: the button lets this very prompt through, still the user's own.
     const send = sendLabel(s)
-    const asking = verdict && !verdict.allow ? ` Asking because ${verdict.why}.` : ''
+    // The figure in the question is the five-minute one the clock is on; the reader is told which one decided.
+    const unconfirmed = judged != null && usd != null && judged !== usd
+      ? ` The five-minute lifetime was read by a ping timer and no turn has confirmed it, so this was judged at the one-hour price, ${fmtUsd(judged)}.` : ''
+    const asking = (verdict && !verdict.allow ? ` Asking because ${verdict.why}.` : '') + unconfirmed
     // What the question says of the cache is settled before anyone is asked: a turn that ends while the dialog is open
     // can change what is cached, and the answer is to this question, with these figures. What keepwarm will do is a
     // promise, so the refusal reads it after the answer, when a window may have been armed, stopped or run out.
@@ -1934,10 +1951,14 @@ export const register: Register = (on, options) => {
     // window, so every such turn reads them.
     if (e.usage) {
       const gen = s.alwaysGen
+      const read = ++s.alwaysRead
       const shared = s.storeWrites.has(KEY_ALWAYS) ? (s.always ? s.alwaysMs : 0) : alwaysWindow(await $.store.get(KEY_ALWAYS))
       if (s.sid !== sid) return r
-      // A /keepwarm always during the read set the switch and window itself; the read is older, so it is dropped.
-      if (s.offs === offs && s.alwaysGen === gen) {
+      // A /keepwarm always during the read set the switch and window itself; the read is older, so it is dropped. So
+      // is one that began before a later turn's read, which has already been applied.
+      const latest = read > s.alwaysLanded
+      if (latest) s.alwaysLanded = read
+      if (latest && s.offs === offs && s.alwaysGen === gen) {
         s.always = shared > 0
         if (shared) s.alwaysMs = shared
       }

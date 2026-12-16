@@ -6542,6 +6542,21 @@ describe('the cache lifetime Claude Code reports', () => {
       await clock.advance(4 * MIN)
       expect(await card($)).toMatch(/^state       COLD/m)
     })
+
+    test('a restart keeps a lifetime only a ping timer had named unconfirmed', async ($, on) => {
+      const clock = mock.clock(on, { now: START + 5 * MIN })
+      const record = { at: START + 4 * MIN, responseAt: START, model: 'claude-fable-5-1', build: '1.2.3@test-build', ttlMs: 5 * MIN, byTimer: true }
+      const store = new Map<string, unknown>([['warm:S1', record], ['deadline:S1', START + 3 * HOUR], ['every:S1', 4 * MIN]])
+      const w = world(on, [], { store })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 3'))
+      await $.classic.SessionStart(resumed(5 * 60, false))
+      await clock.advance(4 * MIN)
+      const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
+      expect(drop).toMatch(/= \$2\.5\d/)
+      expect(drop).toMatch(/judged at the one-hour price, \$4\.0\d\./)
+      expect(w.entered).toEqual([])
+    })
   })
 
   test('status() names the lifetime its cold figure rests on', { plugins: [peek] }, async ($, on) => {
@@ -6802,14 +6817,117 @@ describe('the cache lifetime Claude Code reports', () => {
       await step($, 'long')
       await clock.advance(51 * MIN)
       expect(w.forks.length).toBe(0)
-      // The clock follows the shorter lifetime; the rewrite is still quoted at the hour's rate, over the $3 floor.
+      // The clock and the price shown follow the shorter lifetime; the $3 floor is judged at the hour's rate.
       expect(await card($)).toMatch(/^state       COLD, last request 51m ago$/m)
-      expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/re-writes up to 200,000 tokens at \$20\/MTok = \$4\.00/)
+      const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
+      expect(drop).toMatch(/re-writes up to 200,000 tokens at \$12\.5\/MTok = \$2\.50/)
+      expect(drop).toMatch('The five-minute lifetime was read by a ping timer and no turn has confirmed it, so this was judged at the one-hour price, $4.00.')
       expect(w.entered).toEqual([])
-      // The turn's own report then names five minutes, and the quote follows it.
+      // The turn's own report then names five minutes: confirmed, so the $3 floor is judged at $2.50.
       await $.turn.complete(turn())
       await clock.advance(6 * MIN)
       expect(await card($)).toMatch(/^cold cost   \$2\.50 to re-write it/m)
+      await $.prompt.submit(prompt('confirmed'))
+      expect(w.entered).toEqual(['confirmed'])
+      expect(w.logs.at(-1)).toMatch(/Sending anyway, since it is under your \$3\.00 floor/)
+      expect(w.logs.at(-1)).not.toMatch(/judged at/)
+    })
+
+    test('a floor over both prices lets the send through while only a timer has named five minutes', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = hour(START + HOUR)
+      const w = world(on, [warm], { ...big, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 5'))
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '3h'))
+      await clock.advance(10 * MIN)
+      current = fiveMin(START + 15 * MIN)
+      await step($, 'long')
+      await clock.advance(51 * MIN)
+      await $.prompt.submit(prompt('hi'))
+      expect(w.entered).toEqual(['hi'])
+      expect(w.logs.at(-1)).toMatch(/= \$2\.50 .* Sending anyway, since it is under your \$5\.00 floor/)
+      expect(w.logs.at(-1)).not.toMatch(/judged at/)
+    })
+
+    test('the limits ceiling is judged at the hour\'s rate too while only a timer has named five minutes', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = hour(START + HOUR)
+      const w = world(on, [warm], { ...big, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard limits $3'))
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '3h'))
+      await clock.advance(10 * MIN)
+      current = fiveMin(START + 15 * MIN)
+      await step($, 'long')
+      await clock.advance(51 * MIN)
+      const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
+      expect(drop).toMatch('Asking because the rewrite reaches your $3.00 ceiling. The five-minute lifetime was read by a ping timer')
+      expect(w.entered).toEqual([])
+    })
+
+    test('compaction keeps a lifetime only the timer named unconfirmed until a turn reports one', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current: PromptCacheFixture | undefined = hour(START + HOUR)
+      const w = world(on, [warm], { ...big, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 3'))
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '3h'))
+      await clock.advance(10 * MIN)
+      current = fiveMin(START + 15 * MIN)
+      await step($, 'long')
+      await clock.advance(51 * MIN)
+      await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+      // The turn after the summary brings no report this mod can read, so the timer's lifetime still stands.
+      current = undefined
+      await $.turn.complete(turn())
+      await clock.advance(6 * MIN)
+      const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
+      expect(drop).toMatch(/judged at the one-hour price, \$4\.00\./)
+      expect(w.entered).toEqual([])
+    })
+
+    test('a ping receipt written on a lifetime only the timer named says so', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = hour(START + HOUR)
+      const store = new Map<string, unknown>()
+      const w = world(on, [warm], { ...big, store, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '1h every 4m'))
+      await clock.advance(MIN)
+      current = fiveMin(START + 6 * MIN)
+      await step($, 'long')
+      await clock.advance(4 * MIN)
+      expect(w.forks.length).toBe(1)
+      expect(store.get('warm:S1')).toMatchObject({ ttlMs: 5 * MIN, byTimer: true })
+    })
+
+    test('a turn\'s report still lands when a timer read that began after it found nothing cached first', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current: PromptCacheFixture = fiveMin(START + 5 * MIN)
+      const { gate, usageGate } = held()
+      const w = world(on, [warm], { ...big, promptCache: () => current, usageGate })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 3'))
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '1h every 4m'))
+      // The next turn ends on a one-hour cache that holds nothing, and its own read of that is held.
+      current = { isWarm: false, ttl: '1h' }
+      gate.hold = true
+      const ending = $.turn.complete(turn())
+      await gate.waiting
+      // The timer fires and reads the same report first.
+      await clock.advance(4 * MIN)
+      gate.release()
+      await ending
+      expect(w.forks.length).toBe(0)
+      const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
+      expect(drop).toMatch('if it writes a cache, up to $4.00.')
+      expect(w.entered).toEqual([])
     })
 
     test('a report of nothing cached read as the timer fires stops the ping, until a turn reports a cache again', async ($, on) => {
@@ -6869,6 +6987,34 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(w.logs.join('\n')).not.toMatch(/Keepwarm armed|Keeping the cache warm/)
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(0)
+  })
+
+  test('a turn that waited on the store does not bring back an always switch a later turn read as off', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['always', 168 * HOUR]])
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    world(on, [warm, warm], { ...big, store, storeGate: async (op, key) => {
+      if (!hold || op !== 'get' || key !== 'always') return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect(await card($)).toMatch(/^keepwarm    on, .* \(always\)$/m)
+    hold = true
+    const first = $.turn.complete(turn())
+    await waiting
+    // Another session turns always off, and the next turn here reads that.
+    store.delete('always')
+    await $.turn.complete(turn())
+    const after = await card($)
+    expect(after).not.toMatch(/\(always\)/)
+    release()
+    await first
+    expect(await card($)).toBe(after)
   })
 
   test('a session resumed with no time of its last response quotes the five-minute rate beside the five-minute price', async ($, on) => {
