@@ -830,6 +830,20 @@ describe('cache indicator', () => {
         expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
       })
 
+      test('a detach that fails beneath fails the same way, is not handed on again, reads no roster and leaves the row', async ($, on) => {
+        mock.clock(on, { now: START })
+        const w = world(on, [], { rosterGate: op => op === 'detach' ? Promise.reject(new Error('detach refused beneath')) : Promise.resolve() })
+        await $.session.start(session)
+        await arm($)
+        await $.session.attach(desktop)
+        expect(w.status.at(-1)).toBeUndefined()
+        const before = { ...w.calls }
+        const writes = w.status.length
+        expect(await failure($.session.detach({ ...desktop, reason: 'detach' }))).toBe('no implementation for session.detach')
+        expect(w.calls).toEqual({ ...before, detach: before.detach + 1 })
+        expect(w.status.length).toBe(writes)
+      })
+
       test('Display status reads no roster at the start, on an attach or on a detach', { options: { display: 'status' } }, async ($, on) => {
         mock.clock(on, { now: START })
         const w = world(on, [])
