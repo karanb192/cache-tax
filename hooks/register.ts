@@ -1020,15 +1020,30 @@ async function settleDisplay($: EngineInterface, s: State, row: Row) {
 }
 
 /**
+ * The session's roster of surfaces, or null where it cannot be read. A build that lacks the call throws where it is
+ * made, and a read can fail; neither may stop the hook that asked.
+ */
+export async function readSurfaces($: Pick<EngineInterface, 'session'>): Promise<readonly unknown[] | null> {
+  try {
+    return await $.session.surfaces()
+  } catch {
+    return null
+  }
+}
+
+/**
  * Reads the session's roster of surfaces and applies it: there is a row while Display is `band` and a terminal or the
  * desktop app is on it. Called at a session's start and whenever a client joins or leaves, since a session run through
  * the SDK, as the desktop app runs its own, starts with no surface. The roster is the engine's, so no client is tracked
  * here. The read is numbered as it begins.
+ *
+ * Where the roster cannot be read, a session's start goes by the surface it started on, still as the word of when the
+ * read began, and a later read changes nothing: what was last seen stands.
  */
-async function settleRow($: EngineInterface, s: State, row: Row) {
+async function settleRow($: EngineInterface, s: State, row: Row, start?: { surface: unknown }) {
   const n = ++row.order
-  const surfaces = s.display === 'band' ? await $.session.surfaces() : []
-  await observeRow($, s, row, n, surfaces.some(drawsRow))
+  const surfaces = s.display === 'band' ? await readSurfaces($) ?? (start ? [start.surface] : null) : []
+  if (surfaces) await observeRow($, s, row, n, surfaces.some(drawsRow))
 }
 
 /** Outdates any ping in flight: /clear, a resume, compaction or stop replaced the state it was sent for. Re-arming or extending the window does not, so a ping out at that moment still counts; a main request outdates it through the request clock. */
@@ -1600,7 +1615,7 @@ export const register: Register = (on, options) => {
     }
     headless = !e.isInteractive
     // `display: status` leaves the row above the prompt to others and shows the state as a status entry.
-    await settleRow($, s, row)
+    await settleRow($, s, row, e)
     const now = await seat($, s)
     const sid = s.sid
     const windowGen = s.windowGen

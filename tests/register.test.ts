@@ -3,7 +3,7 @@ import type { Engine, Plugin, TestBody } from 'claude-code/testing'
 import type { CommandRunInput, ConfigSetInput, ModelForkResult, On, PromptSubmitInput, RenderPropsOf, SessionRateLimit, SessionStartInput, TurnCompleteInput, TurnUsage } from 'claude-code'
 
 import { statusIcons } from '../hooks/status-icons'
-import { autoWarmFrom, fmtDuration, freshState, parseDuration, pingFloorFrom, pricesFrom, resetForClear, seedFromResume } from '../hooks/register'
+import { autoWarmFrom, fmtDuration, freshState, parseDuration, pingFloorFrom, pricesFrom, readSurfaces, resetForClear, seedFromResume } from '../hooks/register'
 
 tier('user')
 
@@ -39,7 +39,7 @@ type PromptCacheFixture = { isWarm?: boolean; expiresAt?: unknown; ttl?: string;
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
@@ -64,7 +64,13 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   // The engine's roster of surfaces, by client: changed as an event is raised, before anything waits on it. A start
   // surface is the client the engine would name `<surface>:default`, unless one of that surface is already attached.
   const roster = new Map<string, Surface>(opts.roster ?? [])
-  on('session.surfaces', async () => { const value = [...new Set(roster.values())]; await opts.surfacesGate?.(); return { value } })
+  // A read takes the roster first and is delivered, or fails, after the gate.
+  on('session.surfaces', async () => {
+    const value = [...new Set(roster.values())]
+    await opts.surfacesGate?.()
+    if (opts.surfacesFail?.()) throw new Error('roster unavailable')
+    return { value }
+  })
   on('session.start', async ($, e) => {
     if (e.surface && ![...roster.values()].includes(e.surface)) roster.set(`${e.surface}:default`, e.surface)
     await opts.startGate?.()
@@ -81,7 +87,8 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
     const pc = typeof opts.promptCache === 'function' ? opts.promptCache() : opts.promptCache
     return { value: { startedAt: opts.startedAt?.() ?? START, context: { window: 1000000, tokens: opts.live?.tokens }, rateLimits: (typeof opts.rateLimits === 'function' ? opts.rateLimits() : opts.rateLimits) ?? [], ...(pc === undefined ? {} : { promptCache: pc }) } as never }
   })
-  on('command.register', ($, e) => ({ value: { command: e.name } }))
+  const registered: string[] = []
+  on('command.register', ($, e) => { registered.push(e.name); return { value: { command: e.name } } })
   on('command.list', () => ({ value: (opts.commands ?? []).map(name => ({ name, description: '', source: 'plugin' as const })) }))
   on('turn.complete', ($, e) => ({ text: e.answer }))
   on('turn.step', async function* ($, e) {
@@ -109,7 +116,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
     const value: ModelForkResult = { isAnswered: true, text: 'warm', usage: { input_tokens: a.input ?? 2, output_tokens: a.out ?? 1, cache_read_input_tokens: a.read, cache_creation_input_tokens: a.write } }
     return { value }
   })
-  return { forks, status, logs, entered, reads }
+  return { forks, status, logs, entered, reads, registered }
 }
 
 const warm: ForkAnswer = { read: 200000, write: 0 }
@@ -760,6 +767,98 @@ describe('cache indicator', () => {
       const ui = await $.ui.mount({ ...band, surface: 'desktop' })
       expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
       expect(w.status.at(-1)).toBeUndefined()
+    })
+
+    describe('a roster that cannot be read', () => {
+      type Engine$ = Parameters<typeof readSurfaces>[0]
+      const engineWith = (session: object) => ({ session }) as unknown as Engine$
+
+      test('a build that lacks the call, a call that throws and a read that rejects all read as no answer', async () => {
+        expect(await readSurfaces(engineWith({}))).toBeNull()
+        expect(await readSurfaces(engineWith({ surfaces: () => { throw new TypeError('not here') } }))).toBeNull()
+        expect(await readSurfaces(engineWith({ surfaces: () => Promise.reject(new Error('roster unavailable')) }))).toBeNull()
+        expect(await readSurfaces(engineWith({ surfaces: () => Promise.resolve(['desktop']) }))).toEqual(['desktop'])
+      })
+
+      test('a terminal session still starts, registers its commands and draws its row', async ($, on) => {
+        mock.clock(on, { now: START })
+        const w = world(on, [], { surfacesFail: () => true })
+        await $.session.start({ ...session, surface: 'terminal' })
+        expect(w.registered).toEqual(['keepwarm', 'cache-tax'])
+        await arm($)
+        expect(w.status.at(-1)).toBeUndefined()
+        const ui = await $.ui.mount({ ...band, surface: 'terminal' })
+        expect(await ui.find({ type: 'Text', text: /^\[>\]$/ })).toBeTruthy()
+        expect(await ui.find({ type: 'Text', text: /^warm$/ })).toBeTruthy()
+        expect(w.reads).toEqual({ theme: 1, env: 1 })
+      })
+
+      test('a session with no surface starts on the status entry, and the first desktop draw brings the row', async ($, on) => {
+        mock.clock(on, { now: START })
+        const w = world(on, [], { surfacesFail: () => true })
+        await $.session.start(session)
+        expect(w.registered).toEqual(['keepwarm', 'cache-tax'])
+        await arm($)
+        expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+        await $.session.attach(desktop)
+        expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+        const ui = await $.ui.mount({ ...band, surface: 'desktop' })
+        expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
+        expect(w.status.at(-1)).toBeUndefined()
+      })
+
+      test('a later read that fails leaves the row as it was last seen', async ($, on) => {
+        mock.clock(on, { now: START })
+        let fail = false
+        const w = world(on, [], { surfacesFail: () => fail })
+        await $.session.start(session)
+        await arm($)
+        await $.session.attach(desktop)
+        expect(w.status.at(-1)).toBeUndefined()
+        const writes = w.status.length
+        fail = true
+        await $.session.detach({ ...desktop, reason: 'detach' })
+        expect(w.status.length).toBe(writes)
+        const ui = await $.ui.mount({ ...band, surface: 'desktop' })
+        expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
+      })
+
+      test('a read that fails late does not undo an attach that landed while it was out', async ($, on) => {
+        mock.clock(on, { now: START })
+        const g = once()
+        let fail = false
+        // Only the held read fails: the one after it is let through and answers.
+        const w = world(on, [], { surfacesGate: g.wait, surfacesFail: () => { const failing = fail; fail = false; return failing } })
+        await $.session.start(session)
+        await arm($)
+        await $.session.attach(desktop)
+        g.arm()
+        const leaving = $.session.detach({ ...desktop, reason: 'detach' })
+        await g.holding
+        await $.session.attach(desktop)
+        const writes = w.status.length
+        fail = true
+        g.release()
+        await leaving
+        expect(w.status.length).toBe(writes)
+        expect(w.status.at(-1)).toBeUndefined()
+      })
+
+      test('a start whose read fails late does not undo a desktop draw that came while it was out', async ($, on) => {
+        mock.clock(on, { now: START })
+        const g = once()
+        const w = world(on, [], { surfacesGate: g.wait, surfacesFail: () => true })
+        g.arm()
+        const starting = $.session.start(session)
+        await g.holding
+        await $.ui.mount({ ...band, surface: 'desktop' })
+        g.release()
+        await starting
+        await arm($)
+        expect(w.status.at(-1)).toBeUndefined()
+        const ui = await $.ui.mount({ ...band, surface: 'desktop' })
+        expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
+      })
     })
 
     test('an empty roster read that returns after a desktop draw does not take the row away', async ($, on) => {
