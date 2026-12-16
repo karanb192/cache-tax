@@ -37,7 +37,7 @@
         <h1>Keep your cache warm.<br><span>Know the cost when it isn’t.</span></h1>
         <p class="lead">A mod for Claude Code’s prompt cache. Keep it warm while you take a break, or see the estimated rewrite cost before you send a cold prompt.</p>
         <div class="actions"><a class="button" href="#install">Install Cache Tax</a><a class="text-link" href="#proof">See it in a real session <span aria-hidden="true">&rarr;</span></a></div>
-        <p class="fine-print">Free and open source. Claude Code 2.1.287+. Warming at its default period needs a one-hour cache and Claude Code left running. Pings cost tokens.</p>
+        <p class="fine-print">Free and open source. Claude Code 2.1.287+; a five-minute cache is followed from 2.1.337. Warming at its default period needs a one-hour cache and Claude Code left running. Pings cost tokens.</p>
       </header>
       <section aria-label="How Cache Tax works">
         <div class="grid">
@@ -49,7 +49,7 @@
           </div>
           <div>
             <h2>When you return cold</h2>
-            <p>For a context of at least 50,000 tokens, the guard asks before your ordinary message goes out when its clock says cold. That clock follows the cache lifetime Claude Code reports, one hour or five minutes. You see the estimated rewrite cost, then choose Send anyway or Don't send. Where nobody can answer, it stops the message once and the resend goes through.</p>
+            <p>For a context of at least 50,000 tokens, the guard asks before your ordinary message goes out when its clock says cold. That clock follows the cache lifetime Claude Code reports, one hour or five minutes, from Claude Code 2.1.337; older versions count one hour. You see the estimated rewrite cost, then choose Send anyway or Don't send. Where nobody can answer, it stops the message once and the resend goes through.</p>
             <p>By default, a detected cold write automatically arms a keepwarm window of at least three hours; pings may stop sooner at the idle spending limit. On a five-minute cache at the default 50-minute period it does not arm, because no ping could hold that cache. The Auto keepwarm option in <code>/config</code> turns automatic warming off.</p>
             <p>While keepwarm is armed, a row above the prompt shows warm or cold, the countdown, the rewrite estimate and the last ping. <code>/cache-tax</code> shows the full card: context size, cold cost, guard setting, this session’s cold writes, cache reads and writes, and warming spend.</p>
           </div>
@@ -82,7 +82,7 @@
       </section>
       <section aria-labelledby="install">
         <h2 id="install">Two commands to install.</h2>
-        <p>Use Claude Code <a href="https://code.claude.com/docs/en/plugins/mods/overview#turn-mods-on-or-off">2.1.287 or later</a>. Mods are on by default; no early-access flag is needed.</p>
+        <p>Use Claude Code <a href="https://code.claude.com/docs/en/plugins/mods/overview#turn-mods-on-or-off">2.1.287 or later</a>; the five-minute cache is followed from 2.1.337. Mods are on by default; no early-access flag is needed.</p>
         <pre id="commands"><code>claude plugin marketplace add karanb192/claude-code-mods
 claude plugin install cache-tax@claude-code-mods</code></pre>
         <div class="copy-row"><button type="button" data-copy="commands">Copy install commands</button><span id="copy-status" role="status" class="fine-print"></span></div>
