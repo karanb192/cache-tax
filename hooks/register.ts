@@ -913,6 +913,12 @@ function displayText(s: State, now: number): string | undefined {
   return `${window} · ${fmtTok(s.ctx)} tokens` + (cost == null ? '' : ` · ${ttlLabel(s)} rewrite up to ${fmtUsd(cost)}`)
 }
 
+/** The theme and NO_COLOR a row is drawn with, read once when a session gains its row. */
+async function bandPrefs($: EngineInterface): Promise<{ light: boolean; noColor: boolean }> {
+  const theme = (await $.config.list()).find(row => row.key === 'theme')?.value
+  return { light: typeof theme === 'string' && theme.startsWith('light'), noColor: Boolean(await $.env.get('NO_COLOR')) }
+}
+
 function updateStatus($: EngineInterface, s: State, now: number) {
   if (s.hasBand) $.ui.invalidate('ui.render')
   else {
@@ -1479,6 +1485,38 @@ export const register: Register = (on, options) => {
     ] })
   })
 
+  // The clients that draw a row above the prompt, by id. A session run through the SDK, as the desktop app runs its
+  // own, starts with no surface, so its row is decided when the app attaches and not at session.start.
+  const bandClients = new Set<string>()
+  let startedWithBand = false
+  const drawsBand = (surface: unknown) => surface === 'terminal' || surface === 'desktop'
+
+  on('session.attach', async ($, e, next) => {
+    const r = await next(e)
+    if (s.display !== 'band' || !drawsBand(e.surface)) return r
+    bandClients.add(e.clientId)
+    if (!s.hasBand) {
+      s.hasBand = true
+      const prefs = await bandPrefs($)
+      // The client can leave while these are read; the status entry is then the display again.
+      if (!s.hasBand) return r
+      light = prefs.light
+      noColor = prefs.noColor
+      $.ui.status(undefined)
+    }
+    $.ui.invalidate('ui.render')
+    return r
+  })
+
+  on('session.detach', async ($, e, next) => {
+    const r = await next(e)
+    if (!bandClients.delete(e.clientId) || bandClients.size || startedWithBand) return r
+    s.hasBand = false
+    const now = await $.clock.now()
+    if (!s.hasBand) updateStatus($, s, now)
+    return r
+  })
+
   on('session.start', async ($, e, next) => {
     guardLoaded = false
     const r = await next(e)
@@ -1489,11 +1527,12 @@ export const register: Register = (on, options) => {
     }
     headless = !e.isInteractive
     // `display: status` leaves the row above the prompt to others and shows the state as a status entry.
-    s.hasBand = s.display === 'band' && (e.surface === 'terminal' || e.surface === 'desktop')
+    startedWithBand = s.display === 'band' && drawsBand(e.surface)
+    s.hasBand = startedWithBand
     if (s.hasBand) {
-      const theme = (await $.config.list()).find(row => row.key === 'theme')?.value
-      light = typeof theme === 'string' && theme.startsWith('light')
-      noColor = Boolean(await $.env.get('NO_COLOR'))
+      const prefs = await bandPrefs($)
+      light = prefs.light
+      noColor = prefs.noColor
       $.ui.status(undefined)
     }
     const now = await seat($, s)

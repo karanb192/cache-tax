@@ -38,7 +38,7 @@ type PromptCacheFixture = { isWarm?: boolean; expiresAt?: unknown; ttl?: string;
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
@@ -49,8 +49,9 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   } else mock.store(on, {})
   const reads = { theme: 0, env: 0 }
   on('env.get', ($, e) => { reads.env++; return { value: e.name === 'NO_COLOR' && opts.noColor ? '1' : undefined } })
-  on('config.list', () => {
+  on('config.list', async () => {
     reads.theme++
+    await opts.themeGate?.()
     return { value: [{ key: 'theme', label: 'Theme', kind: 'choice', value: opts.theme?.value ?? 'dark', provider: { plugin: 'engine', tier: 'core' }, isLocked: false }] }
   })
   on('config.set', ($, e) => opts.denyTheme ? { deny: 'theme locked' } : { value: opts.writtenTheme ?? e.value })
@@ -60,6 +61,8 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   const entered: string[] = []
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
+  on('session.attach', ($, e) => ({ clientId: e.clientId }))
+  on('session.detach', ($, e) => ({ clientId: e.clientId }))
   on('session.id', () => ({ value: typeof opts.sid === 'function' ? opts.sid() : opts.sid ?? 'S1' }))
   on('session.version', () => ({ value: opts.version ?? { version: '1.2.3', builtAt: 'test-build' } }))
   on('session.model', async () => { await opts.modelGate?.(); return { value: (typeof opts.model === 'function' ? opts.model() : opts.model) ?? 'claude-fable-5-1' } })
@@ -412,6 +415,109 @@ describe('cache indicator', () => {
     expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
     expect(w.reads).toEqual({ theme: 1, env: 1 })
     expect(w.forks.length).toBe(0)
+  })
+
+  describe('a session that starts with no surface, as the desktop app runs its own', () => {
+    const desktop = { surface: 'desktop' as const, clientId: 'desktop:default' }
+
+    test('the row is drawn once the desktop app attaches, and the status entry is cleared', async ($, on) => {
+      mock.clock(on, { now: START })
+      const w = world(on, [])
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '90m'))
+      expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+      expect(w.reads).toEqual({ theme: 0, env: 0 })
+      await $.session.attach(desktop)
+      expect(w.status.at(-1)).toBeUndefined()
+      const ui = await $.ui.mount({ plugin: 'cache-tax', surface: 'desktop', component: 'AbovePrompt', props: bandProps })
+      expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
+      expect((await ui.find({ type: 'Text', text: /^warm$/ }))?.props.color).toBe('success')
+      expect(w.reads).toEqual({ theme: 1, env: 1 })
+    })
+
+    test('before any attach the state is the status entry and no row is drawn', async ($, on) => {
+      mock.clock(on, { now: START })
+      const w = world(on, [])
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '90m'))
+      const ui = await $.ui.mount({ plugin: 'cache-tax', surface: 'desktop', component: 'AbovePrompt', props: bandProps })
+      expect(await ui.find({ type: 'Svg' })).toBeFalsy()
+      expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+    })
+
+    test('the status entry comes back when the last client that draws a row detaches', async ($, on) => {
+      mock.clock(on, { now: START })
+      const w = world(on, [])
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '90m'))
+      await $.session.attach(desktop)
+      await $.session.attach({ surface: 'desktop', clientId: 'desktop:second' })
+      await $.session.detach({ ...desktop, reason: 'detach' })
+      expect(w.status.at(-1)).toBeUndefined()
+      await $.session.detach({ surface: 'desktop', clientId: 'desktop:second', reason: 'detach' })
+      expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+      expect(w.reads).toEqual({ theme: 1, env: 1 })
+    })
+
+    test('a client that draws no row, such as a phone, leaves the status entry in place', async ($, on) => {
+      mock.clock(on, { now: START })
+      const w = world(on, [])
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '90m'))
+      await $.session.attach({ surface: 'mobile', clientId: 'mobile:default' })
+      expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+      await $.session.detach({ surface: 'mobile', clientId: 'mobile:default', reason: 'detach' })
+      expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+      expect(w.reads).toEqual({ theme: 0, env: 0 })
+    })
+
+    test('Display status keeps the labelled status entry when the desktop app attaches', { options: { display: 'status' } }, async ($, on) => {
+      mock.clock(on, { now: START })
+      const w = world(on, [])
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '90m'))
+      await $.session.attach(desktop)
+      const ui = await $.ui.mount({ plugin: 'cache-tax', surface: 'desktop', component: 'AbovePrompt', props: bandProps })
+      expect(await ui.find({ type: 'Svg' })).toBeFalsy()
+      expect(w.status.at(-1)).toMatch(/^cache-tax · warm · keepwarm 1h30m left/)
+    })
+
+    test('a client that leaves while the theme is read does not clear the status entry', async ($, on) => {
+      mock.clock(on, { now: START })
+      let release = () => {}
+      let held = () => {}
+      const holding = new Promise<void>(resolve => { held = resolve })
+      const w = world(on, [], { themeGate: () => new Promise<void>(resolve => { release = resolve; held() }) })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '90m'))
+      const attaching = $.session.attach(desktop)
+      await holding
+      await $.session.detach({ ...desktop, reason: 'detach' })
+      release()
+      await attaching
+      expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+    })
+
+    test('a terminal session keeps its row when a desktop client comes and goes', async ($, on) => {
+      mock.clock(on, { now: START })
+      const w = world(on, [])
+      await $.session.start({ ...session, surface: 'terminal' })
+      await $.turn.complete(turn())
+      await $.command.run(run('keepwarm', '90m'))
+      const texts = w.status.length
+      await $.session.attach(desktop)
+      await $.session.detach({ ...desktop, reason: 'detach' })
+      expect(w.status.slice(texts).every(text => text === undefined)).toBe(true)
+      const ui = await $.ui.mount({ plugin: 'cache-tax', surface: 'terminal', component: 'AbovePrompt', props: bandProps })
+      expect(await ui.find({ type: 'Text', text: /^\[>\]$/ })).toBeTruthy()
+      expect(w.reads).toEqual({ theme: 1, env: 1 })
+    })
   })
 
   for (const surface of ['terminal', 'desktop'] as const) {
