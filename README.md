@@ -5,6 +5,8 @@
 
 # Cache Tax for Claude Code
 
+**Using Codex CLI?** [Install Cache Tax for Codex](codex/README.md) to see the potential cost of a cold send and the cache read on the first recorded call. The Codex plugin runs separately and sends no pings.
+
 **Keep Claude Code's prompt cache warm during breaks.**
 
 Cache Tax is a Claude Code mod that refreshes your prompt cache while you step away and shows the estimated rewrite cost before a cold send. Run `/keepwarm 90m` before a break. Pings cost tokens; choose a window you expect to return within.

@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "PostModelRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"$PLUGIN_ROOT/cache_tax.py\" record",
+            "timeout": 2
+          }
+        ]
+      }
+    ]
+  }
+}
