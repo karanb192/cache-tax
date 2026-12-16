@@ -947,43 +947,66 @@ function disarm(s: State) {
  * of the session's roster of surfaces, and a draw request from a surface that draws a row. Each is numbered as it
  * arrives (`order`); `landed` and `wanted` are the newest one applied.
  */
-type Row = { light: boolean; noColor: boolean; order: number; landed: number; wanted: boolean; seating: boolean; themeOrder: number }
+type Row = { light: boolean; noColor: boolean; order: number; landed: number; wanted: boolean; settling: boolean; cleared: boolean; themeOrder: number }
 
 const drawsRow = (surface: unknown) => surface === 'terminal' || surface === 'desktop'
 
 /**
- * Applies one word on whether a surface that draws a row is here, unless a newer one has already landed, and turns the
- * row on or off to match. One order for both kinds of word is what keeps a slow detach, a slow roster read or a draw
- * that waited on what is beneath it from undoing something newer.
- *
- * Turning on reads what the row is drawn with first, so no draw uses a default, and only one such read is out at a
- * time: it acts on the newest word when it returns. While a row is on the status entry is cleared for the whole
- * session and every surface that asks draws the row, so each change redraws them all.
+ * Takes one word on whether a surface that draws a row is here, unless a newer one has already landed, and brings the
+ * display in line. One order for both kinds of word is what keeps a slow detach, a slow roster read or a draw that
+ * waited on what is beneath it from undoing something newer.
  */
 async function observeRow($: EngineInterface, s: State, row: Row, n: number, wanted: boolean) {
   if (n < row.landed) return
   row.landed = n
   row.wanted = wanted
-  if (wanted && !s.hasBand) {
-    if (row.seating) return
-    row.seating = true
-    const themeOrder = ++row.themeOrder
-    const theme = (await $.config.list()).find(entry => entry.key === 'theme')?.value
-    // A theme change that landed during the read is the newer word on the theme.
-    if (themeOrder === row.themeOrder) row.light = typeof theme === 'string' && theme.startsWith('light')
-    const noColor = Boolean(await $.env.get('NO_COLOR'))
-    row.seating = false
-    // Whoever drew the row can leave while these are read; the status entry then stays the display.
-    if (!row.wanted) return
-    row.noColor = noColor
-    s.hasBand = true
-    $.ui.status(undefined)
-    $.ui.invalidate('ui.render')
-  } else if (!wanted && s.hasBand) {
-    s.hasBand = false
-    $.ui.invalidate('ui.render')
-    const now = await $.clock.now()
-    if (!row.wanted && !s.hasBand) updateStatus($, s, now)
+  await settleDisplay($, s, row)
+}
+
+/**
+ * Brings the display in line with the newest word: the row, or the status entry it replaces. One pass runs at a time
+ * and goes round again while the word changes under it, so whatever order attaches, detaches and slow reads come in,
+ * it ends with the row on, or with the row off and the status entry written back (`cleared` remembers that the entry
+ * was cleared for a row, so it is restored even when the row was already off).
+ *
+ * Turning on reads what the row is drawn with first, so no draw uses a default. While a row is on the status entry is
+ * cleared for the whole session and every surface that asks draws the row, so each change redraws them all. A read
+ * that fails leaves things as they are, and the next word tries again.
+ */
+async function settleDisplay($: EngineInterface, s: State, row: Row) {
+  if (row.settling) return
+  row.settling = true
+  try {
+    for (;;) {
+      if (row.wanted && !s.hasBand) {
+        const themeOrder = ++row.themeOrder
+        const theme = (await $.config.list()).find(entry => entry.key === 'theme')?.value
+        // A theme change that landed during the read is the newer word on the theme.
+        if (themeOrder === row.themeOrder) row.light = typeof theme === 'string' && theme.startsWith('light')
+        const noColor = Boolean(await $.env.get('NO_COLOR'))
+        // Whoever drew the row can leave while these are read.
+        if (!row.wanted) continue
+        row.noColor = noColor
+        s.hasBand = true
+        row.cleared = true
+        $.ui.status(undefined)
+        $.ui.invalidate('ui.render')
+      } else if (!row.wanted && (s.hasBand || row.cleared)) {
+        if (s.hasBand) {
+          s.hasBand = false
+          $.ui.invalidate('ui.render')
+        }
+        const now = await $.clock.now()
+        // A surface that draws a row can come back while the clock is read.
+        if (row.wanted) continue
+        row.cleared = false
+        updateStatus($, s, now)
+      } else return
+    }
+  } catch {
+    // Nothing to undo: the row is on only once its settings are read, and the status entry is written back last.
+  } finally {
+    row.settling = false
   }
 }
 
@@ -1494,7 +1517,7 @@ export const register: Register = (on, options) => {
     guardLoaded = true
   }
   const sendHeadless = options.headless === 'send'
-  const row: Row = { light: false, noColor: false, order: 0, landed: 0, wanted: false, seating: false, themeOrder: 0 }
+  const row: Row = { light: false, noColor: false, order: 0, landed: 0, wanted: false, settling: false, cleared: false, themeOrder: 0 }
 
   on('engine.create', async (_$, e, next) => {
     const beneath = await next(e)

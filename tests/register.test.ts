@@ -39,7 +39,7 @@ type PromptCacheFixture = { isWarm?: boolean; expiresAt?: unknown; ttl?: string;
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; renderGate?: () => Promise<void>; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
@@ -53,6 +53,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   on('config.list', async () => {
     reads.theme++
     await opts.themeGate?.()
+    if (opts.themeFails?.()) throw new Error('config unavailable')
     return { value: [{ key: 'theme', label: 'Theme', kind: 'choice', value: opts.theme?.value ?? 'dark', provider: { plugin: 'engine', tier: 'core' }, isLocked: false }] }
   })
   on('config.set', ($, e) => opts.denyTheme ? { deny: 'theme locked' } : { value: opts.writtenTheme ?? e.value })
@@ -97,7 +98,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   on('classic.SessionStart', () => ({}))
   on('ui.log', ($, e) => { logs.push(e.text); return { value: undefined } })
   on('ui.status', ($, e) => { status.push(e.text); return { value: undefined } })
-  on('ui.render', async ($, e) => { await opts.renderGate?.(); return $.ui.resolve(e).Text({ children: [opts.bandText ?? ''] }) })
+  on('ui.render', ($, e) => $.ui.resolve(e).Text({ children: [opts.bandText ?? ''] }))
   on('model.fork', async () => {
     forks.push(forks.length)
     if (opts.gate) await opts.gate()
@@ -617,28 +618,46 @@ describe('cache indicator', () => {
       return { ...g, arm: () => { state.hold = true }, wait: () => { if (!state.hold) return Promise.resolve(); state.hold = false; return g.wait() } }
     }
 
-    test('a desktop draw that waited on what is beneath it does not bring the row back after the app left', async ($, on) => {
-      mock.clock(on, { now: START })
-      const first = once()
-      const redraw = once()
-      let draws = 0
-      const w = world(on, [], { renderGate: () => (++draws === 1 ? first.wait() : redraw.wait()) })
+    test('the status entry is written back when the app leaves, returns and leaves again while the row waits on its settings', async ($, on) => {
+      const clock = once()
+      on('clock.now', async () => { await clock.wait(); return { value: START } })
+      on('clock.after', () => new Promise<{ value: void }>(() => {}))
+      on('clock.every', () => new Promise<{ value: void }>(() => {}))
+      const settings = once()
+      const w = world(on, [], { themeGate: settings.wait })
       await $.session.start(session)
       await arm($)
       await $.session.attach(desktop)
-      first.arm()
-      const mounting = $.ui.mount({ ...band, surface: 'desktop' })
-      await first.holding
+      expect(w.status.at(-1)).toBeUndefined()
+      clock.arm()
+      const leaving = $.session.detach({ ...desktop, reason: 'detach' })
+      await clock.holding
+      settings.arm()
+      await $.session.attach(desktop)
+      clock.release()
+      await settings.holding
+      // The app is wanted again, so the clock that came back writes no status entry.
+      expect(w.status.at(-1)).toBeUndefined()
       await $.session.detach({ ...desktop, reason: 'detach' })
-      const cleared = w.status.filter(text => text === undefined).length
-      // The redraw the turn-off asked for is held beneath, so the only draw that has resumed is the one from before.
-      redraw.arm()
-      first.release()
-      await redraw.holding
-      expect(w.status.filter(text => text === undefined).length).toBe(cleared)
+      settings.release()
+      await leaving
       expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
-      redraw.release()
-      await mounting
+      const ui = await $.ui.mount({ ...band, surface: 'mobile' })
+      expect(await ui.find({ type: 'Text', text: /^warm$/ })).toBeFalsy()
+    })
+
+    test('a settings read that fails leaves the status entry and does not block the row for good', async ($, on) => {
+      mock.clock(on, { now: START })
+      let fail = true
+      const w = world(on, [], { themeFails: () => fail })
+      await $.session.start(session)
+      await arm($)
+      await $.session.attach(desktop)
+      expect(w.status.at(-1)).toMatch(/^keepwarm 1h30m left/)
+      fail = false
+      const ui = await $.ui.mount({ ...band, surface: 'desktop' })
+      expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(statusIcons.dark.warm.svg)
+      expect(w.status.at(-1)).toBeUndefined()
     })
 
     test('an empty roster read that returns after a desktop draw does not take the row away', async ($, on) => {
