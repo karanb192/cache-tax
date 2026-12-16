@@ -160,6 +160,13 @@ export type State = {
    */
   turnLanded: number
   /**
+   * The place of the latest main turn whose end has taken its usage read. Only a turn no later one has reached this
+   * point before may open a window for its cold write: an older turn's read coming back after says nothing about
+   * the cache now. Kept apart from `usageLanded`, which orders reads: an overtaken turn's read is the newer read of
+   * an older turn.
+   */
+  turnEnded: number
+  /**
    * The shared always switch is read from the store as a turn ends. Each read is numbered as it begins, and one that
    * began before the last one applied is older news: another session may have turned the switch off in between.
    */
@@ -1391,7 +1398,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -1991,9 +1998,11 @@ export const register: Register = (on, options) => {
       // brings are kept like any read's. What is the turn's own is not the newest: its summed usage is no context
       // size for now, its write is scored at the lifetime known when it ended, and it opens no window.
       const freshest = cacheSeq >= s.usageLanded
-      // Whether this is the latest turn to have ended is a question of turns, not of reads: an overtaken turn's read
-      // lands with the higher number, and must not take the window from the turn that overtook it.
-      const latestTurn = turnSeq >= s.turnLanded
+      // Whether this turn may open a window is a question of turns, not of reads (State.turnEnded): an overtaken
+      // turn's read lands with the higher number and must not take the window from the turn that overtook it, and a
+      // turn whose read comes back before a later turn's is still the latest to have ended.
+      const latestTurn = !overtaken && turnSeq >= s.turnEnded
+      if (turnSeq > s.turnEnded) s.turnEnded = turnSeq
       const turnTtl = overtaken ? endTtl : cacheReport(usage, cacheAsOf)?.ttlMs ?? ttlOf(s)
       keepCacheReport(s, usage, cacheAsOf, cacheSeq)
       if (freshest && (!overtaken || (live && live > 0))) {

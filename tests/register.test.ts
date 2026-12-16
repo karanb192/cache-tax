@@ -7040,6 +7040,37 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(w.forks.length).toBe(1)
   })
 
+  test('a cold write whose read comes back before the next turn\'s read still opens its window', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let holding = false
+    const releases: Array<() => void> = []
+    const arrivals: Array<() => void> = []
+    const arrived = [0, 1].map(() => new Promise<void>(resolve => { arrivals.push(resolve) }))
+    const w = world(on, [warm], { ...big, promptCache: hour(START + 4 * HOUR), usageGate: async () => {
+      if (!holding) return
+      await new Promise<void>(resolve => { releases.push(resolve); arrivals[releases.length - 1]?.() })
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    await $.prompt.submit(prompt('hi'))
+    holding = true
+    const rewriting = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await arrived[0]
+    // The next turn ends and begins its own read before the rewrite's read is back; the reads then return in order.
+    const next = $.turn.complete(turn())
+    await arrived[1]
+    holding = false
+    releases[0]!()
+    await rewriting
+    releases[1]!()
+    await next
+    expect(await card($)).toMatch(/^keepwarm    on, 3h00m left/m)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+  })
+
   test('a turn that waited on the store does not bring back an always switch a later turn read as off', async ($, on) => {
     mock.clock(on, { now: START })
     const store = new Map<string, unknown>([['always', 168 * HOUR]])
