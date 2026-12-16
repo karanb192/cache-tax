@@ -154,9 +154,9 @@ export type State = {
    */
   mainSeq: number
   /**
-   * The place (mainSeq) of the latest main turn whose end has taken its usage read. A turn held up before its own
-   * read, at the shared switch's store read, can take that read after a later turn's end has; its read then carries
-   * a higher number than the later turn's, so the number alone would call it the newest.
+   * The place (mainSeq) of the latest main turn whose end has begun its usage read. A turn held up before its own
+   * read, at the shared switch's store read, can begin that read after a later turn's end has; its read then carries
+   * a higher number than the later turn's and describes the later turn, so the number alone would call it the newest.
    */
   turnLanded: number
   usageLanded: number
@@ -1962,6 +1962,9 @@ export const register: Register = (on, options) => {
       const planSeq = ++s.planSeq
       const cacheSeq = ++s.usageSeq
       const cacheAsOf = s.lastRequestAt
+      // A turn that waited while a later turn's end began its read is not the one this read describes (State.turnLanded).
+      const overtaken = turnSeq < s.turnLanded
+      if (!overtaken) s.turnLanded = turnSeq
       const usage = await $.session.usage()
       // Nothing else was sent since this turn ended: the latest miss in this read is the turn's own (State.mainSeq).
       const alone = s.mainSeq === turnSeq
@@ -1971,10 +1974,8 @@ export const register: Register = (on, options) => {
       if (s.sid !== sid || s.sessionUsage !== sessionUsage) return r
       // An older turn's read landing after a newer one's must not bring back the report or the smaller context it
       // saw: the guard stays quiet under 50,000 tokens. Its own write is still scored, at the lifetime its own read named.
-      // Nor may a turn whose end waited while a later turn's end was read: that report and context are the later
-      // turn's, so this one scores its own write, at the lifetime known when it ended, and opens no window.
-      const overtaken = turnSeq < s.turnLanded
-      if (!overtaken) s.turnLanded = turnSeq
+      // Nor may an overtaken turn: the report and the context it read are a later turn's, so it scores its own write,
+      // at the lifetime known when it ended, and opens no window.
       const newest = !overtaken && cacheSeq >= s.usageLanded
       const turnTtl = overtaken ? endTtl : cacheReport(usage, cacheAsOf)?.ttlMs ?? ttlOf(s)
       keepCacheReport(s, usage, cacheAsOf, cacheSeq)
