@@ -7301,5 +7301,81 @@ describe('when Claude Code reports nothing cached', () => {
     expect(await card($)).toMatch(/^state       COLD, last request 1h10m ago$/m)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 10m ago\. Sending this re-writes up to 200,000 tokens at \$20\/MTok = \$4\.00 \(a warm turn would have cost \$0\.05\)\./)
   })
-})
 
+  test('guard test asks with the same two prices', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { ...big, promptCache: empty })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('cache-tax', 'guard test'))
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe('cache-tax test: not sent.')
+    expect(asked[0]!.question).toBe(`cache-tax test, as if the cache were cold: ${prices} Don't send pays nothing now, and saves nothing if caching is off, since the next send costs the same; after Send anyway, keepwarm has nothing to hold unless this send writes a cache. Send it anyway?`)
+    expect(asked[0]!.options).toEqual(['Send anyway', "Don't send"])
+  })
+
+  // The question can stay open for minutes, and a turn that ends meanwhile brings a new report.
+  const held = (on: On) => {
+    let answer = (_: string | null) => {}
+    let opened = () => {}
+    const open = new Promise<void>(r => { opened = r })
+    on('tool.call', { tool: 'AskUserQuestion' }, async (_$, e) => {
+      const q = e.questions[0]!
+      const a = await new Promise<string | null>(r => { answer = r; opened() })
+      return a === null ? { deny: 'dismissed' } : { result: { questions: e.questions, answers: { [q.question]: a } } }
+    })
+    return { open, answer: (a: string | null) => answer(a) }
+  }
+  const cached: PromptCacheFixture = { isWarm: true, ttl: '1h', expiresAt: START + 60 * MIN }
+
+  test('a cache written while the question is open does not turn a declined send into a saving', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let current = empty
+    world(on, [], { ...big, promptCache: () => current })
+    const dialog = held(on)
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * MIN)
+    const pending = $.prompt.submit(prompt('hi'))
+    await dialog.open
+    current = { ...cached, expiresAt: START + 63 * MIN }
+    await $.turn.complete(turn())
+    dialog.answer("Don't send")
+    expect((await pending).drop).toBe('cache-tax: not sent, nothing paid. Send it again to be asked again, or /clear and start from a note.')
+  })
+
+  test('a cache written while the question is open leaves a dismissed question saying what it asked', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let current = empty
+    world(on, [], { ...big, promptCache: () => current })
+    const dialog = held(on)
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * MIN)
+    const pending = $.prompt.submit(prompt('hi'))
+    await dialog.open
+    current = { ...cached, expiresAt: START + 63 * MIN }
+    await $.turn.complete(turn())
+    dialog.answer(null)
+    const drop = (await pending).drop ?? ''
+    expect(drop).toMatch(`cache-tax: Claude Code reports nothing cached after the last request. ${prices}`)
+    expect(drop).toMatch('Send it again to pay it, and keepwarm has nothing to hold unless this send writes a cache. Or /clear and start from a note.')
+    expect(drop).not.toMatch(untrue)
+  })
+
+  test('a report of nothing cached while a cold question is open leaves its saving as asked', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let current = cached
+    world(on, [], { ...big, promptCache: () => current })
+    const dialog = held(on)
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(70 * MIN)
+    const pending = $.prompt.submit(prompt('hi'))
+    await dialog.open
+    current = empty
+    await $.turn.complete(turn())
+    dialog.answer("Don't send")
+    expect((await pending).drop).toBe('cache-tax: not sent, nothing paid ($4.00 saved). Send it again to be asked again, or /clear and start from a note.')
+  })
+})
