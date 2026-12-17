@@ -391,7 +391,8 @@ describe('cache indicator', () => {
     expect(w.status.length).toBe(afterOff)
     await $.command.run(run('keepwarm', '2m'))
     await clock.advance(MIN)
-    expect(w.status.at(-1)).toBe('keepwarm 1m left · ping in 36m · 201k tokens · 1h rewrite up to $4.01')
+    // A two-minute window ends before the ping due 37 minutes after the last request, so none is counted down to.
+    expect(w.status.at(-1)).toBe('keepwarm 1m left · the window ends before a ping is due · 201k tokens · 1h rewrite up to $4.01')
     await clock.advance(MIN)
     expect(w.status.at(-1)).toBe(undefined)
     const afterExpiry = w.status.length

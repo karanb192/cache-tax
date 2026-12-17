@@ -901,6 +901,8 @@ function statusText(s: State, now: number): string | undefined {
     : s.skipping ? ` · ping skipped, idle budget ${fmtUsd(coldUsd(s) == null ? null : coldUsd(s)! / pingFloor)} reached`
     : s.retries ? ` · API busy, ping retry ${s.retries} of ${MAX_RETRIES}`
     : lapsesFirst(s) ? ` · the cache lapses in ${fmtDuration(expiryOf(s) - now)}, before a ping is due`
+    // A ping due at or after the deadline is never sent, so no countdown to it is shown.
+    : s.lastRequestAt + s.every >= s.deadline ? ' · the window ends before a ping is due'
     : ` · ping in ${fmtDuration(s.lastRequestAt + s.every - now)}`
   return `keepwarm ${fmtDuration(s.deadline - now)} left${nextText}${pingText}`
 }

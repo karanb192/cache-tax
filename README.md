@@ -25,7 +25,7 @@ In one real cold send on 2.1.1, a two-line recap in a 330k-token session trigger
 
 <img src="docs/assets/desktop-warm-row.png" alt="Real capture of the cache-tax row above the prompt in the Claude Code Desktop app: a green cube, warm, keepwarm 2m left, ping in 50m, 109k tokens, 1h rewrite up to $0.11" width="800">
 
-The row above the prompt in the Claude Code Desktop app, warm, after one message and `/keepwarm 2m` in a throwaway session on Haiku 5.5. A real screen capture on 2.6.1 with Claude Code 2.1.347, 17 December 2026, cropped to the row and prompt area and converted to standard sRGB; nothing in it is redrawn. The window ended two minutes later with no ping sent.
+The row above the prompt in the Claude Code Desktop app, warm, after one message and `/keepwarm 2m` in a throwaway session on Haiku 5.5. A real screen capture on 2.6.1 with Claude Code 2.1.347, 17 December 2026, cropped to the row and prompt area and converted to standard sRGB; nothing in it is redrawn. The window ended two minutes later with no ping sent: up to 2.6.2 the row counted down to a ping (`ping in 50m`) that a window this short never reaches, and later versions say `the window ends before a ping is due`.
 
 ## Install
 
