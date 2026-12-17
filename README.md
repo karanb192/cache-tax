@@ -17,6 +17,14 @@ Cache Tax is a Claude Code mod that refreshes your prompt cache while you step a
 
 A two-line recap in a 330k-token session triggered a **$6.61 estimate**. After resending, the reported cache write was **$6.28**. Recorded on 2.1.1; current wording says “up to” the estimated token count. These are API-equivalent costs, not extra subscription charges.
 
+<img src="docs/assets/desktop-cold-send-question.png" alt="Real capture of cache-tax asking before a cold send in the Claude Code Desktop app, with Send anyway ($0.15) and Don't send" width="506">
+
+The current confirmation in the Claude Code Desktop app: a throwaway session of 148,609 tokens, two days cold, on Haiku 5.5 at $1/MTok, so the estimate is **$0.15**. A real screen capture on 2.6.0 with Claude Code 2.1.347, 16 December 2026, cropped to the question and converted to standard sRGB; nothing in it is redrawn. **Something else** is the app's own third choice; the mod offers two. The question reads the same in 2.6.1.
+
+<img src="docs/assets/desktop-warm-row.png" alt="Real capture of the cache-tax row above the prompt in the Claude Code Desktop app: a green cube, warm, keepwarm 2m left, ping in 50m, 109k tokens, 1h rewrite up to $0.11" width="800">
+
+The row above the prompt in the Claude Code Desktop app, warm, after one message and `/keepwarm 2m` in a throwaway session on Haiku 5.5. A real screen capture on 2.6.1 with Claude Code 2.1.347, 17 December 2026, cropped to the row and prompt area and converted to standard sRGB; nothing in it is redrawn. The window ended two minutes later with no ping sent.
+
 ## Install
 
 Needs [Claude Code 2.1.287 or later](https://code.claude.com/docs/en/plugins/mods/overview#turn-mods-on-or-off), and Claude Code left running. Warming at its default period needs a one-hour cache; the guard and the price follow either lifetime from Claude Code 2.1.337. On 2.1.287 to 2.1.336 the mod counts every cache as one hour, so on a five-minute cache it can let a cold send through unasked and time a ping too late. Mods are on by default. Pings cost tokens, including uncapped output.
@@ -184,6 +192,8 @@ The question, verbatim, with **Send anyway ($4.01)** and **Don't send** beneath 
 When the question is dismissed or a guarded headless run cannot show it, the refusal appears instead, and the resend goes through:
 
     cache-tax: the prompt cache went cold 2h00m ago. Sending this re-writes up to 200,502 tokens at $20/MTok = $4.01 (a warm turn would have cost $0.05). Send it again to pay it, and keepwarm will be armed for up to 3h00m, but may stop sooner at the idle spending limit. Or /clear and start from a note.
+
+In that Desktop session, choosing **Don't send** showed a card titled `A hook blocked your prompt`, with the text `Prompt dropped by a hook: cache-tax: not sent, nothing paid ($0.15 saved). Send it again to be asked again, or /clear and start from a note.` The title and the words before `cache-tax:` are the app's; the rest is the mod's line. Seeing that card after **Don't send** is expected and is not an error.
 
 The figure is an upper bound. The context count the engine reports for a resumed session is the last response's input, cache read, cache write and output together, and the resume payload carries no separate output count to take off; on one 15-day-old session the guard said 330,316 tokens and $6.61 and the write that followed was 314k tokens, $6.28.
 
