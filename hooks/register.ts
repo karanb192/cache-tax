@@ -942,6 +942,120 @@ function disarm(s: State) {
   s.tick++
 }
 
+/**
+ * What the row above the prompt is drawn with, and the newest word on whether there is one. Word comes two ways: a read
+ * of the session's roster of surfaces, and a draw request from a surface that draws a row. Each is numbered as it
+ * arrives (`order`); `landed` and `wanted` are the newest one applied.
+ */
+type Row = { light: boolean; noColor: boolean; order: number; landed: number; wanted: boolean; settling: boolean; cleared: boolean; themeOrder: number }
+
+const drawsRow = (surface: unknown) => surface === 'terminal' || surface === 'desktop'
+
+/**
+ * Takes one word on whether a surface that draws a row is here, unless a newer one has already landed, and brings the
+ * display in line. One order for both kinds of word is what keeps a slow detach, a slow roster read or a draw that
+ * waited on what is beneath it from undoing something newer.
+ */
+async function observeRow($: EngineInterface, s: State, row: Row, n: number, wanted: boolean) {
+  if (n < row.landed) return
+  row.landed = n
+  row.wanted = wanted
+  await settleDisplay($, s, row)
+}
+
+/**
+ * Brings the display in line with the newest word: the row, or the status entry it replaces. One pass runs at a time
+ * and goes round again while the word changes under it, so whatever order attaches, detaches and slow reads come in,
+ * it ends with the row on, or with the row off and the status entry written back (`cleared` remembers that the entry
+ * was cleared for a row, so it is restored even when the row was already off).
+ *
+ * Turning on reads what the row is drawn with first, so no draw uses a default. While a row is on the status entry is
+ * cleared for the whole session and every surface that asks draws the row, so each change redraws them all. A read
+ * that fails turns no row on, writes the status entry back if it was cleared, and leaves the retry to the next word.
+ */
+async function settleDisplay($: EngineInterface, s: State, row: Row) {
+  if (row.settling) return
+  row.settling = true
+  try {
+    for (;;) {
+      if (row.wanted && !s.hasBand) {
+        const themeOrder = ++row.themeOrder
+        const theme = (await $.config.list()).find(entry => entry.key === 'theme')?.value
+        // A theme change that landed during the read is the newer word on the theme.
+        if (themeOrder === row.themeOrder) row.light = typeof theme === 'string' && theme.startsWith('light')
+        const noColor = Boolean(await $.env.get('NO_COLOR'))
+        // Whoever drew the row can leave while these are read.
+        if (!row.wanted) continue
+        row.noColor = noColor
+        s.hasBand = true
+        row.cleared = true
+        $.ui.status(undefined)
+        $.ui.invalidate('ui.render')
+      } else if (!row.wanted && (s.hasBand || row.cleared)) {
+        if (s.hasBand) {
+          s.hasBand = false
+          $.ui.invalidate('ui.render')
+        }
+        const now = await $.clock.now()
+        // A surface that draws a row can come back while the clock is read.
+        if (row.wanted) continue
+        row.cleared = false
+        updateStatus($, s, now)
+      } else return
+    }
+  } catch {
+    // A read failed. The row is on only once its settings are read, so there is none to undo; but with no row on,
+    // a status entry cleared for an earlier one must not stay cleared. It is written back here, and the read that
+    // failed is left to the next word.
+    if (!s.hasBand && row.cleared) {
+      const now = await Promise.resolve($.clock.now()).catch(() => null)
+      if (now != null && !s.hasBand) {
+        row.cleared = false
+        updateStatus($, s, now)
+      }
+    }
+  } finally {
+    row.settling = false
+  }
+}
+
+/**
+ * The session's roster of surfaces, or null where it cannot be read. A build that lacks the call throws where it is
+ * made, and a read can fail; neither may stop the hook that asked.
+ */
+export async function readSurfaces($: Pick<EngineInterface, 'session'>): Promise<readonly unknown[] | null> {
+  try {
+    return await $.session.surfaces()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Reads the session's roster of surfaces and applies it: there is a row while Display is `band` and a terminal or the
+ * desktop app is on it. Called at a session's start and whenever a client joins or leaves, since a session run through
+ * the SDK, as the desktop app runs its own, starts with no surface. The roster is the engine's, so no client is tracked
+ * here. The read is numbered as it begins.
+ *
+ * Where the roster cannot be read, a later read changes nothing: what was last seen stands. A session's start goes by
+ * the surface it started on, which is word from when the start was raised, before anything beneath it was awaited: it
+ * carries the number taken then, so a client that joined or left while the start waited is the newer word.
+ */
+async function settleRow($: EngineInterface, s: State, row: Row, start?: { surface: unknown; order: number }) {
+  const n = ++row.order
+  if (s.display !== 'band') return observeRow($, s, row, n, false)
+  const surfaces = await readSurfaces($)
+  if (surfaces) await observeRow($, s, row, n, surfaces.some(drawsRow))
+  else if (start) await observeRow($, s, row, start.order, drawsRow(start.surface))
+}
+
+/** A client joined or left: what is beneath answers first, then the roster is read, numbered after that answer. */
+async function joined<R>($: EngineInterface, s: State, row: Row, beneath: R | Promise<R>): Promise<R> {
+  const r = await beneath
+  await settleRow($, s, row)
+  return r
+}
+
 /** Outdates any ping in flight: /clear, a resume, compaction or stop replaced the state it was sent for. Re-arming or extending the window does not, so a ping out at that moment still counts; a main request outdates it through the request clock. */
 function outdate(s: State) {
   s.gen++
@@ -1437,8 +1551,7 @@ export const register: Register = (on, options) => {
     guardLoaded = true
   }
   const sendHeadless = options.headless === 'send'
-  let light = false
-  let noColor = false
+  const row: Row = { light: false, noColor: false, order: 0, landed: 0, wanted: false, settling: false, cleared: false, themeOrder: 0 }
 
   on('engine.create', async (_$, e, next) => {
     const beneath = await next(e)
@@ -1448,23 +1561,32 @@ export const register: Register = (on, options) => {
   on('config.set', { key: 'theme' }, async ($, e, next) => {
     const result = await next(e)
     if (result.deny === undefined) {
-      light = typeof result.value === 'string' && result.value.startsWith('light')
+      row.themeOrder++
+      row.light = typeof result.value === 'string' && result.value.startsWith('light')
       if (s.hasBand) $.ui.invalidate('ui.render')
     }
     return result
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    // A draw request from a surface that draws a row is word that such a surface is here, as of when it arrived: the
+    // desktop app is not named at its session's start. It is numbered before anything beneath is awaited, so a detach
+    // that lands while this waits is the newer word.
+    const asked = s.display === 'band' && drawsRow(e.surface) ? ++row.order : 0
     const rest = await next(e)
-    if (!s.hasBand || e.props.hasSurvey) return rest
+    if (e.props.hasSurvey) return rest
+    if (asked > row.landed) await observeRow($, s, row, asked, true)
+    if (!s.hasBand) return rest
     const now = await $.clock.now()
+    // The last client that draws a row can leave while the clock is read.
+    if (!s.hasBand) return rest
     const text = displayText(s, now)
     if (!text || (s.deadline && now >= s.deadline)) return rest
     const state = cacheState(s, now)
-    const color = noColor ? undefined : state === 'warm' ? 'success' : state === 'cold' ? (light ? '#c15f3c' : '#d97757') : undefined
+    const color = row.noColor ? undefined : state === 'warm' ? 'success' : state === 'cold' ? (row.light ? '#c15f3c' : '#d97757') : undefined
     const { Box, Text } = $.ui.resolve(e)
-    const icon = e.surface === 'desktop' && !noColor
-      ? $.ui.resolve(e).Svg({ source: statusIcons[light ? 'light' : 'dark'][state === 'warm' || state === 'cold' ? state : 'neutral'].svg, width: 18, height: 18, alt: 'Cache Tax' })
+    const icon = e.surface === 'desktop' && !row.noColor
+      ? $.ui.resolve(e).Svg({ source: statusIcons[row.light ? 'light' : 'dark'][state === 'warm' || state === 'cold' ? state : 'neutral'].svg, width: 18, height: 18, alt: 'Cache Tax' })
       : Text({ color, bold: true, children: ['[>]'] })
     return Box({ flexDirection: 'column', children: [
       rest,
@@ -1479,8 +1601,19 @@ export const register: Register = (on, options) => {
     ] })
   })
 
+  // A session run through the SDK, as the desktop app runs its own, starts with no surface, so whether there is a row
+  // is settled again whenever a client joins or leaves. The two events are heard through the namespace, not by name:
+  // a name a build does not know refuses the whole module, and this pattern always selects `session.start`. Every
+  // other event of the namespace is handed on at once, untouched and unread, with what is beneath answering as is.
+  on('session.*', ($, e, next) => {
+    if (next.event !== 'session.attach' && next.event !== 'session.detach') return next(e)
+    return joined($, s, row, next(e))
+  })
+
   on('session.start', async ($, e, next) => {
     guardLoaded = false
+    // Numbered before anything beneath is awaited: the start surface is only used where the roster cannot be read.
+    const startOrder = ++row.order
     const r = await next(e)
     if (ownPrices.error && !pricesErrorTold) {
       pricesErrorTold = true
@@ -1489,13 +1622,7 @@ export const register: Register = (on, options) => {
     }
     headless = !e.isInteractive
     // `display: status` leaves the row above the prompt to others and shows the state as a status entry.
-    s.hasBand = s.display === 'band' && (e.surface === 'terminal' || e.surface === 'desktop')
-    if (s.hasBand) {
-      const theme = (await $.config.list()).find(row => row.key === 'theme')?.value
-      light = typeof theme === 'string' && theme.startsWith('light')
-      noColor = Boolean(await $.env.get('NO_COLOR'))
-      $.ui.status(undefined)
-    }
+    await settleRow($, s, row, { surface: e.surface, order: startOrder })
     const now = await seat($, s)
     const sid = s.sid
     const windowGen = s.windowGen
