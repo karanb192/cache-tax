@@ -375,6 +375,23 @@ describe('cache indicator', () => {
     })
   }
 
+  test('a ping a timer can still send inside its second of tolerance is counted down to, and goes out', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [warm], { steps: [usage()] })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(500)
+    await $.command.run(run('keepwarm', '4m every 4m'))
+    await clock.advance(250)
+    // A request moves the next ping past the deadline, but the timer already set fires inside the tolerance.
+    for await (const c of $.turn.step({ turnId: 'next', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+    const card = (await $.command.run(run('cache-tax', ''))).text ?? ''
+    expect(card).toMatch(/^Keepwarm: on, .* · ping in /m)
+    expect(card).not.toMatch(/the window ends before a ping is due/)
+    await clock.advance(4 * MIN)
+    expect(w.forks.length).toBe(1)
+  })
+
   test('the plain status countdown refreshes while idle and stops with its window', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, [])
@@ -391,7 +408,8 @@ describe('cache indicator', () => {
     expect(w.status.length).toBe(afterOff)
     await $.command.run(run('keepwarm', '2m'))
     await clock.advance(MIN)
-    expect(w.status.at(-1)).toBe('keepwarm 1m left · ping in 36m · 201k tokens · 1h rewrite up to $4.01')
+    // A two-minute window ends before the ping due 37 minutes after the last request, so none is counted down to.
+    expect(w.status.at(-1)).toBe('keepwarm 1m left · the window ends before a ping is due · 201k tokens · 1h rewrite up to $4.01')
     await clock.advance(MIN)
     expect(w.status.at(-1)).toBe(undefined)
     const afterExpiry = w.status.length
@@ -4837,6 +4855,71 @@ describe('ask before a cold send', () => {
     expect(w.entered).toEqual([])
   })
 
+  test('a /clear while a dismissed cold send reads the clock for its refusal drops the prompt as moved', async ($, on) => {
+    let now = START
+    let hold: Promise<void> | null = null
+    let releaseClock = () => {}
+    let readHeld = () => {}
+    const reading = new Promise<void>(r => { readHeld = r })
+    on('clock.now', async () => {
+      const h = hold
+      hold = null
+      if (h) { readHeld(); await h }
+      return { value: now }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    const w = world(on, [])
+    on('tool.call', { tool: 'AskUserQuestion' }, () => {
+      // The mod's next clock read, the one for the refusal, is held.
+      hold = new Promise<void>(r => { releaseClock = r })
+      return { deny: 'dismissed' }
+    })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    now = START + 3 * HOUR
+    const pending = $.prompt.submit(prompt('hi'))
+    await reading
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    releaseClock()
+    expect((await pending).drop).toMatch(/conversation changed while the question was open/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a turn that ends while a dismissed cold send reads the clock earns no free resend', async ($, on) => {
+    let now = START
+    let hold: Promise<void> | null = null
+    let releaseClock = () => {}
+    let readHeld = () => {}
+    const reading = new Promise<void>(r => { readHeld = r })
+    on('clock.now', async () => {
+      const h = hold
+      hold = null
+      if (h) { readHeld(); await h }
+      return { value: now }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    const w = world(on, [])
+    let asked = 0
+    on('tool.call', { tool: 'AskUserQuestion' }, () => {
+      if (!asked++) hold = new Promise<void>(r => { releaseClock = r })
+      return { deny: 'dismissed' }
+    })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    now = START + 3 * HOUR
+    const pending = $.prompt.submit(prompt('hi'))
+    await reading
+    // Another turn ends while the refusal waits on the clock: the refusal was recorded for the request before it.
+    await $.turn.complete(turn())
+    releaseClock()
+    expect((await pending).drop).toMatch(/Send it again to pay it/)
+    now = START + 6 * HOUR
+    // The next cold send is about the newer turn, so it is asked about, not let through as the one resend.
+    expect((await $.prompt.submit(prompt('again'))).drop).toMatch(/Send it again to pay it/)
+    expect(asked).toBe(2)
+    expect(w.entered).toEqual([])
+  })
+
   test('guard test prices the send at the model selected now', async ($, on) => {
     mock.clock(on, { now: START })
     let model = 'claude-haiku-5-5'
@@ -7606,6 +7689,31 @@ describe('the cache lifetime Claude Code reports', () => {
       expect(w.forks.length).toBe(1)
     })
 
+    test('the card says which price the guard decides on while only a ping timer has read five minutes', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = hour(START + HOUR)
+      world(on, [warm], { ...big, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 3'))
+      await $.turn.complete(turn())
+      expect(await card($)).toMatch(/^Guard: ask first at \$3\.00 or more, warn below \(\/cache-tax guard refuse to ask at any price\)$/m)
+      await $.command.run(run('keepwarm', '3h'))
+      await clock.advance(10 * MIN)
+      current = fiveMin(START + 15 * MIN)
+      await step($, 'long')
+      await clock.advance(51 * MIN)
+      const unconfirmed = await card($)
+      expect(unconfirmed).toMatch(/^Cold cost: \$2\.50 /m)
+      expect(unconfirmed).toMatch(/^Guard: ask first at \$3\.00 or more, warn below \(\/cache-tax guard refuse to ask at any price\); this rewrite is judged at the one-hour price, \$4\.00, until a turn confirms the five-minute lifetime a ping timer read$/m)
+      // Warn mode decides nothing, so it names no second price.
+      await $.command.run(run('cache-tax', 'guard warn'))
+      expect(await card($)).not.toMatch(/judged at the one-hour price/)
+      await $.command.run(run('cache-tax', 'guard refuse 3'))
+      // The turn's own report then names five minutes: confirmed, so one price is left.
+      await $.turn.complete(turn())
+      expect(await card($)).not.toMatch(/judged at the one-hour price/)
+    })
+
     test('a five-minute lifetime read as the timer fires does not lower the price the guard decides on', async ($, on) => {
       const clock = mock.clock(on, { now: START })
       let current = hour(START + HOUR)
@@ -7743,6 +7851,126 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(w.logs.join('\n')).not.toMatch(/Keepwarm armed|Keeping the cache warm/)
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(0)
+  })
+
+  test('a turn that waited on the store while a turn with no usage ended still names its model, and the floor is judged on it', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let model = 'claude-sonnet-5-5'
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { ...big, model: () => model, store: new Map<string, unknown>(), storeGate: async (op, key) => {
+      if (!hold || op !== 'get' || key !== 'always') return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard refuse 3'))
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-sonnet-5-5' }) }))
+    hold = true
+    const ending = $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-1' }) }))
+    await waiting
+    // An aborted turn ends with no usage and names no model, so the turn still waiting holds the newest word on it.
+    await $.turn.complete(turn({ isAborted: true, usage: undefined }))
+    release()
+    await ending
+    expect((await card($)).split('\n')[0]).toBe('claude-fable-5-1')
+    await clock.advance(70 * MIN)
+    // The lookup before the send names no model, so the guard prices the rewrite on the one last recorded.
+    model = ''
+    await $.prompt.submit(prompt('hi'))
+    expect(asked[0]?.options[0]).toBe('Send anyway ($4.00)')
+    expect(w.entered).toEqual([])
+  })
+
+  for (const order of ['the older returns first', 'the newer returns first', 'the older returns and the newer read fails'] as const) {
+    test(`of two turns that wait on the store, the later one names the model from its end on: ${order}`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let model = 'claude-fable-5-1'
+      let hold = false
+      const reads: Array<{ release: () => void; fail: () => void }> = []
+      const opened: Array<() => void> = []
+      const held = [new Promise<void>(resolve => { opened.push(resolve) }), new Promise<void>(resolve => { opened.push(resolve) })]
+      const w = world(on, [], { ...big, model: () => model, store: new Map<string, unknown>(), storeGate: async (op, key) => {
+        if (!hold || op !== 'get' || key !== 'always') return
+        const n = reads.length
+        await new Promise<void>((resolve, reject) => { reads.push({ release: resolve, fail: () => reject(new Error('store down')) }); opened[n]?.() })
+      } })
+      const asked = answering(on, "Don't send")
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 3'))
+      hold = true
+      const older = $.turn.complete(turn({ usage: usage({ model: 'claude-sonnet-5-5' }) }))
+      await held[0]
+      const newer = $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-1' }) }))
+      await held[1]
+      hold = false
+      expect((await card($)).split('\n')[0]).toBe('claude-fable-5-1')
+      if (order === 'the newer returns first') {
+        reads[1]!.release()
+        await newer
+        reads[0]!.release()
+        await older
+      } else {
+        reads[0]!.release()
+        await older
+        // The newer turn's read is still out: its model is already the one on the card.
+        expect((await card($)).split('\n')[0]).toBe('claude-fable-5-1')
+        if (order === 'the older returns first') reads[1]!.release()
+        else reads[1]!.fail()
+        await newer.catch(() => {})
+      }
+      expect((await card($)).split('\n')[0]).toBe('claude-fable-5-1')
+      await clock.advance(70 * MIN)
+      model = ''
+      await $.prompt.submit(prompt('hi'))
+      expect(asked[0]?.options[0]).toBe('Send anyway ($4.00)')
+      expect(w.entered).toEqual([])
+    })
+  }
+
+  test('a ping whose model lookup began before a turn ended does not silence that turn\'s model', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let model = 'claude-sonnet-5-5'
+    let holdUsage = false
+    let releaseUsage = () => {}
+    let usageHeld = () => {}
+    const usageWaiting = new Promise<void>(resolve => { usageHeld = resolve })
+    let holdStore = false
+    let releaseStore = () => {}
+    let storeHeld = () => {}
+    const storeWaiting = new Promise<void>(resolve => { storeHeld = resolve })
+    world(on, [warm], { ...big, model: () => model, store: new Map<string, unknown>(),
+      usageGate: async () => {
+        if (!holdUsage) return
+        holdUsage = false
+        await new Promise<void>(resolve => { releaseUsage = resolve; usageHeld() })
+      },
+      storeGate: async (op, key) => {
+        if (!holdStore || op !== 'get' || key !== 'always') return
+        holdStore = false
+        await new Promise<void>(resolve => { releaseStore = resolve; storeHeld() })
+      } })
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-sonnet-5-5' }) }))
+    await $.command.run(run('keepwarm', '1h every 4m'))
+    // The ping timer looks the model up, then waits on its usage read.
+    holdUsage = true
+    const firing = clock.advance(4 * MIN)
+    await usageWaiting
+    // A turn on another model ends meanwhile and waits on the store.
+    model = 'claude-fable-5-1'
+    holdStore = true
+    const ending = $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-1' }) }))
+    await storeWaiting
+    releaseUsage()
+    await firing
+    releaseStore()
+    await ending
+    expect((await card($)).split('\n')[0]).toBe('claude-fable-5-1')
+    await $.command.run(run('keepwarm', 'off'))
   })
 
   test('a turn that waited on the store still brings the live context size its late read sees', async ($, on) => {
@@ -8664,6 +8892,24 @@ describe('when Claude Code reports nothing cached', () => {
     expect(drop).toMatch(/went cold 2h00m ago\./)
     expect(drop).toMatch(/Send it again to pay it, and keepwarm will be armed for up to 3h00m/)
     expect(drop).not.toMatch(/keepwarm stays off/)
+  })
+
+  test('a refusal counts a window armed while the question was open from the answer, not from when the question opened', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [warm, warm], big)
+    const dialog = held(on)
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    const pending = $.prompt.submit(prompt('hi'))
+    await dialog.open
+    await clock.advance(30 * MIN)
+    await $.command.run(run('keepwarm', '6h'))
+    dialog.answer(null)
+    const drop = (await pending).drop ?? ''
+    // What the question said of the cache stays as asked; what keepwarm will do is as of the answer.
+    expect(drop).toMatch(/went cold 2h00m ago\./)
+    expect(drop).toMatch(/Send it again to pay it, and keepwarm will be armed for up to 6h00m/)
   })
 })
 
