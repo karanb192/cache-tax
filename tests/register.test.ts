@@ -375,6 +375,23 @@ describe('cache indicator', () => {
     })
   }
 
+  test('a ping a timer can still send inside its second of tolerance is counted down to, and goes out', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [warm], { steps: [usage()] })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(500)
+    await $.command.run(run('keepwarm', '4m every 4m'))
+    await clock.advance(250)
+    // A request moves the next ping past the deadline, but the timer already set fires inside the tolerance.
+    for await (const c of $.turn.step({ turnId: 'next', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+    const card = (await $.command.run(run('cache-tax', ''))).text ?? ''
+    expect(card).toMatch(/^Keepwarm: on, .* · ping in /m)
+    expect(card).not.toMatch(/the window ends before a ping is due/)
+    await clock.advance(4 * MIN)
+    expect(w.forks.length).toBe(1)
+  })
+
   test('the plain status countdown refreshes while idle and stops with its window', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, [])
@@ -391,7 +408,8 @@ describe('cache indicator', () => {
     expect(w.status.length).toBe(afterOff)
     await $.command.run(run('keepwarm', '2m'))
     await clock.advance(MIN)
-    expect(w.status.at(-1)).toBe('keepwarm 1m left · ping in 36m · 201k tokens · 1h rewrite up to $4.01')
+    // A two-minute window ends before the ping due 37 minutes after the last request, so none is counted down to.
+    expect(w.status.at(-1)).toBe('keepwarm 1m left · the window ends before a ping is due · 201k tokens · 1h rewrite up to $4.01')
     await clock.advance(MIN)
     expect(w.status.at(-1)).toBe(undefined)
     const afterExpiry = w.status.length
