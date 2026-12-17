@@ -7711,7 +7711,7 @@ describe('the cache lifetime Claude Code reports', () => {
     const ending = $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-1' }) }))
     await waiting
     // An aborted turn ends with no usage and names no model, so the turn still waiting holds the newest word on it.
-    await $.turn.complete(turn({ isAborted: true, usage: null }))
+    await $.turn.complete(turn({ isAborted: true, usage: undefined }))
     release()
     await ending
     expect((await card($)).split('\n')[0]).toBe('claude-fable-5-1')
