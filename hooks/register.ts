@@ -1112,11 +1112,11 @@ function receiptTtl(value: unknown): number {
 
 function matchingWarmPing(value: unknown, build: string, model: string | null, responseAt: number, now: number): number {
   if (!model || !value || typeof value !== 'object') return 0
-  const ping = value as Record<string, unknown>
-  if (ping.build !== build || ping.model !== model) return 0
-  if (typeof ping.responseAt !== 'number' || !(Math.abs(ping.responseAt - responseAt) < ACK_SLACK_MS)) return 0
+  const receipt = value as Record<string, unknown>
+  if (receipt.build !== build || receipt.model !== model) return 0
+  if (typeof receipt.responseAt !== 'number' || !(Math.abs(receipt.responseAt - responseAt) < ACK_SLACK_MS)) return 0
   const ttl = receiptTtl(value)
-  return typeof ping.at === 'number' && ping.at > Math.max(responseAt, ping.responseAt) && ping.at > now - ttl && ping.at <= now ? ping.at : 0
+  return typeof receipt.at === 'number' && receipt.at > Math.max(responseAt, receipt.responseAt) && receipt.at > now - ttl && receipt.at <= now ? receipt.at : 0
 }
 
 function forgetWarmPing($: EngineInterface, s: State, sid: string) {
@@ -1387,9 +1387,9 @@ function nextPingUsd(s: State): number | null {
 
 function underFloor(s: State): boolean {
   const rewrite = coldUsd(s)
-  const ping = nextPingUsd(s)
-  return pingFloor > 0 && s.ctx > 0 && rewrite != null && ping != null && s.idleSpentUsd != null &&
-    reaches(s.idleSpentUsd + ping, rewrite / pingFloor)
+  const nextUsd = nextPingUsd(s)
+  return pingFloor > 0 && s.ctx > 0 && rewrite != null && nextUsd != null && s.idleSpentUsd != null &&
+    reaches(s.idleSpentUsd + nextUsd, rewrite / pingFloor)
 }
 
 function skipText(s: State): string {
