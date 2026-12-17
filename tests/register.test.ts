@@ -644,6 +644,59 @@ describe('cache indicator', () => {
       return { ...g, arm: () => { state.hold = true }, wait: () => { if (!state.hold) return Promise.resolve(); state.hold = false; return g.wait() } }
     }
 
+    // The row's reads are held while keepwarm or the conversation changes, and the outcome is the one the same change
+    // has with no read held: the first test of each change is that baseline.
+    describe('a roster or settings read held open while keepwarm or the conversation changes', () => {
+      const changes: Record<string, { run: ($: Engine, move: (id: string) => void) => Promise<void>; keepwarm: string; row: boolean; forks: number }> = {
+        '/keepwarm off': {
+          run: async $ => { await $.command.run(run('keepwarm', 'off')) },
+          keepwarm: 'Keepwarm: off (/keepwarm to arm it for 6h00m)', row: false, forks: 0,
+        },
+        '/clear': {
+          run: async ($, move) => {
+            await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+            move('S2')
+            await $.session.start(session)
+          },
+          keepwarm: 'Keepwarm: off (/keepwarm to arm it for 6h00m)', row: false, forks: 0,
+        },
+        'a resume': {
+          run: async ($, move) => {
+            await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+            move('S2')
+            await $.classic.SessionStart({ session_id: 'S2', source: 'resume', seconds_since_last_response: 30 * MIN / 1000, context_tokens: 200000 })
+          },
+          keepwarm: 'Keepwarm: on, 1h30m left · ping in 20m', row: true, forks: 1,
+        },
+      }
+      const reads = { 'no read': null, 'the roster read': 'surfacesGate', 'the theme read': 'themeGate', 'the NO_COLOR read': 'envGate' } as const
+      for (const [name, change] of Object.entries(changes)) for (const [label, read] of Object.entries(reads)) {
+        test(`${name} with ${label} held as the desktop app attaches`, async ($, on) => {
+          const clock = mock.clock(on, { now: START })
+          const g = once()
+          let sid = 'S1'
+          const w = world(on, [warm, warm, warm], { sid: () => sid, store: new Map<string, unknown>(), ...(read ? { [read]: g.wait } : {}) })
+          await $.session.start(session)
+          await arm($)
+          if (read) g.arm()
+          const attaching = $.session.attach(desktop)
+          if (read) await g.holding
+          else await attaching
+          await change.run($, id => { sid = id })
+          if (read) g.release()
+          await attaching
+          const card = (await $.command.run(run('cache-tax', ''))).text ?? ''
+          expect(card.split('\n').find(line => line.startsWith('Keepwarm:'))).toBe(change.keepwarm)
+          const ui = await $.ui.mount({ ...band, surface: 'desktop' })
+          expect(Boolean(await ui.find({ type: 'Svg' }))).toBe(change.row)
+          // The row is the session's choice, so the status entry stays cleared whatever keepwarm does.
+          expect(w.status.at(-1)).toBeUndefined()
+          await clock.advance(55 * MIN)
+          expect(w.forks.length).toBe(change.forks)
+        })
+      }
+    })
+
     // What is beneath the mod's own row, held on request: the first draw waits on `first`, every later one on `later`.
     // The first draw answers with the text set while it was held, so a drawing that shows that text waited for it.
     const beneath = (on: On) => {
