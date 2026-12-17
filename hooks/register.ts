@@ -181,10 +181,11 @@ export type State = {
   lastModel: string | null
   /**
    * Each word on the model is numbered when its evidence is taken, and `modelLanded` is the newest one written
-   * (setModel). A turn's end takes its number as the turn ends and a ping's lookup as it begins, since both write
-   * after a wait; a lookup a decision is made on at once (a send, the self-test, seating a session) and a model an
-   * event carries are numbered as they are written. A request that names no model, such as an aborted turn, writes
-   * nothing, so it silences no one.
+   * (setModel). A model an event carries is written as the event arrives, before anything waits: a turn's end names
+   * the model it ran on at once, so no later turn, slow read or failed read can keep it back. A lookup a decision is
+   * made on at once (a send, the self-test, seating a session) is numbered as it is written. A ping's lookup is
+   * numbered as it begins, since it is written after a wait. A request that names no model, such as an aborted
+   * turn, writes nothing, so it silences no one.
    */
   modelSeq: number
   modelLanded: number
@@ -2078,7 +2079,8 @@ export const register: Register = (on, options) => {
     const stepAt = s.planStepAt
     if (!e.agentId) s.planStepAt = 0
     const turnSeq = e.agentId ? 0 : ++s.mainSeq
-    const modelSeq = ++s.modelSeq
+    // The model this turn ran on is a fact as the turn ends, so it is written now (State.modelSeq).
+    if (!e.agentId && e.usage?.model) setModel(s, e.usage.model)
     // The lifetime this turn's write is priced at if a later turn's end is read first (see `overtaken` below).
     const endTtl = ttlOf(s)
     // A /keepwarm typed after this turn ended is newer than anything the turn decides: its window is not replaced.
@@ -2142,10 +2144,8 @@ export const register: Register = (on, options) => {
     }
     const u = e.usage
     if (u) {
-      // Kept for this turn's receipt: a later turn on another model can end while the usage read below is out. A
-      // newer word on the model may also have landed while this turn waited on the store, and it is not written over.
+      // Kept for this turn's receipt: a later turn on another model can end while the usage read below is out.
       const turnModel = u.model || s.lastModel
-      if (u.model) setModel(s, u.model, modelSeq)
       tellUnpriced($, s)
       const prev = prevContext
       // A turn's usage is its responses summed, so a ten-step turn reports ten

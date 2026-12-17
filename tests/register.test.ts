@@ -7723,18 +7723,18 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(w.entered).toEqual([])
   })
 
-  for (const first of ['older', 'newer'] as const) {
-    test(`of two turns that wait on the store, the later one names the model when the ${first} returns first`, async ($, on) => {
+  for (const order of ['the older returns first', 'the newer returns first', 'the older returns and the newer read fails'] as const) {
+    test(`of two turns that wait on the store, the later one names the model from its end on: ${order}`, async ($, on) => {
       const clock = mock.clock(on, { now: START })
-      let model = 'claude-sonnet-5-5'
+      let model = 'claude-fable-5-1'
       let hold = false
-      const releases: Array<() => void> = []
+      const reads: Array<{ release: () => void; fail: () => void }> = []
       const opened: Array<() => void> = []
       const held = [new Promise<void>(resolve => { opened.push(resolve) }), new Promise<void>(resolve => { opened.push(resolve) })]
       const w = world(on, [], { ...big, model: () => model, store: new Map<string, unknown>(), storeGate: async (op, key) => {
         if (!hold || op !== 'get' || key !== 'always') return
-        const n = releases.length
-        await new Promise<void>(resolve => { releases.push(resolve); opened[n]?.() })
+        const n = reads.length
+        await new Promise<void>((resolve, reject) => { reads.push({ release: resolve, fail: () => reject(new Error('store down')) }); opened[n]?.() })
       } })
       const asked = answering(on, "Don't send")
       await $.session.start(session)
@@ -7745,11 +7745,21 @@ describe('the cache lifetime Claude Code reports', () => {
       const newer = $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-1' }) }))
       await held[1]
       hold = false
-      const [a, b] = first === 'older' ? [0, 1] : [1, 0]
-      releases[a]!()
-      await (first === 'older' ? older : newer)
-      releases[b]!()
-      await (first === 'older' ? newer : older)
+      expect((await card($)).split('\n')[0]).toBe('claude-fable-5-1')
+      if (order === 'the newer returns first') {
+        reads[1]!.release()
+        await newer
+        reads[0]!.release()
+        await older
+      } else {
+        reads[0]!.release()
+        await older
+        // The newer turn's read is still out: its model is already the one on the card.
+        expect((await card($)).split('\n')[0]).toBe('claude-fable-5-1')
+        if (order === 'the older returns first') reads[1]!.release()
+        else reads[1]!.fail()
+        await newer.catch(() => {})
+      }
       expect((await card($)).split('\n')[0]).toBe('claude-fable-5-1')
       await clock.advance(70 * MIN)
       model = ''
