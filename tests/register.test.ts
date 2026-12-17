@@ -4783,7 +4783,7 @@ describe('ask before a cold send', () => {
     expect(w.entered).toEqual([])
   })
 
-  test('a /clear while the guard reads the clock after the answer to a cold send sends nothing', async ($, on) => {
+  test('a /clear while a dismissed cold send reads the clock for its refusal drops the prompt as moved', async ($, on) => {
     let now = START
     let hold: Promise<void> | null = null
     let releaseClock = () => {}
@@ -4797,11 +4797,10 @@ describe('ask before a cold send', () => {
     })
     on('clock.after', () => new Promise<{ value: void }>(() => {}))
     const w = world(on, [])
-    on('tool.call', { tool: 'AskUserQuestion' }, ($, e) => {
-      const q = e.questions[0]!
-      // The mod's next clock read, the one after the answer, is held.
+    on('tool.call', { tool: 'AskUserQuestion' }, () => {
+      // The mod's next clock read, the one for the refusal, is held.
       hold = new Promise<void>(r => { releaseClock = r })
-      return { result: { questions: e.questions, answers: { [q.question]: 'Send anyway ($4.01)' } } }
+      return { deny: 'dismissed' }
     })
     await $.session.start(session)
     await $.turn.complete(turn())
@@ -4811,6 +4810,41 @@ describe('ask before a cold send', () => {
     await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
     releaseClock()
     expect((await pending).drop).toMatch(/conversation changed while the question was open/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('a turn that ends while a dismissed cold send reads the clock earns no free resend', async ($, on) => {
+    let now = START
+    let hold: Promise<void> | null = null
+    let releaseClock = () => {}
+    let readHeld = () => {}
+    const reading = new Promise<void>(r => { readHeld = r })
+    on('clock.now', async () => {
+      const h = hold
+      hold = null
+      if (h) { readHeld(); await h }
+      return { value: now }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    const w = world(on, [])
+    let asked = 0
+    on('tool.call', { tool: 'AskUserQuestion' }, () => {
+      if (!asked++) hold = new Promise<void>(r => { releaseClock = r })
+      return { deny: 'dismissed' }
+    })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    now = START + 3 * HOUR
+    const pending = $.prompt.submit(prompt('hi'))
+    await reading
+    // Another turn ends while the refusal waits on the clock: the refusal was recorded for the request before it.
+    await $.turn.complete(turn())
+    releaseClock()
+    expect((await pending).drop).toMatch(/Send it again to pay it/)
+    now = START + 6 * HOUR
+    // The next cold send is about the newer turn, so it is asked about, not let through as the one resend.
+    expect((await $.prompt.submit(prompt('again'))).drop).toMatch(/Send it again to pay it/)
+    expect(asked).toBe(2)
     expect(w.entered).toEqual([])
   })
 
