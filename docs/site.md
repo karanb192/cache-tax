@@ -15,7 +15,7 @@ The previous address, `cache-tax.karanbansal.in`, redirects permanently (301) to
 
 ## Local preview and social image
 
-Serve `site/` with a static HTTP server. Check the page on desktop and mobile, the install copy button, keyboard navigation and the expandable recording.
+Serve `site/` with a static HTTP server. Check the page on desktop and mobile, the install copy button and keyboard navigation.
 
 The icon keeps the cache cube, with a prompt chevron on one face. `site/favicon.svg` is the adaptive source used in browser tabs and the site header. The README selects between fixed-color `site/assets/cache-tax-light.svg` and `site/assets/cache-tax-dark.svg` through a `<picture>` element. Keep their paths in sync when changing the shape. The social card uses the light variant. `site/favicon-32.png` is a 32 × 32 fallback rendered on the light background `#faf9f5` so it stays visible on either browser theme.
 

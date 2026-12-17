@@ -13,13 +13,11 @@ Cache Tax is a Claude Code mod that refreshes your prompt cache while you step a
 
 **[Install](#install)** · [Website](https://cachetax.aidojo.si/) · [How it works](#how-it-works) · [Costs and limits](#cost-and-the-plan-limit-question) · [Commands](#commands)
 
-![Real recording of cache-tax stopping a cold send with a $6.61 estimate](site/assets/refusal.gif)
+<img src="docs/assets/desktop-guard-test-question.png" alt="Real capture of the cache-tax self-test question in the Claude Code Desktop app: cache-tax test, as if cold, rewrite up to 0 tokens at $16/MTok, about $0.00, with Send anyway ($0.00) and Don't send" width="537">
 
-A two-line recap in a 330k-token session triggered a **$6.61 estimate**. After resending, the reported cache write was **$6.28**. Recorded on 2.1.1; current wording says “up to” the estimated token count. These are API-equivalent costs, not extra subscription charges.
+Cache Tax 2.6.2 in the Claude Code Desktop app, a real capture. The self-test `/cache-tax guard test` simulated a cold send; this fresh session had zero context, so every estimate reads $0.00; estimates depend on the session's context. **Something else** is Desktop's own third choice, and **Don't send** was chosen.
 
-<img src="docs/assets/desktop-cold-send-question.png" alt="Real capture of cache-tax asking before a cold send in the Claude Code Desktop app, with Send anyway ($0.15) and Don't send" width="506">
-
-An earlier confirmation in the Claude Code Desktop app: a throwaway session of 148,609 tokens, two days cold, on Haiku 5.5 at $1/MTok, so the estimate is **$0.15**. A real screen capture on 2.6.0 with Claude Code 2.1.347, 16 December 2026, cropped to the question and converted to standard sRGB; nothing in it is redrawn. **Something else** is the app's own third choice; the mod offers two. It shows the wording of 2.6.0 and 2.6.1; the current wording is under [Commands](#commands).
+In one real cold send on 2.1.1, a two-line recap in a 330k-token session triggered a **$6.61 estimate**. After resending, the reported cache write was **$6.28**. These are API-equivalent costs, not extra subscription charges.
 
 <img src="docs/assets/desktop-warm-row.png" alt="Real capture of the cache-tax row above the prompt in the Claude Code Desktop app: a green cube, warm, keepwarm 2m left, ping in 50m, 109k tokens, 1h rewrite up to $0.11" width="800">
 
@@ -163,6 +161,10 @@ What the mode does with a plan reading depends on how recent the reading is:
 
 `/cache-tax` shows the current cache estimate, warming window and this session's cold-write tally.
 
+<a href="docs/assets/cli-card-empty-session.png"><img src="docs/assets/cli-card-empty-session.png" alt="Real capture of the /cache-tax card in a terminal: claude-fable-5-2, State: no request yet this session, Context: 0 tokens, Cold cost: $0.00, Keepwarm: off, Guard: limits, Session: 0 cold writes paid, Main cache: 0 tokens read, Warming: 0 ping receipts"></a>
+
+The `/cache-tax` card from Cache Tax 2.6.2 in the Claude Code CLI, a real capture taken before the first model request. The empty session has zero context and no warming pings. The guard is set to limits mode.
+
 **The cold-write tally follows cache receipts.** For each request, it estimates the old context written again as the smaller of the reported write and the prior context minus the reported read. A missing tail smaller than 10% of the read is treated as a cache hit. New content on a hit does not count or arm keepwarm; a substantial partial rewrite still can. Each rewrite uses that request's model and price tier. A compaction's summary writes stay out of the tally; a rewrite paid before compaction retains its original context and price.
 
 **Where the tally can miss.** If the host reports only summed turn usage, the estimate can miss a rewrite hidden by later cache reads, and a turn that compacted is left unscored without per-request receipts.
@@ -193,8 +195,6 @@ Sonnet 5, 16 September 2026: the status reported **75k tokens read at $0.02**. N
 ## Why a short message can cost so much
 
 When the cached prefix expires, even “give me a recap” can trigger a rewrite of the old context before the answer. Cache Tax's Fable 5.1 price row compares a $20 one-hour write with a $0.25 cache read per million tokens: 80x per token, not 80x total savings. See the [pricing assumptions](#cost-and-the-plan-limit-question) and [Anthropic's price table](https://platform.claude.com/docs/en/about-claude/pricing).
-
-[Watch the 23-second overview](docs/assets/cache-cost-explainer.mp4). Its designed scenes label Fable 5.1 list prices; every terminal and status-line pixel comes from the real refusal recording and keep-warm receipt above. The refusal was recorded on 2.1.1 and the keep-warm crop on 2.0.0.
 
 New to caching? [Anthropic explains how Claude Code uses it](https://code.claude.com/docs/en/prompt-caching).
 
@@ -234,7 +234,7 @@ When the question is dismissed or a guarded headless run cannot show it, the ref
 
     cache-tax: the prompt cache went cold 2h00m ago. Sending this re-writes up to 200,502 tokens at $20/MTok = $4.01 (a warm turn would have cost $0.05). Send it again to pay it, and keepwarm will be armed for up to 3h00m, but may stop sooner at the idle spending limit. Or /clear and start from a note.
 
-In that Desktop session, choosing **Don't send** showed a card titled `A hook blocked your prompt`, with the text `Prompt dropped by a hook: cache-tax: not sent, nothing paid ($0.15 saved). Send it again to be asked again, or /clear and start from a note.` The title and the words before `cache-tax:` are the app's; the rest is the mod's line. Seeing that card after **Don't send** is expected and is not an error.
+In a Desktop session on 2.6.0 (16 December 2026, a real cold send quoted at $0.15), choosing **Don't send** showed a card titled `A hook blocked your prompt`, with the text `Prompt dropped by a hook: cache-tax: not sent, nothing paid ($0.15 saved). Send it again to be asked again, or /clear and start from a note.` The title and the words before `cache-tax:` are the app's; the rest is the mod's line. Seeing that card after **Don't send** is expected and is not an error.
 
 The figure is an upper bound. The context count the engine reports for a resumed session is the last response's input, cache read, cache write and output together, and the resume payload carries no separate output count to take off; on one 15-day-old session the guard said 330,316 tokens and $6.61 and the write that followed was 314k tokens, $6.28.
 
