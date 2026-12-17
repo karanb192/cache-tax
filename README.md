@@ -19,7 +19,11 @@ A two-line recap in a 330k-token session triggered a **$6.61 estimate**. After r
 
 <img src="docs/assets/desktop-cold-send-question.png" alt="Real capture of cache-tax asking before a cold send in the Claude Code Desktop app, with Send anyway ($0.15) and Don't send" width="506">
 
-The current confirmation in the Claude Code Desktop app: a throwaway session of 148,609 tokens, two days cold, on Haiku 5.5 at $1/MTok, so the estimate is **$0.15**. A real screen capture on 2.6.0 with Claude Code 2.1.347, 16 December 2026, cropped to the question and converted to standard sRGB; nothing in it is redrawn. **Something else** is the app's own third choice; the mod offers two.
+The current confirmation in the Claude Code Desktop app: a throwaway session of 148,609 tokens, two days cold, on Haiku 5.5 at $1/MTok, so the estimate is **$0.15**. A real screen capture on 2.6.0 with Claude Code 2.1.347, 16 December 2026, cropped to the question and converted to standard sRGB; nothing in it is redrawn. **Something else** is the app's own third choice; the mod offers two. The question reads the same in 2.6.1.
+
+<img src="docs/assets/desktop-warm-row.png" alt="Real capture of the cache-tax row above the prompt in the Claude Code Desktop app: a green cube, warm, keepwarm 2m left, ping in 50m, 109k tokens, 1h rewrite up to $0.11" width="800">
+
+The row above the prompt in the Claude Code Desktop app, warm, after one message and `/keepwarm 2m` in a throwaway session on Haiku 5.5. A real screen capture on 2.6.1 with Claude Code 2.1.347, 17 December 2026, cropped to the row and prompt area and converted to standard sRGB; nothing in it is redrawn. The window ended two minutes later with no ping sent.
 
 ## Install
 
