@@ -7691,6 +7691,38 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(w.forks.length).toBe(0)
   })
 
+  test('a turn that waited on the store while a turn with no usage ended still names its model, and the floor is judged on it', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let model = 'claude-sonnet-5-5'
+    let hold = false
+    let release = () => {}
+    let opened = () => {}
+    const waiting = new Promise<void>(resolve => { opened = resolve })
+    const w = world(on, [], { ...big, model: () => model, store: new Map<string, unknown>(), storeGate: async (op, key) => {
+      if (!hold || op !== 'get' || key !== 'always') return
+      hold = false
+      await new Promise<void>(resolve => { release = resolve; opened() })
+    } })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard refuse 3'))
+    await $.turn.complete(turn({ usage: usage({ model: 'claude-sonnet-5-5' }) }))
+    hold = true
+    const ending = $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-1' }) }))
+    await waiting
+    // An aborted turn ends with no usage and names no model, so the turn still waiting holds the newest word on it.
+    await $.turn.complete(turn({ isAborted: true, usage: null }))
+    release()
+    await ending
+    expect((await card($)).split('\n')[0]).toBe('claude-fable-5-1')
+    await clock.advance(70 * MIN)
+    // The lookup before the send names no model, so the guard prices the rewrite on the one last recorded.
+    model = ''
+    await $.prompt.submit(prompt('hi'))
+    expect(asked[0]?.options[0]).toBe('Send anyway ($4.00)')
+    expect(w.entered).toEqual([])
+  })
+
   test('a turn that waited on the store still brings the live context size its late read sees', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const live = { tokens: 49000 }

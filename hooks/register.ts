@@ -179,6 +179,12 @@ export type State = {
   build: string
   restoredPingAt: number
   lastModel: string | null
+  /**
+   * Bumped each time anything names the model (setModel). A turn's end writes its model only if this still reads what
+   * it read as the turn ended: a later turn's end, a lookup before a send or a ping's lookup is the newer word. A
+   * request that names no model, such as a later turn that was aborted, leaves it alone.
+   */
+  modelGen: number
   ctx: number
   compacted: boolean
   prefixReady: boolean
@@ -336,6 +342,11 @@ function fmtTok(n: number): string {
   if (n < 1000) return String(n)
   const thousands = Math.round(n / 1000)
   return thousands >= 1000 ? (n / 1e6).toFixed(1) + 'M' : thousands + 'k'
+}
+
+function setModel(s: State, model: string | null) {
+  s.lastModel = model
+  s.modelGen++
 }
 
 /** Says once per model that it has no price row, so n/a on screen reads as a missing row and not as zero. */
@@ -845,7 +856,7 @@ export function seedFromResume(s: State, e: ResumeFields, now: number): string |
     s.restoredPingAt = 0
     s.resumedAt = 0
   }
-  if (typeof e.model === 'string') s.lastModel = e.model
+  if (typeof e.model === 'string') setModel(s, e.model)
   if (typeof e.seconds_since_last_response === 'number') s.cache = resumedCache(s, e, now)
   s.compacted = false
   s.prefixReady = false
@@ -1204,7 +1215,7 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   }
   s.sid = id ?? await $.session.id()
   s.endingSid = ''
-  s.lastModel = await $.session.model()
+  setModel(s, await $.session.model())
   const sid = s.sid
   const seated = s.sessionUsage
   const cacheSeq = ++s.usageSeq
@@ -1282,7 +1293,7 @@ async function ping($: EngineInterface, s: State) {
   if (s.tick !== tick) return s.pending || s.inFlight ? undefined : arm($, s)
   // Past the check above no /clear or resume came between (each cancels the timer), so the report is this conversation's.
   if (usage) keepShorterLifetime(s, usage, cacheSeq)
-  if (model) s.lastModel = model
+  if (model) setModel(s, model)
   // One fork at a time: the one already out re-arms when it settles. Checked after the await, and set
   // below with no await in between, so two timers can never both send.
   if (s.inFlight) return
@@ -1537,7 +1548,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelGen: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -1869,7 +1880,7 @@ export const register: Register = (on, options) => {
     if (s.testOnce && !UNATTENDED.has(e.origin.kind)) {
       s.testOnce = false
       const model = await $.session.model()
-      if (model) s.lastModel = model
+      if (model) setModel(s, model)
       tellUnpriced($, s)
       const sid = s.sid
       const send = sendLabel(s)
@@ -1922,8 +1933,8 @@ export const register: Register = (on, options) => {
     // A lookup that failed leaves the model unknown for every figure below: no price, so nothing passes on one. Under
     // limits, a lookup that names no model counts the same.
     const named = typeof model === 'string' && model !== ''
-    if (named) s.lastModel = model
-    else if (model === LOOKUP_FAILED || (s.limits && !unattended)) s.lastModel = null
+    if (named) setModel(s, model)
+    else if (model === LOOKUP_FAILED || (s.limits && !unattended)) setModel(s, null)
     tellUnpriced($, s)
     // A refusal grants one resend, whichever rule would also let it through, so it is used up here: claimed in memory
     // before anything waits, so a second prompt in this process cannot use it, and deleted from the store before the
@@ -2034,7 +2045,7 @@ export const register: Register = (on, options) => {
       // A response over the new prefix can wait on a tool before turn.complete. Its summary write still scores nothing.
       s.prefixReady = true
       s.ctx = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
-      s.lastModel = u.model || e.model
+      setModel(s, u.model || e.model)
       s.waitForTurn = false
       s.skipping = false
       s.skipSaid = false
@@ -2061,6 +2072,7 @@ export const register: Register = (on, options) => {
     const stepAt = s.planStepAt
     if (!e.agentId) s.planStepAt = 0
     const turnSeq = e.agentId ? 0 : ++s.mainSeq
+    const models = s.modelGen
     // The lifetime this turn's write is priced at if a later turn's end is read first (see `overtaken` below).
     const endTtl = ttlOf(s)
     // A /keepwarm typed after this turn ended is newer than anything the turn decides: its window is not replaced.
@@ -2124,10 +2136,10 @@ export const register: Register = (on, options) => {
     }
     const u = e.usage
     if (u) {
-      // Kept for this turn's receipt: a later turn on another model can end while the usage read below is out, and
-      // one may have started or ended already while this turn waited on the store, so its model is not written over.
+      // Kept for this turn's receipt: a later turn on another model can end while the usage read below is out. The
+      // model may also have been named again while this turn waited on the store, and that word is the newer one.
       const turnModel = u.model || s.lastModel
-      if (u.model && s.mainSeq === turnSeq) s.lastModel = u.model
+      if (u.model && s.modelGen === models) setModel(s, u.model)
       tellUnpriced($, s)
       const prev = prevContext
       // A turn's usage is its responses summed, so a ten-step turn reports ten
