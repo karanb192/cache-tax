@@ -19,7 +19,7 @@ A two-line recap in a 330k-token session triggered a **$6.61 estimate**. After r
 
 <img src="docs/assets/desktop-cold-send-question.png" alt="Real capture of cache-tax asking before a cold send in the Claude Code Desktop app, with Send anyway ($0.15) and Don't send" width="506">
 
-The current confirmation in the Claude Code Desktop app: a throwaway session of 148,609 tokens, two days cold, on Haiku 5.5 at $1/MTok, so the estimate is **$0.15**. A real screen capture on 2.6.0 with Claude Code 2.1.347, 16 December 2026, cropped to the question and converted to standard sRGB; nothing in it is redrawn. **Something else** is the app's own third choice; the mod offers two. The capture is historical: it shows the 2.6.0 wording, which 2.6.1 shares; the current wording is under [Commands](#commands).
+An earlier confirmation in the Claude Code Desktop app: a throwaway session of 148,609 tokens, two days cold, on Haiku 5.5 at $1/MTok, so the estimate is **$0.15**. A real screen capture on 2.6.0 with Claude Code 2.1.347, 16 December 2026, cropped to the question and converted to standard sRGB; nothing in it is redrawn. **Something else** is the app's own third choice; the mod offers two. It shows the wording of 2.6.0 and 2.6.1; the current wording is under [Commands](#commands).
 
 <img src="docs/assets/desktop-warm-row.png" alt="Real capture of the cache-tax row above the prompt in the Claude Code Desktop app: a green cube, warm, keepwarm 2m left, ping in 50m, 109k tokens, 1h rewrite up to $0.11" width="800">
 
@@ -187,8 +187,8 @@ New to caching? [Anthropic explains how Claude Code uses it](https://code.claude
 
 The question, verbatim as of this version, with **Send anyway ($4.01)** and **Don't send** beneath it:
 
-    cache-tax: the cache went cold 2h00m ago, so this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (a warm turn would have cost $0.05).
-    If this send rewrites the cache, keepwarm is armed for up to 3h00m, about $0.05 per ping for cache reads alone; pings can stop sooner, at the idle spending limit or when a ping fails, and the cache may then go cold.
+    cache-tax: cold for 2h00m, so this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).
+    If it rewrites the cache, keepwarm arms for up to 3h00m, about $0.05 a ping in cache reads. Pings can stop early (idle spending limit, repeated failures); the cache may then go cold.
     Send it anyway?
 
 Each sentence is a line of its own, and a host may run them together. When the guard asks for a stated reason, such as a plan limit or your ceiling, that reason is a line of its own after the first.
@@ -298,7 +298,7 @@ claude plugin validate .claude-plugin/plugin.json
 claude plugin test .
 ```
 
-The [672 tests](tests/register.test.ts) use a mock clock and engine. They cover:
+The [675 tests](tests/register.test.ts) use a mock clock and engine. They cover:
 
 - **Prices option:** a row replaces a listed model's price in the card and the guard and adds an unlisted model with no missing-row notice, a model it does not name keeps its built-in row, a row stands at every prompt length, a five-minute rewrite takes 0.625 of it, the card marks a price that is yours without printing it and names your models from a list-price one, a paid cold write stays marked after a model switch, a rate that is no exact binary number still meets a floor or a ceiling set at the price on screen, a floor typed to the estimate's last digit is met with nothing rounded first, the idle budget is met at the figure on screen (five pings of $0.09 against $0.45), a rewrite whose turn ends after a later turn on another model is priced at its own model's row, a model with no row of either kind says so, a resumed session is quoted at your row, and a value that does not parse, a negative, zero, missing, extra or quoted number, a row that is no array, a value that is no object, a model named under two spellings, a line break, a tab or any other character outside plain ASCII inside a model name and one bad row beside a good one each leave every built-in price standing with one line saying why.
 

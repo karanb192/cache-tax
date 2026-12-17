@@ -737,29 +737,30 @@ function guardText(s: State, now: number): string {
 function questionLines(s: State, now: number, kind: 'cold' | 'test', asking: readonly string[]): string[] {
   if (nothingCached(s)) {
     return [`${kind === 'test' ? 'cache-tax test' : 'cache-tax'}: Claude Code reports nothing cached after the last request. ${emptyCostText(s)}`, ...asking,
-      'Not sending saves nothing if caching is off, since the next send costs the same; if you send, keepwarm has nothing to hold unless this send writes a cache.',
+      'If caching is off, not sending saves nothing; keepwarm has nothing to hold unless this send writes a cache.',
       'Send it anyway?']
   }
   const usd = coldUsd(s)
   const warm = warmUsd(s)
   const price = priceOf(s.lastModel, s.ctx)
-  const lead = kind === 'test' ? 'cache-tax test: as if the cache were cold, this send re-writes' : `cache-tax: the cache went cold ${fmtDuration(now - expiryOf(s))} ago, so this send re-writes`
+  const lead = kind === 'test' ? 'cache-tax test: as if the cache were cold, this send re-writes' : `cache-tax: cold for ${fmtDuration(now - expiryOf(s))}, so this send re-writes`
   const tokens = `up to ${s.ctx.toLocaleString('en-US')} tokens`
   const cost = usd == null || !price ? `${lead} ${tokens}; the price is unavailable, so there is no estimate.`
-    : `${lead} ${tokens} at $${writeRate(price, ttlOf(s))}/MTok, about ${fmtUsd(usd)}` + (warm == null ? '.' : ` (a warm turn would have cost ${fmtUsd(warm)}).`)
+    : `${lead} ${tokens} at $${writeRate(price, ttlOf(s))}/MTok, about ${fmtUsd(usd)}` + (warm == null ? '.' : ` (warm turn: ${fmtUsd(warm)}).`)
   return [cost, ...asking, sendConsequence(s, now, usd, warm), 'Send it anyway?']
 }
 
 /**
  * What keepwarm does after Send anyway: armed for up to a window, never a promise that the cache stays warm through it.
- * A send that rewrites nothing opens no window, so arming is conditional on the rewrite.
+ * A send that rewrites nothing opens no window, so arming is conditional on the rewrite. One failed ping is retried
+ * and the window outlives stopped pings, so the sentence says pings stop, not that the window ends.
  */
 function sendConsequence(s: State, now: number, cold: number | null, warm: number | null): string {
   if (!holds(s, now)) return 'If you send, keepwarm stays off (/keepwarm to arm it).'
   if (!pingsHold(s, holdEvery(s))) return `If you send, keepwarm sends no pings, since ${shortLifeText(s, holdEvery(s))}.`
-  const stops = pingFloor > 0 && cold != null ? 'at the idle spending limit or when a ping fails' : 'when a ping fails'
-  return `If this send rewrites the cache, keepwarm is armed for up to ${fmtDuration(holdMs(s, now))}` + (warm == null ? '' : `, about ${fmtUsd(warm)} per ping for cache reads alone`) +
-    `; pings can stop sooner, ${stops}, and the cache may then go cold.`
+  const stops = pingFloor > 0 && cold != null ? ' (idle spending limit, repeated failures)' : ' after repeated failures'
+  return `If it rewrites the cache, keepwarm arms for up to ${fmtDuration(holdMs(s, now))}` + (warm == null ? '' : `, about ${fmtUsd(warm)} a ping in cache reads`) +
+    `. Pings can stop early${stops}; the cache may then go cold.`
 }
 
 function sendLabel(s: State): string {
@@ -1401,7 +1402,8 @@ function afterRetries(n: number): string {
 function holdMs(s: State, now: number): number {
   if (s.always) return s.alwaysMs
   // With Auto keepwarm off, only a window armed by hand holds the cache, until its own deadline.
-  return autoWarm ? AUTO_WARM_MS : Math.max(0, s.deadline - now)
+  // A paid cold write never shortens a window armed by hand that outlasts the automatic one.
+  return Math.max(autoWarm ? AUTO_WARM_MS : 0, s.deadline - now)
 }
 
 /** The "Auto keepwarm" option: whether a paid cold write arms keepwarm for three hours by itself. Set in register. */
