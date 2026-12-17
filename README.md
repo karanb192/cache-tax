@@ -13,13 +13,13 @@ Cache Tax is a Claude Code mod that refreshes your prompt cache while you step a
 
 **[Install](#install)** · [Website](https://cachetax.aidojo.si/) · [How it works](#how-it-works) · [Costs and limits](#cost-and-the-plan-limit-question) · [Commands](#commands)
 
-<img src="docs/assets/desktop-guard-test-question.png" alt="Real capture of the cache-tax self-test question in the Claude Code Desktop app: cache-tax test, as if cold, rewrite up to 0 tokens at $16/MTok, about $0.00, with Send anyway ($0.00) and Don't send" width="537">
+<img src="docs/assets/desktop-guard-test-question.png" alt="Real capture of the cache-tax self-test question in the Claude Code Desktop app: cache-tax test, as if cold, rewrite up to 113,801 tokens at $4/MTok, about $0.46, with Send anyway ($0.46) and Don't send" width="537">
 
-Cache Tax 2.6.2 in the Claude Code Desktop app, a real capture. The self-test `/cache-tax guard test` simulated a cold send; this fresh session had zero context, so every estimate reads $0.00; estimates depend on the session's context. **Something else** is Desktop's own third choice, and **Don't send** was chosen.
+Cache Tax 2.6.2 in the Claude Code Desktop app, a real capture. The self-test `/cache-tax guard test` simulated a cold send and priced it at this session's own context: 113,801 tokens on Sonnet 5.5, an estimate of $0.46. Nothing was sent or paid. **Something else** is Desktop's own third choice, and **Don't send** was chosen.
 
-<a href="docs/assets/cli-guard-test-question.png"><img src="docs/assets/cli-guard-test-question.png" alt="Real capture of the same cache-tax self-test question in the Claude Code CLI: Ask, Cache Tax, cache-tax test, as if cold, rewrite up to 0 tokens at $16/MTok, about $0.00, with Send anyway ($0.00) highlighted, Don't send and Type something else"></a>
+<a href="docs/assets/cli-guard-test-question.png"><img src="docs/assets/cli-guard-test-question.png" alt="Real capture of the same cache-tax self-test question in the Claude Code CLI: Ask, Cache Tax, cache-tax test, as if cold, rewrite up to 316,107 tokens at $16/MTok, about $5.06, with Send anyway ($5.06) highlighted, Don't send and Type something else"></a>
 
-The same self-test in the Claude Code CLI on Cache Tax 2.6.2, a real capture. The session had empty context, so the $0.00 figures are not a real cost event. Claude Code highlights the first option and adds **Type something else**; **Don't send** was chosen.
+The same self-test in the Claude Code CLI on Cache Tax 2.6.2, a real capture, priced at a 316,107-token session on Fable 5.2: an estimate of $5.06, not a paid cold write. Claude Code highlights the first option and adds **Type something else**; **Don't send** was chosen.
 
 In one real cold send on 2.1.1, a two-line recap in a 330k-token session triggered a **$6.61 estimate**. After resending, the reported cache write was **$6.28**. These are API-equivalent costs, not extra subscription charges.
 
