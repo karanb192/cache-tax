@@ -4783,6 +4783,37 @@ describe('ask before a cold send', () => {
     expect(w.entered).toEqual([])
   })
 
+  test('a /clear while the guard reads the clock after the answer to a cold send sends nothing', async ($, on) => {
+    let now = START
+    let hold: Promise<void> | null = null
+    let releaseClock = () => {}
+    let readHeld = () => {}
+    const reading = new Promise<void>(r => { readHeld = r })
+    on('clock.now', async () => {
+      const h = hold
+      hold = null
+      if (h) { readHeld(); await h }
+      return { value: now }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    const w = world(on, [])
+    on('tool.call', { tool: 'AskUserQuestion' }, ($, e) => {
+      const q = e.questions[0]!
+      // The mod's next clock read, the one after the answer, is held.
+      hold = new Promise<void>(r => { releaseClock = r })
+      return { result: { questions: e.questions, answers: { [q.question]: 'Send anyway ($4.01)' } } }
+    })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    now = START + 3 * HOUR
+    const pending = $.prompt.submit(prompt('hi'))
+    await reading
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    releaseClock()
+    expect((await pending).drop).toMatch(/conversation changed while the question was open/)
+    expect(w.entered).toEqual([])
+  })
+
   test('guard test prices the send at the model selected now', async ($, on) => {
     mock.clock(on, { now: START })
     let model = 'claude-haiku-5-5'
@@ -8610,6 +8641,24 @@ describe('when Claude Code reports nothing cached', () => {
     expect(drop).toMatch(/went cold 2h00m ago\./)
     expect(drop).toMatch(/Send it again to pay it, and keepwarm will be armed for up to 3h00m/)
     expect(drop).not.toMatch(/keepwarm stays off/)
+  })
+
+  test('a refusal counts a window armed while the question was open from the answer, not from when the question opened', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [warm, warm], big)
+    const dialog = held(on)
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    const pending = $.prompt.submit(prompt('hi'))
+    await dialog.open
+    await clock.advance(30 * MIN)
+    await $.command.run(run('keepwarm', '6h'))
+    dialog.answer(null)
+    const drop = (await pending).drop ?? ''
+    // What the question said of the cache stays as asked; what keepwarm will do is as of the answer.
+    expect(drop).toMatch(/went cold 2h00m ago\./)
+    expect(drop).toMatch(/Send it again to pay it, and keepwarm will be armed for up to 6h00m/)
   })
 })
 

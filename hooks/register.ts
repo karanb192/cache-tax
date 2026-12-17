@@ -1970,8 +1970,12 @@ export const register: Register = (on, options) => {
     const empty = nothingCached(s)
     const savedNote = usd == null || empty ? '' : ` (${fmtUsd(usd)} saved)`
     const answer = await ask($, questionLines(s, at, 'cold', askingParts).join('\n'), send)
-    // A person can take minutes to answer. If /clear or a resume moved the process to another conversation meanwhile, the
-    // answer belongs to the old one: nothing is sent, scored or stored under the new id.
+    // A person can take minutes to answer, so the refusal's promise is counted from now, not from when the question
+    // opened. Read before the conversation check, as the self-test does, so nothing waits between that check and the
+    // send; a clock that cannot be read leaves the earlier time.
+    const answeredAt = await Promise.resolve($.clock.now()).catch(() => at)
+    // If /clear or a resume moved the process to another conversation meanwhile, the answer belongs to the old one:
+    // nothing is sent, scored or stored under the new id.
     if (s.sid !== submitSid) return { drop: MOVED_TEXT }
     if (answer === send) {
       s.coldWritePending = true
@@ -1982,7 +1986,7 @@ export const register: Register = (on, options) => {
     s.ackedAt = s.lastRequestAt
     if (s.lastResponseAt) await $.store.set(ackedKey(s), s.lastResponseAt)
     const override = headless && sendHeadless && (explicitRefuse || limits) && e.origin.kind === 'sdk' ? ` Headless prompts: send is overridden by guard ${limits ? 'limits' : 'refuse'}. Use /cache-tax guard default to restore the default.` : ''
-    const reason = `cache-tax: ${told}${asking} Send it again to pay it, and ${holdNote(s, at, true, empty)}. Or /clear and start from a note.${override}`
+    const reason = `cache-tax: ${told}${asking} Send it again to pay it, and ${holdNote(s, answeredAt, true, empty)}. Or /clear and start from a note.${override}`
     if (headless) $.ui.log(reason)
     return { drop: reason }
   })
