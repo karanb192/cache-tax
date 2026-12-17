@@ -1532,7 +1532,13 @@ function card(s: State, now: number): string {
   const pings = breakEvenPings(s)
   if (pings != null && pingsHold(s)) lines.push(`Break-even: up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * s.every)} of idle at one ping per ${fmtDuration(s.every)}`)
   else if (pings != null) lines.push(`Break-even: up to ${pings} pings at the read rate cost one cold write; none go out, since ${shortLifeText(s)}`)
-  lines.push(`Guard: ${guardLine(s, now)}`)
+  // The row above quotes the price the clock is on. Where the guard decides on another (judgedUsd), the card says so,
+  // so the row and the next question do not disagree. Warn mode decides nothing.
+  const judged = judgedUsd(s)
+  const shown = coldUsd(s)
+  const unconfirmed = (s.limits || s.guard !== 'warn') && judged != null && shown != null && judged !== shown
+    ? `; this rewrite is judged at the one-hour price, ${fmtUsd(judged)}, until a turn confirms the five-minute lifetime a ping timer read` : ''
+  lines.push(`Guard: ${guardLine(s, now)}${unconfirmed}`)
   const priced = s.misses.filter(m => m.usd != null)
   const unpriced = s.misses.length - priced.length
   const paid = priced.reduce((a, m) => a + (m.usd ?? 0), 0)

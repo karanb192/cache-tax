@@ -7617,6 +7617,31 @@ describe('the cache lifetime Claude Code reports', () => {
       expect(w.forks.length).toBe(1)
     })
 
+    test('the card says which price the guard decides on while only a ping timer has read five minutes', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let current = hour(START + HOUR)
+      world(on, [warm], { ...big, steps: [usage()], promptCache: () => current })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 3'))
+      await $.turn.complete(turn())
+      expect(await card($)).toMatch(/^Guard: ask first at \$3\.00 or more, warn below \(\/cache-tax guard refuse to ask at any price\)$/m)
+      await $.command.run(run('keepwarm', '3h'))
+      await clock.advance(10 * MIN)
+      current = fiveMin(START + 15 * MIN)
+      await step($, 'long')
+      await clock.advance(51 * MIN)
+      const unconfirmed = await card($)
+      expect(unconfirmed).toMatch(/^Cold cost: \$2\.50 /m)
+      expect(unconfirmed).toMatch(/^Guard: ask first at \$3\.00 or more, warn below \(\/cache-tax guard refuse to ask at any price\); this rewrite is judged at the one-hour price, \$4\.00, until a turn confirms the five-minute lifetime a ping timer read$/m)
+      // Warn mode decides nothing, so it names no second price.
+      await $.command.run(run('cache-tax', 'guard warn'))
+      expect(await card($)).not.toMatch(/judged at the one-hour price/)
+      await $.command.run(run('cache-tax', 'guard refuse 3'))
+      // The turn's own report then names five minutes: confirmed, so one price is left.
+      await $.turn.complete(turn())
+      expect(await card($)).not.toMatch(/judged at the one-hour price/)
+    })
+
     test('a five-minute lifetime read as the timer fires does not lower the price the guard decides on', async ($, on) => {
       const clock = mock.clock(on, { now: START })
       let current = hour(START + HOUR)
