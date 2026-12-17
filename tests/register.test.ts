@@ -375,6 +375,23 @@ describe('cache indicator', () => {
     })
   }
 
+  test('a ping a timer can still send inside its second of tolerance is counted down to, and goes out', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [warm], { steps: [usage()] })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(500)
+    await $.command.run(run('keepwarm', '4m every 4m'))
+    await clock.advance(250)
+    // A request moves the next ping past the deadline, but the timer already set fires inside the tolerance.
+    for await (const c of $.turn.step({ turnId: 'next', index: 0, model: 'claude-fable-5-1', messageCount: 3 })) void c
+    const card = (await $.command.run(run('cache-tax', ''))).text ?? ''
+    expect(card).toMatch(/^Keepwarm: on, .* · ping in /m)
+    expect(card).not.toMatch(/the window ends before a ping is due/)
+    await clock.advance(4 * MIN)
+    expect(w.forks.length).toBe(1)
+  })
+
   test('the plain status countdown refreshes while idle and stops with its window', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, [])
