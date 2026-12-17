@@ -35,6 +35,8 @@ claude plugin test .
 npx -p typescript tsc -p .
 ```
 
+Give a function that takes `$` a name no other declaration in `hooks/register.ts` shares, a local variable included. Claude Code 2.1.287 to 2.1.289 refuse the whole module otherwise (`the function handed $ "ping" is declared more than once`), and the current validator does not warn.
+
 The typecheck needs the generated declarations in `.claude-plugin/types/`, which Claude Code writes when it loads the plugin from your checkout (`claude --plugin-dir .`); keep them untracked. Paste the pass count from `claude plugin test .` into the PR.
 
 The test kit can set the plugin's options for one test, so a `userConfig` option is testable end to end: `test('name', { options: { autoWarm: 'off' } }, async ($, on) => { ... })`.
