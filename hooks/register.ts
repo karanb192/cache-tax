@@ -1998,9 +1998,14 @@ export const register: Register = (on, options) => {
     if (answer !== null) return { drop: `cache-tax: not sent, nothing paid${savedNote}. Send it again to be asked again, or /clear and start from a note.` }
     // No dialog to answer (dismissed, or a run with no one to ask): refuse once, the resend pays.
     s.ackedAt = s.lastRequestAt
+    const conversation = s.sessionUsage
     if (s.lastResponseAt) await $.store.set(ackedKey(s), s.lastResponseAt)
+    // The question may have been open for minutes, so the promise below is counted from now. The refusal is already
+    // recorded above, against the request it was asked about; a clock that cannot be read leaves the earlier time.
+    const refusedAt = await Promise.resolve($.clock.now()).catch(() => at)
+    if (s.sid !== submitSid || s.sessionUsage !== conversation) return { drop: MOVED_TEXT }
     const override = headless && sendHeadless && (explicitRefuse || limits) && e.origin.kind === 'sdk' ? ` Headless prompts: send is overridden by guard ${limits ? 'limits' : 'refuse'}. Use /cache-tax guard default to restore the default.` : ''
-    const reason = `cache-tax: ${told}${asking} Send it again to pay it, and ${holdNote(s, at, true, empty)}. Or /clear and start from a note.${override}`
+    const reason = `cache-tax: ${told}${asking} Send it again to pay it, and ${holdNote(s, refusedAt, true, empty)}. Or /clear and start from a note.${override}`
     if (headless) $.ui.log(reason)
     return { drop: reason }
   })
