@@ -1159,7 +1159,7 @@ async function persist($: EngineInterface, s: State, key: string, value?: unknow
   }
 }
 
-/** Clears this session's own dead window and the bare keys a store written before 2.1.1 still holds. Other sessions' keys are never touched: a read followed by a delete cannot be made atomic against their renewal. */
+/** Clears this session's own dead window and the bare keys a store written before 2.1.1 still holds. Other sessions' keys are left alone here: a read followed by a delete cannot be made atomic against their renewal. Only `/cache-tax prune` deletes them, when a person runs it. */
 async function prune($: EngineInterface, s: State, now: number) {
   const gen = s.windowGen
   for (const key of [KEY_DEADLINE, deadlineKey(s)]) {
@@ -1169,6 +1169,52 @@ async function prune($: EngineInterface, s: State, now: number) {
     const suffix = key.slice(KEY_DEADLINE.length)
     await Promise.all([persist($, s, key), persist($, s, KEY_EVERY + suffix), suffix ? forgetWarmPing($, s, suffix.slice(1)) : undefined])
   }
+}
+
+/**
+ * `/cache-tax prune`: deletes the keys of windows that ended more than 168 hours ago, which a session that never came
+ * back leaves behind. `acked:` keys stay, since the guard never expires one. Each deadline is read right before its
+ * delete and the keys beside it go after it. Deletes go straight to the store, not through `persist`, so nothing this
+ * session writes waits on them.
+ */
+async function pruneEnded($: EngineInterface, s: State, now: number): Promise<string> {
+  let listed: Set<string>
+  try {
+    listed = new Set(await $.store.keys())
+  } catch {
+    return 'prune could not list the stored keys, so nothing was removed'
+  }
+  // This session looks after its own: the conversation it sits in, one it is ending, and any key it still has a write
+  // out for. Asked again before every delete, since a resume can move the process while the prune runs.
+  const mine = (id: string, key: string) => id === s.sid || id === s.endingSid || s.storeWrites.has(key)
+  const removed = { [KEY_DEADLINE]: 0, [KEY_EVERY]: 0, [KEY_WARM]: 0 }
+  let failed = 0
+  for (const key of listed) {
+    if (!key.startsWith(`${KEY_DEADLINE}:`)) continue
+    const id = key.slice(KEY_DEADLINE.length + 1)
+    try {
+      const deadline = await $.store.get(key)
+      // Nothing awaits between this check and the delete.
+      if (typeof deadline !== 'number' || !(deadline < now - MAX_WINDOW_MS) || mine(id, key)) continue
+      await $.store.delete(key)
+      removed[KEY_DEADLINE]++
+      for (const kind of [KEY_EVERY, KEY_WARM] as const) {
+        const beside = `${kind}:${id}`
+        if (!listed.has(beside)) continue
+        // A window written again since its deadline was deleted keeps what was written with it.
+        if (await $.store.get(key) !== undefined || mine(id, beside)) break
+        await $.store.delete(beside)
+        removed[kind]++
+      }
+    } catch {
+      failed++
+    }
+  }
+  const windows = removed[KEY_DEADLINE]
+  const left = failed ? `. The store failed on ${failed} window${failed === 1 ? '' : 's'}, so some old keys may be left` : ''
+  if (!windows) return `no keys were removed for windows that ended more than 168 hours ago${left}`
+  return `removed ${windows} window${windows === 1 ? '' : 's'} that ended more than 168 hours ago ` +
+    `(keys deleted: ${removed[KEY_DEADLINE]} deadline, ${removed[KEY_EVERY]} ping period, ${removed[KEY_WARM]} warm ping)${left}`
 }
 
 async function stop($: EngineInterface, s: State, why: string | null, forgetAlways = false) {
@@ -1702,8 +1748,8 @@ export const register: Register = (on, options) => {
     })
     await $.command.register({
       name: 'cache-tax',
-      description: 'Prompt cache state, cold price and this session\'s cold writes; guard default|warn|refuse|limits|test (cache-tax, the Mod)',
-      argumentHint: '[status | guard default | guard warn | guard refuse [dollars] | guard limits [15%] [$20] [no-fable] | guard test]',
+      description: 'Prompt cache state, cold price and this session\'s cold writes; guard default|warn|refuse|limits|test; prune old keys (cache-tax, the Mod)',
+      argumentHint: '[status | prune | guard default | guard warn | guard refuse [dollars] | guard limits [15%] [$20] [no-fable] | guard test]',
       immediate: true,
     })
     // The hook form of cache-tax ships a /cache-tax:status skill; both installed means two guards.
@@ -1831,6 +1877,10 @@ export const register: Register = (on, options) => {
     await reseat($, s)
     const words = String(e.args ?? '').trim().split(/\s+/).filter(Boolean)
     const now = await $.clock.now()
+    if (words[0] === 'prune') {
+      if (words[1]) return { text: '/cache-tax prune takes no other words; nothing was removed' }
+      return { text: await pruneEnded($, s, now) }
+    }
     if (words[0] === 'guard') {
       if (words[1] === 'default' && !words[2]) {
         s.guardGen++
