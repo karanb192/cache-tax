@@ -729,9 +729,9 @@ function guardText(s: State, now: number): string {
 }
 
 /**
- * The cold-send question as a few whole sentences, one to a line: what this send costs, why the guard asks when it says,
- * and what keepwarm does if it goes, then the question. Each sentence stands alone, so the question reads the same
- * where a host runs the lines together. The buttons carry the choice and the price, so the sentences do not repeat them.
+ * The cold-send question as a few lines of whole sentences: what this send costs, why the guard asks when it says,
+ * and what keepwarm does if it goes (two sentences on one line), then the question. Each sentence stands alone, so
+ * the question reads the same where a host runs the lines together. The buttons carry the choice and the price, so the sentences do not repeat them.
  * It opens with the mod's name: a host may draw the dialog with no header.
  */
 function questionLines(s: State, now: number, kind: 'cold' | 'test', asking: readonly string[]): string[] {
@@ -752,13 +752,14 @@ function questionLines(s: State, now: number, kind: 'cold' | 'test', asking: rea
 
 /**
  * What keepwarm does after Send anyway: armed for up to a window, never a promise that the cache stays warm through it.
- * A send that rewrites nothing opens no window, so arming is conditional on the rewrite. One failed ping is retried
- * and the window outlives stopped pings, so the sentence says pings stop, not that the window ends.
+ * A send that rewrites nothing opens no window, so arming is conditional on the rewrite. A busy or failing API
+ * (429, 5xx, no status) is retried up to MAX_RETRIES times; any other failed ping (another status, an abort, an
+ * empty reply, a thrown error) stops keepwarm at once. "errors" covers both.
  */
 function sendConsequence(s: State, now: number, cold: number | null, warm: number | null): string {
   if (!holds(s, now)) return 'If you send, keepwarm stays off (/keepwarm to arm it).'
   if (!pingsHold(s, holdEvery(s))) return `If you send, keepwarm sends no pings, since ${shortLifeText(s, holdEvery(s))}.`
-  const stops = pingFloor > 0 && cold != null ? ' (idle spending limit, repeated failures)' : ' after repeated failures'
+  const stops = pingFloor > 0 && cold != null ? ' (idle spending limit, errors)' : ' on errors'
   return `If it rewrites the cache, keepwarm arms for up to ${fmtDuration(holdMs(s, now))}` + (warm == null ? '' : `, about ${fmtUsd(warm)} a ping in cache reads`) +
     `. Pings can stop early${stops}; the cache may then go cold.`
 }
@@ -1400,10 +1401,9 @@ function afterRetries(n: number): string {
 /** The reply to an arming command; on a cold cache it says when the first ping can come. */
 /** How long keepwarm holds the cache after a paid cold write: the rolling window when always is on. */
 function holdMs(s: State, now: number): number {
-  if (s.always) return s.alwaysMs
-  // With Auto keepwarm off, only a window armed by hand holds the cache, until its own deadline.
-  // A paid cold write never shortens a window armed by hand that outlasts the automatic one.
-  return Math.max(autoWarm ? AUTO_WARM_MS : 0, s.deadline - now)
+  // With always and Auto keepwarm off, only a window armed by hand holds the cache, until its own deadline.
+  // A paid cold write never shortens a window armed by hand that outlasts the one it would arm.
+  return Math.max(s.always ? s.alwaysMs : autoWarm ? AUTO_WARM_MS : 0, s.deadline - now)
 }
 
 /** The "Auto keepwarm" option: whether a paid cold write arms keepwarm for three hours by itself. Set in register. */

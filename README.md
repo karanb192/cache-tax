@@ -188,10 +188,10 @@ New to caching? [Anthropic explains how Claude Code uses it](https://code.claude
 The question, verbatim as of this version, with **Send anyway ($4.01)** and **Don't send** beneath it:
 
     cache-tax: cold for 2h00m, so this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).
-    If it rewrites the cache, keepwarm arms for up to 3h00m, about $0.05 a ping in cache reads. Pings can stop early (idle spending limit, repeated failures); the cache may then go cold.
+    If it rewrites the cache, keepwarm arms for up to 3h00m, about $0.05 a ping in cache reads. Pings can stop early (idle spending limit, errors); the cache may then go cold.
     Send it anyway?
 
-Each sentence is a line of its own, and a host may run them together. When the guard asks for a stated reason, such as a plan limit or your ceiling, that reason is a line of its own after the first.
+The cost, what keepwarm does and the closing question are each a line of their own, and a host may run them together. When the guard asks for a stated reason, such as a plan limit or your ceiling, that reason is a line of its own after the first.
 
 When the question is dismissed or a guarded headless run cannot show it, the refusal appears instead, and the resend goes through:
 
@@ -298,7 +298,7 @@ claude plugin validate .claude-plugin/plugin.json
 claude plugin test .
 ```
 
-The [675 tests](tests/register.test.ts) use a mock clock and engine. They cover:
+The [680 tests](tests/register.test.ts) use a mock clock and engine. They cover:
 
 - **Prices option:** a row replaces a listed model's price in the card and the guard and adds an unlisted model with no missing-row notice, a model it does not name keeps its built-in row, a row stands at every prompt length, a five-minute rewrite takes 0.625 of it, the card marks a price that is yours without printing it and names your models from a list-price one, a paid cold write stays marked after a model switch, a rate that is no exact binary number still meets a floor or a ceiling set at the price on screen, a floor typed to the estimate's last digit is met with nothing rounded first, the idle budget is met at the figure on screen (five pings of $0.09 against $0.45), a rewrite whose turn ends after a later turn on another model is priced at its own model's row, a model with no row of either kind says so, a resumed session is quoted at your row, and a value that does not parse, a negative, zero, missing, extra or quoted number, a row that is no array, a value that is no object, a model named under two spellings, a line break, a tab or any other character outside plain ASCII inside a model name and one bad row beside a good one each leave every built-in price standing with one line saying why.
 

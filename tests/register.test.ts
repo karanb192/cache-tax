@@ -4547,7 +4547,7 @@ describe('ask before a cold send', () => {
     expect(r.drop).toBe(undefined)
     expect(w.entered).toEqual(['hi'])
     expect(asked.length).toBe(1)
-    expect(asked[0]!.question).toBe(`cache-tax: cold for 2h00m, so this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).\nIf it rewrites the cache, keepwarm arms for up to 3h00m, about $0.05 a ping in cache reads. Pings can stop early (idle spending limit, repeated failures); the cache may then go cold.\nSend it anyway?`)
+    expect(asked[0]!.question).toBe(`cache-tax: cold for 2h00m, so this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).\nIf it rewrites the cache, keepwarm arms for up to 3h00m, about $0.05 a ping in cache reads. Pings can stop early (idle spending limit, errors); the cache may then go cold.\nSend it anyway?`)
     expect(asked[0]!.options).toEqual(['Send anyway ($4.01)', "Don't send"])
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
     expect(w.logs.at(-1)).toMatch(/cold write of 201k tokens paid \(\$4\.01\)\. Keepwarm armed for up to 3h00m/)
@@ -4607,7 +4607,7 @@ describe('ask before a cold send', () => {
     await $.turn.complete(turn())
     await $.prompt.submit(prompt('two'))
     expect(w.entered).toEqual(['one', 'two'])
-    expect(asked.map(a => a.question)).toEqual([`cache-tax test: as if the cache were cold, this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).\nIf it rewrites the cache, keepwarm arms for up to 3h00m, about $0.05 a ping in cache reads. Pings can stop early (idle spending limit, repeated failures); the cache may then go cold.\nSend it anyway?`])
+    expect(asked.map(a => a.question)).toEqual([`cache-tax test: as if the cache were cold, this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).\nIf it rewrites the cache, keepwarm arms for up to 3h00m, about $0.05 a ping in cache reads. Pings can stop early (idle spending limit, errors); the cache may then go cold.\nSend it anyway?`])
     expect(asked[0]!.options).toEqual(['Send anyway ($4.01)', "Don't send"])
     const card = await $.command.run(run('cache-tax', 'status'))
     expect(card.text).toMatch(/Session: 0 cold writes paid/)
@@ -4625,7 +4625,7 @@ describe('ask before a cold send', () => {
     expect(refused.drop).toMatch(/keepwarm will be armed for up to 3h00m\./)
     expect(refused.drop).not.toMatch(/idle spending limit/)
     expect(asked[0]!.options).toEqual(['Send anyway', "Don't send"])
-    expect(asked[0]!.question).toMatch(/re-writes up to 200,502 tokens; the price is unavailable, so there is no estimate\.\nIf it rewrites the cache, keepwarm arms for up to 3h00m\. Pings can stop early after repeated failures; the cache may then go cold\.\nSend it anyway\?$/)
+    expect(asked[0]!.question).toMatch(/re-writes up to 200,502 tokens; the price is unavailable, so there is no estimate\.\nIf it rewrites the cache, keepwarm arms for up to 3h00m\. Pings can stop early on errors; the cache may then go cold\.\nSend it anyway\?$/)
     await $.prompt.submit(prompt('hi'))
     expect(w.entered).toEqual(['hi'])
     await $.turn.complete(turn({ usage: usage({ model: 'some-future-model', cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
@@ -4642,7 +4642,7 @@ describe('ask before a cold send', () => {
     await $.turn.complete(turn())
     await clock.advance(3 * HOUR)
     await $.prompt.submit(prompt('hi'))
-    expect(asked[0]!.question).toMatch(/\nIf it rewrites the cache, keepwarm arms for up to 3h00m, about \$0\.05 a ping in cache reads\. Pings can stop early after repeated failures; the cache may then go cold\.\n/)
+    expect(asked[0]!.question).toMatch(/\nIf it rewrites the cache, keepwarm arms for up to 3h00m, about \$0\.05 a ping in cache reads\. Pings can stop early on errors; the cache may then go cold\.\n/)
     expect(asked[0]!.question).not.toMatch(/idle spending limit/)
     expect(asked[0]!.question).not.toMatch(/idle spending limit/)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
@@ -8708,7 +8708,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     const lines = q.split('\n')
     expect(lines.length).toBe(3)
     expect(lines[0]).toMatch(/up to 200,502 tokens at \$20\/MTok, about \$4\.01 /)
-    expect(lines[1]).toMatch(/^If it rewrites the cache, keepwarm arms for up to 3h00m, about \$0\.05 a ping in cache reads\. Pings can stop early \(idle spending limit, repeated failures\); the cache may then go cold\.$/)
+    expect(lines[1]).toMatch(/^If it rewrites the cache, keepwarm arms for up to 3h00m, about \$0\.05 a ping in cache reads\. Pings can stop early \(idle spending limit, errors\); the cache may then go cold\.$/)
     expect(q).not.toMatch(/holds the cache|keeps the cache warm for/)
   })
 
@@ -8771,7 +8771,62 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/8h00m left/)
   })
 
-  test('the question says pings stop, never that the window ends: one failed ping is retried, lasting failures stop pings', async ($, on) => {
+  test('with always at 6h and 8h armed by hand, the question and the refusal quote the 8h the rewrite leaves', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [])
+    const asked = answering(on, null)
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', 'always 6h'))
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await $.command.run(run('keepwarm', '8h'))
+    const refused = await $.prompt.submit(prompt('hi'))
+    expect(asked[0]!.question).toMatch(/keepwarm arms for up to 8h00m, /)
+    expect(asked[0]!.question).not.toMatch(/6h00m/)
+    expect(refused.drop).toMatch(/keepwarm will be armed for up to 8h00m/)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/8h00m left/)
+  })
+
+  test('with always at 6h and a shorter window armed by hand, the question quotes the 6h the rewrite rolls to', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [])
+    const asked = answering(on, 'Send anyway ($4.01)')
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', 'always 6h'))
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await $.command.run(run('keepwarm', '2h'))
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    expect(asked[0]!.question).toMatch(/keepwarm arms for up to 6h00m, /)
+    await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/6h00m left/)
+  })
+
+  for (const [name, answer, said] of [
+    ['an HTTP 400', { isAnswered: false, reason: 'api-error', status: 400, error: 'invalid_request', usage: noTokens }, 'the API call failed (400)'],
+    ['an interrupted ping', { isAnswered: false, reason: 'aborted', usage: noTokens }, 'the ping was interrupted'],
+    ['an empty reply', { isAnswered: false, reason: 'empty-reply', usage: noTokens }, 'the ping returned no text'],
+  ] as const) {
+    test(`the question says errors, not repeated failures: ${name} stops pings at the first try`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, [answer as ForkAnswer])
+      const asked = answering(on, "Don't send")
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      await $.command.run(run('cache-tax', 'guard test'))
+      await $.prompt.submit(prompt('hi'))
+      expect(asked[0]!.question).toMatch(/Pings can stop early \(idle spending limit, errors\); the cache may then go cold\./)
+      expect(asked[0]!.question).not.toMatch(/repeated|retr/)
+      await $.command.run(run('keepwarm', '3h'))
+      await clock.advance(50 * MIN)
+      expect(w.forks.length).toBe(1)
+      expect(w.status.at(-1)).toBe(`keepwarm stopped: ${said}`)
+    })
+  }
+
+  test('the question says pings stop on errors: a busy API is retried, and pings stop when the retries run out', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const busy = { isAnswered: false, reason: 'api-error', status: 429, error: 'rate_limit', usage: noTokens } as ForkAnswer
     const w = world(on, [busy, busy, busy, busy])
@@ -8780,7 +8835,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     await $.turn.complete(turn())
     await $.command.run(run('cache-tax', 'guard test'))
     await $.prompt.submit(prompt('hi'))
-    expect(asked[0]!.question).toMatch(/Pings can stop early \(idle spending limit, repeated failures\); the cache may then go cold\./)
+    expect(asked[0]!.question).toMatch(/Pings can stop early \(idle spending limit, errors\); the cache may then go cold\./)
     expect(asked[0]!.question).not.toMatch(/can end it|window ends|a failed ping|will go cold|goes cold/)
     await $.command.run(run('keepwarm', '3h'))
     await clock.advance(50 * MIN)
