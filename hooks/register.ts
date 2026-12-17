@@ -180,11 +180,14 @@ export type State = {
   restoredPingAt: number
   lastModel: string | null
   /**
-   * Bumped each time anything names the model (setModel). A turn's end writes its model only if this still reads what
-   * it read as the turn ended: a later turn's end, a lookup before a send or a ping's lookup is the newer word. A
-   * request that names no model, such as a later turn that was aborted, leaves it alone.
+   * Each word on the model is numbered when its evidence is taken, and `modelLanded` is the newest one written
+   * (setModel). A turn's end takes its number as the turn ends and a ping's lookup as it begins, since both write
+   * after a wait; a lookup a decision is made on at once (a send, the self-test, seating a session) and a model an
+   * event carries are numbered as they are written. A request that names no model, such as an aborted turn, writes
+   * nothing, so it silences no one.
    */
-  modelGen: number
+  modelSeq: number
+  modelLanded: number
   ctx: number
   compacted: boolean
   prefixReady: boolean
@@ -344,9 +347,11 @@ function fmtTok(n: number): string {
   return thousands >= 1000 ? (n / 1e6).toFixed(1) + 'M' : thousands + 'k'
 }
 
-function setModel(s: State, model: string | null) {
+/** Names the model unless a newer word on it has landed (State.modelSeq). */
+function setModel(s: State, model: string | null, seq = ++s.modelSeq) {
+  if (seq < s.modelLanded) return
+  s.modelLanded = seq
   s.lastModel = model
-  s.modelGen++
 }
 
 /** Says once per model that it has no price row, so n/a on screen reads as a missing row and not as zero. */
@@ -1282,6 +1287,7 @@ async function ping($: EngineInterface, s: State) {
   s.pending = null
   if (!s.deadline) return
   const tick = s.tick
+  const modelSeq = ++s.modelSeq
   const model = await $.session.model()
   // The timer reads the engine's report again as it fires: a turn still running may have been answered since the last
   // turn ended. A read that fails leaves the ping to the last report.
@@ -1293,7 +1299,7 @@ async function ping($: EngineInterface, s: State) {
   if (s.tick !== tick) return s.pending || s.inFlight ? undefined : arm($, s)
   // Past the check above no /clear or resume came between (each cancels the timer), so the report is this conversation's.
   if (usage) keepShorterLifetime(s, usage, cacheSeq)
-  if (model) setModel(s, model)
+  if (model) setModel(s, model, modelSeq)
   // One fork at a time: the one already out re-arms when it settles. Checked after the await, and set
   // below with no await in between, so two timers can never both send.
   if (s.inFlight) return
@@ -1548,7 +1554,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelGen: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -2072,7 +2078,7 @@ export const register: Register = (on, options) => {
     const stepAt = s.planStepAt
     if (!e.agentId) s.planStepAt = 0
     const turnSeq = e.agentId ? 0 : ++s.mainSeq
-    const models = s.modelGen
+    const modelSeq = ++s.modelSeq
     // The lifetime this turn's write is priced at if a later turn's end is read first (see `overtaken` below).
     const endTtl = ttlOf(s)
     // A /keepwarm typed after this turn ended is newer than anything the turn decides: its window is not replaced.
@@ -2136,10 +2142,10 @@ export const register: Register = (on, options) => {
     }
     const u = e.usage
     if (u) {
-      // Kept for this turn's receipt: a later turn on another model can end while the usage read below is out. The
-      // model may also have been named again while this turn waited on the store, and that word is the newer one.
+      // Kept for this turn's receipt: a later turn on another model can end while the usage read below is out. A
+      // newer word on the model may also have landed while this turn waited on the store, and it is not written over.
       const turnModel = u.model || s.lastModel
-      if (u.model && s.modelGen === models) setModel(s, u.model)
+      if (u.model) setModel(s, u.model, modelSeq)
       tellUnpriced($, s)
       const prev = prevContext
       // A turn's usage is its responses summed, so a ten-step turn reports ten
