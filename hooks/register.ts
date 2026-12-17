@@ -729,39 +729,42 @@ function guardText(s: State, now: number): string {
 }
 
 /**
- * The cold-send question as a few lines of whole sentences: what this send costs, why the guard asks when it says,
- * and what keepwarm does if it goes (two sentences on one line), then the question. Each sentence stands alone, so
- * the question reads the same where a host runs the lines together. The buttons carry the choice and the price, so the sentences do not repeat them.
- * It opens with the mod's name: a host may draw the dialog with no header.
+ * The cold-send question, label-led: the state and the "Rewrite:" price on the first line, why the guard asks when it
+ * says, a "Keepwarm:" line for what happens if it goes, then the question. Every part is a whole sentence ending in a
+ * full stop, so the question reads the same where a host runs the lines together. The buttons carry the choice and
+ * the price, so the text does not repeat them. It opens with the mod's name: a host may draw the dialog with no header.
  */
 function questionLines(s: State, now: number, kind: 'cold' | 'test', asking: readonly string[]): string[] {
-  if (nothingCached(s)) {
-    return [`${kind === 'test' ? 'cache-tax test' : 'cache-tax'}: Claude Code reports nothing cached after the last request. ${emptyCostText(s)}`, ...asking,
-      'If caching is off, not sending saves nothing; keepwarm has nothing to hold unless this send writes a cache.',
-      'Send it anyway?']
-  }
+  const name = kind === 'test' ? 'cache-tax test' : 'cache-tax'
+  const tokens = s.ctx.toLocaleString('en-US')
   const usd = coldUsd(s)
+  if (nothingCached(s)) {
+    // The report does not say why nothing is cached, so both prices stand, each under its own condition.
+    const plain = plainUsd(s)
+    const priced = plain != null && usd != null
+    return [`${name}: Claude Code reports nothing cached after the last request. If caching is off: ordinary input on ${tokens} tokens` +
+      `${priced ? `, about ${fmtUsd(plain)}` : ''}, as every send pays. If this send writes a cache: ${priced ? `up to ${fmtUsd(usd)}` : 'the cache-write rate'}.`,
+      ...asking, 'Keepwarm: nothing to hold unless this send writes a cache.', 'Send anyway?']
+  }
   const warm = warmUsd(s)
   const price = priceOf(s.lastModel, s.ctx)
-  const lead = kind === 'test' ? 'cache-tax test: as if the cache were cold, this send re-writes' : `cache-tax: cold for ${fmtDuration(now - expiryOf(s))}, so this send re-writes`
-  const tokens = `up to ${s.ctx.toLocaleString('en-US')} tokens`
-  const cost = usd == null || !price ? `${lead} ${tokens}; the price is unavailable, so there is no estimate.`
-    : `${lead} ${tokens} at $${writeRate(price, ttlOf(s))}/MTok, about ${fmtUsd(usd)}` + (warm == null ? '.' : ` (warm turn: ${fmtUsd(warm)}).`)
-  return [cost, ...asking, sendConsequence(s, now, usd, warm), 'Send it anyway?']
+  const lead = kind === 'test' ? `${name}: As if cold.` : `${name}: Cold for ${fmtDuration(now - expiryOf(s))}.`
+  const cost = usd == null || !price ? `${lead} Rewrite: up to ${tokens} tokens; price unavailable, so no estimate.`
+    : `${lead} Rewrite: up to ${tokens} tokens at $${writeRate(price, ttlOf(s))}/MTok, about ${fmtUsd(usd)}` + (warm == null ? '.' : ` (warm turn: ${fmtUsd(warm)}).`)
+  return [cost, ...asking, sendConsequence(s, now, usd, warm), 'Send anyway?']
 }
 
 /**
  * What keepwarm does after Send anyway: armed for up to a window, never a promise that the cache stays warm through it.
  * A send that rewrites nothing opens no window, so arming is conditional on the rewrite. A busy or failing API
  * (429, 5xx, no status) is retried up to MAX_RETRIES times; any other failed ping (another status, an abort, an
- * empty reply, a thrown error) stops keepwarm at once. "errors" covers both.
+ * empty reply, a thrown error) stops keepwarm at once. "Errors" covers both.
  */
 function sendConsequence(s: State, now: number, cold: number | null, warm: number | null): string {
-  if (!holds(s, now)) return 'If you send, keepwarm stays off (/keepwarm to arm it).'
-  if (!pingsHold(s, holdEvery(s))) return `If you send, keepwarm sends no pings, since ${shortLifeText(s, holdEvery(s))}.`
-  const stops = pingFloor > 0 && cold != null ? ' (idle spending limit, errors)' : ' on errors'
-  return `If it rewrites the cache, keepwarm arms for up to ${fmtDuration(holdMs(s, now))}` + (warm == null ? '' : `, about ${fmtUsd(warm)} a ping in cache reads`) +
-    `. Pings can stop early${stops}; the cache may then go cold.`
+  if (!holds(s, now)) return 'Keepwarm: stays off (/keepwarm to arm it).'
+  if (!pingsHold(s, holdEvery(s))) return `Keepwarm: no pings, since ${shortLifeText(s, holdEvery(s))}.`
+  return `Keepwarm: if rewritten, up to ${fmtDuration(holdMs(s, now))}` + (warm == null ? '' : `, about ${fmtUsd(warm)}/ping in cache reads`) +
+    `. ${pingFloor > 0 && cold != null ? 'Errors or the idle spending limit' : 'Errors'} can stop pings; cache may go cold.`
 }
 
 function sendLabel(s: State): string {

@@ -187,11 +187,11 @@ New to caching? [Anthropic explains how Claude Code uses it](https://code.claude
 
 The question, verbatim as of this version, with **Send anyway ($4.01)** and **Don't send** beneath it:
 
-    cache-tax: cold for 2h00m, so this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).
-    If it rewrites the cache, keepwarm arms for up to 3h00m, about $0.05 a ping in cache reads. Pings can stop early (idle spending limit, errors); the cache may then go cold.
-    Send it anyway?
+    cache-tax: Cold for 2h00m. Rewrite: up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).
+    Keepwarm: if rewritten, up to 3h00m, about $0.05/ping in cache reads. Errors or the idle spending limit can stop pings; cache may go cold.
+    Send anyway?
 
-The cost, what keepwarm does and the closing question are each a line of their own, and a host may run them together. When the guard asks for a stated reason, such as a plan limit or your ceiling, that reason is a line of its own after the first.
+It has three lines: the state and the `Rewrite:` price, the `Keepwarm:` line with its two sentences, and the closing question. Every part ends in a full stop, so it reads the same where a host runs the lines together. When the guard asks for a stated reason, such as a plan limit or your ceiling, that reason is a line of its own after the first.
 
 When the question is dismissed or a guarded headless run cannot show it, the refusal appears instead, and the resend goes through:
 

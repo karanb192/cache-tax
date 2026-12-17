@@ -4547,7 +4547,7 @@ describe('ask before a cold send', () => {
     expect(r.drop).toBe(undefined)
     expect(w.entered).toEqual(['hi'])
     expect(asked.length).toBe(1)
-    expect(asked[0]!.question).toBe(`cache-tax: cold for 2h00m, so this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).\nIf it rewrites the cache, keepwarm arms for up to 3h00m, about $0.05 a ping in cache reads. Pings can stop early (idle spending limit, errors); the cache may then go cold.\nSend it anyway?`)
+    expect(asked[0]!.question).toBe(`cache-tax: Cold for 2h00m. Rewrite: up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).\nKeepwarm: if rewritten, up to 3h00m, about $0.05/ping in cache reads. Errors or the idle spending limit can stop pings; cache may go cold.\nSend anyway?`)
     expect(asked[0]!.options).toEqual(['Send anyway ($4.01)', "Don't send"])
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
     expect(w.logs.at(-1)).toMatch(/cold write of 201k tokens paid \(\$4\.01\)\. Keepwarm armed for up to 3h00m/)
@@ -4607,7 +4607,7 @@ describe('ask before a cold send', () => {
     await $.turn.complete(turn())
     await $.prompt.submit(prompt('two'))
     expect(w.entered).toEqual(['one', 'two'])
-    expect(asked.map(a => a.question)).toEqual([`cache-tax test: as if the cache were cold, this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).\nIf it rewrites the cache, keepwarm arms for up to 3h00m, about $0.05 a ping in cache reads. Pings can stop early (idle spending limit, errors); the cache may then go cold.\nSend it anyway?`])
+    expect(asked.map(a => a.question)).toEqual([`cache-tax test: As if cold. Rewrite: up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).\nKeepwarm: if rewritten, up to 3h00m, about $0.05/ping in cache reads. Errors or the idle spending limit can stop pings; cache may go cold.\nSend anyway?`])
     expect(asked[0]!.options).toEqual(['Send anyway ($4.01)', "Don't send"])
     const card = await $.command.run(run('cache-tax', 'status'))
     expect(card.text).toMatch(/Session: 0 cold writes paid/)
@@ -4625,7 +4625,7 @@ describe('ask before a cold send', () => {
     expect(refused.drop).toMatch(/keepwarm will be armed for up to 3h00m\./)
     expect(refused.drop).not.toMatch(/idle spending limit/)
     expect(asked[0]!.options).toEqual(['Send anyway', "Don't send"])
-    expect(asked[0]!.question).toMatch(/re-writes up to 200,502 tokens; the price is unavailable, so there is no estimate\.\nIf it rewrites the cache, keepwarm arms for up to 3h00m\. Pings can stop early on errors; the cache may then go cold\.\nSend it anyway\?$/)
+    expect(asked[0]!.question).toMatch(/Rewrite: up to 200,502 tokens; price unavailable, so no estimate\.\nKeepwarm: if rewritten, up to 3h00m\. Errors can stop pings; cache may go cold\.\nSend anyway\?$/)
     await $.prompt.submit(prompt('hi'))
     expect(w.entered).toEqual(['hi'])
     await $.turn.complete(turn({ usage: usage({ model: 'some-future-model', cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
@@ -4642,7 +4642,7 @@ describe('ask before a cold send', () => {
     await $.turn.complete(turn())
     await clock.advance(3 * HOUR)
     await $.prompt.submit(prompt('hi'))
-    expect(asked[0]!.question).toMatch(/\nIf it rewrites the cache, keepwarm arms for up to 3h00m, about \$0\.05 a ping in cache reads\. Pings can stop early on errors; the cache may then go cold\.\n/)
+    expect(asked[0]!.question).toMatch(/\nKeepwarm: if rewritten, up to 3h00m, about \$0\.05\/ping in cache reads\. Errors can stop pings; cache may go cold\.\n/)
     expect(asked[0]!.question).not.toMatch(/idle spending limit/)
     expect(asked[0]!.question).not.toMatch(/idle spending limit/)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
@@ -4874,7 +4874,7 @@ describe('the Auto keepwarm option', () => {
     await $.turn.complete(turn())
     await clock.advance(3 * HOUR)
     await $.prompt.submit(prompt('hi'))
-    expect(asked[0]!.question).toMatch(/\nIf you send, keepwarm stays off \(\/keepwarm to arm it\)\.\nSend it anyway\?$/)
+    expect(asked[0]!.question).toMatch(/\nKeepwarm: stays off \(\/keepwarm to arm it\)\.\nSend anyway\?$/)
   })
 
   test('off: a window armed by hand is promised until its deadline, and keeps pinging after a paid cold write', off, async ($, on) => {
@@ -4888,7 +4888,7 @@ describe('the Auto keepwarm option', () => {
     await clock.advance(20 * MIN)
     const forks = w.forks.length
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-    expect(asked.at(-1)?.question).toMatch(/\nIf it rewrites the cache, keepwarm arms for up to 1h10m,/)
+    expect(asked.at(-1)?.question).toMatch(/\nKeepwarm: if rewritten, up to 1h10m,/)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
     expect(w.logs.at(-1)).toMatch(/cold write of 201k tokens paid/)
     expect(w.logs.at(-1)).not.toMatch(/Keeping the cache warm/)
@@ -4926,7 +4926,7 @@ describe('always with a window of its own, beside the guard question', () => {
       // Pings hold the cache through the 24h window; it goes cold an hour after they stop.
       await clock.advance(25 * HOUR)
       await $.prompt.submit(prompt('hi'))
-      expect(asked.at(-1)?.question).toMatch(/\nIf it rewrites the cache, keepwarm arms for up to 24h00m,/)
+      expect(asked.at(-1)?.question).toMatch(/\nKeepwarm: if rewritten, up to 24h00m,/)
     })
   }
 })
@@ -8404,6 +8404,7 @@ describe('when Claude Code reports nothing cached', () => {
   const empty: PromptCacheFixture = { isWarm: false, ttl: '1h' }
   const untrue = /went cold|warm turn would have cost|saves \$|\(\$[0-9.]+ saved\)/
   const prices = 'If prompt caching is off, this send pays ordinary input on 200,000 tokens, about $2.00, as every send does; if it writes a cache, up to $4.00.'
+  const asked2 = 'If caching is off: ordinary input on 200,000 tokens, about $2.00, as every send pays. If this send writes a cache: up to $4.00.'
 
   test('the question says so, gives both prices, and promises no saving', async ($, on) => {
     const clock = mock.clock(on, { now: START })
@@ -8414,8 +8415,11 @@ describe('when Claude Code reports nothing cached', () => {
     await clock.advance(3 * MIN)
     const r = await $.prompt.submit(prompt('hi'))
     expect(asked.length).toBe(1)
-    expect(asked[0]!.question).toMatch(`cache-tax: Claude Code reports nothing cached after the last request. ${prices}\n`)
-    expect(asked[0]!.question.endsWith("If caching is off, not sending saves nothing; keepwarm has nothing to hold unless this send writes a cache.\nSend it anyway?")).toBe(true)
+    expect(asked[0]!.question).toMatch(`cache-tax: Claude Code reports nothing cached after the last request. ${asked2}\n`)
+    expect(asked[0]!.question.endsWith("\nKeepwarm: nothing to hold unless this send writes a cache.\nSend anyway?")).toBe(true)
+    // Declining does avoid this send's ordinary input: the question claims no saving and no absence of one.
+    expect(asked[0]!.question).not.toMatch(/saves nothing|nothing to save|costs the same/)
+    expect(asked[0]!.question).toMatch(/If caching is off: ordinary input on 200,000 tokens, about \$2\.00, as every send pays\. If this send writes a cache: up to \$4\.00\./)
     expect(asked[0]!.question).not.toMatch(untrue)
     // One of two prices would be paid, so the button names neither.
     expect(asked[0]!.options).toEqual(['Send anyway', "Don't send"])
@@ -8511,7 +8515,7 @@ describe('when Claude Code reports nothing cached', () => {
     await $.turn.complete(turn())
     await $.command.run(run('cache-tax', 'guard test'))
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe('cache-tax test: not sent.')
-    expect(asked[0]!.question).toBe(`cache-tax test: Claude Code reports nothing cached after the last request. ${prices}\nIf caching is off, not sending saves nothing; keepwarm has nothing to hold unless this send writes a cache.\nSend it anyway?`)
+    expect(asked[0]!.question).toBe(`cache-tax test: Claude Code reports nothing cached after the last request. ${asked2}\nKeepwarm: nothing to hold unless this send writes a cache.\nSend anyway?`)
     expect(asked[0]!.options).toEqual(['Send anyway', "Don't send"])
   })
 
@@ -8523,7 +8527,7 @@ describe('when Claude Code reports nothing cached', () => {
     await $.turn.complete(turn())
     await $.command.run(run('cache-tax', 'guard test'))
     await $.prompt.submit(prompt('hi'))
-    expect(asked[0]!.question).toMatch('this send pays ordinary input on 200,000 tokens, about $2.00, as every send does; if it writes a cache, up to $2.50.')
+    expect(asked[0]!.question).toMatch('If caching is off: ordinary input on 200,000 tokens, about $2.00, as every send pays. If this send writes a cache: up to $2.50.')
   })
 
   // The question can stay open for minutes, and a turn that ends meanwhile brings a new report.
@@ -8628,7 +8632,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     expectPlainLines(question)
     const lines = question.split('\n')
     expect(lines[0]).toMatch(/^cache-tax(?: test)?: /)
-    expect(lines.at(-1)).toBe('Send it anyway?')
+    expect(lines.at(-1)).toBe('Send anyway?')
     for (const line of lines) expect(line).toMatch(/^[A-Zc].*[.?]$/)
     // Run together by a host that turns line breaks into spaces, the sentences still stand apart.
     expect(lines.join(' ')).not.toMatch(/[.?][A-Za-z]/)
@@ -8695,7 +8699,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     expect(await at({ isFullscreen: true, columns: 40, isColorless: true })).toBe(await at({ isFullscreen: false, columns: 200 }))
   })
 
-  test('a priced cold question is three sentences: the upper bound, what sending arms, the question', async ($, on) => {
+  test('a priced cold question is three label-led lines: the state and the rewrite, keepwarm, the question', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     world(on, [])
     const asked = answering(on, "Don't send")
@@ -8707,8 +8711,9 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     expectQuestion(q)
     const lines = q.split('\n')
     expect(lines.length).toBe(3)
-    expect(lines[0]).toMatch(/up to 200,502 tokens at \$20\/MTok, about \$4\.01 /)
-    expect(lines[1]).toMatch(/^If it rewrites the cache, keepwarm arms for up to 3h00m, about \$0\.05 a ping in cache reads\. Pings can stop early \(idle spending limit, errors\); the cache may then go cold\.$/)
+    expect(lines[0]).toBe('cache-tax: Cold for 2h00m. Rewrite: up to 200,502 tokens at $20/MTok, about $4.01 (warm turn: $0.05).')
+    expect(lines[1]).toBe('Keepwarm: if rewritten, up to 3h00m, about $0.05/ping in cache reads. Errors or the idle spending limit can stop pings; cache may go cold.')
+    expect(lines.join(' ')).toMatch(/\. Rewrite: .*\. Keepwarm: .*\. Errors .*\. Send anyway\?$/)
     expect(q).not.toMatch(/holds the cache|keeps the cache warm for/)
   })
 
@@ -8734,8 +8739,8 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     await $.turn.complete(turn())
     await clock.advance(3 * HOUR)
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-    expect(asked[0]!.question).toMatch(/\nIf it rewrites the cache, keepwarm arms for up to 3h00m/)
-    expect(asked[0]!.question).not.toMatch(/If you send, keepwarm is armed/)
+    expect(asked[0]!.question).toMatch(/\nKeepwarm: if rewritten, up to 3h00m/)
+    expect(asked[0]!.question).not.toMatch(/If you send|is armed|arms for/)
     await $.turn.complete(turn())
     expect(w.entered).toEqual(['hi'])
     expect([...store.keys()].filter(k => k.startsWith('deadline:'))).toEqual([])
@@ -8752,7 +8757,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     await $.prompt.submit(prompt('hi'))
     expect(asked.length).toBe(1)
     expectQuestion(asked[0]!.question)
-    expect(asked[0]!.question).toMatch(/\nIf you send, keepwarm sends no pings, since /)
+    expect(asked[0]!.question).toMatch(/\nKeepwarm: no pings, since this cache lasts 5m, and a ping every 50m cannot hold it\.\n/)
     expect(asked[0]!.question).not.toMatch(/is armed for/)
   })
 
@@ -8765,7 +8770,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     await clock.advance(3 * HOUR)
     await $.command.run(run('keepwarm', '8h'))
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-    expect(asked[0]!.question).toMatch(/keepwarm arms for up to 8h00m, /)
+    expect(asked[0]!.question).toMatch(/Keepwarm: if rewritten, up to 8h00m, /)
     expect(asked[0]!.question).not.toMatch(/3h00m/)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
     expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/8h00m left/)
@@ -8781,7 +8786,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     await clock.advance(3 * HOUR)
     await $.command.run(run('keepwarm', '8h'))
     const refused = await $.prompt.submit(prompt('hi'))
-    expect(asked[0]!.question).toMatch(/keepwarm arms for up to 8h00m, /)
+    expect(asked[0]!.question).toMatch(/Keepwarm: if rewritten, up to 8h00m, /)
     expect(asked[0]!.question).not.toMatch(/6h00m/)
     expect(refused.drop).toMatch(/keepwarm will be armed for up to 8h00m/)
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
@@ -8799,7 +8804,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     await clock.advance(3 * HOUR)
     await $.command.run(run('keepwarm', '2h'))
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-    expect(asked[0]!.question).toMatch(/keepwarm arms for up to 6h00m, /)
+    expect(asked[0]!.question).toMatch(/Keepwarm: if rewritten, up to 6h00m, /)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
     expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/6h00m left/)
   })
@@ -8817,7 +8822,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
       await $.turn.complete(turn())
       await $.command.run(run('cache-tax', 'guard test'))
       await $.prompt.submit(prompt('hi'))
-      expect(asked[0]!.question).toMatch(/Pings can stop early \(idle spending limit, errors\); the cache may then go cold\./)
+      expect(asked[0]!.question).toMatch(/\. Errors or the idle spending limit can stop pings; cache may go cold\./)
       expect(asked[0]!.question).not.toMatch(/repeated|retr/)
       await $.command.run(run('keepwarm', '3h'))
       await clock.advance(50 * MIN)
@@ -8835,7 +8840,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     await $.turn.complete(turn())
     await $.command.run(run('cache-tax', 'guard test'))
     await $.prompt.submit(prompt('hi'))
-    expect(asked[0]!.question).toMatch(/Pings can stop early \(idle spending limit, errors\); the cache may then go cold\./)
+    expect(asked[0]!.question).toMatch(/\. Errors or the idle spending limit can stop pings; cache may go cold\./)
     expect(asked[0]!.question).not.toMatch(/can end it|window ends|a failed ping|will go cold|goes cold/)
     await $.command.run(run('keepwarm', '3h'))
     await clock.advance(50 * MIN)
@@ -8852,8 +8857,8 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     await $.turn.complete(turn())
     await clock.advance(3 * HOUR)
     await $.prompt.submit(prompt('hi'))
-    expect(asked[0]!.question.length).toBeLessThan(320)
-    expect(asked[0]!.question.split(/\s+/).length).toBeLessThan(60)
+    expect(asked[0]!.question.length).toBeLessThan(260)
+    expect(asked[0]!.question.split(/\s+/).length).toBeLessThan(45)
   })
 
   test('the guard reason is a line of its own between the cost and the consequence, and the refusal gives the same reason', async ($, on) => {
@@ -8869,7 +8874,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     expectQuestion(asked[0]!.question)
     expect(lines.length).toBe(4)
     expect(lines[1]).toBe('Asking because the rewrite reaches your $2.00 ceiling.')
-    expect(lines[2]).toMatch(/^If it rewrites the cache, /)
+    expect(lines[2]).toMatch(/^Keepwarm: if rewritten, /)
     expect(r.drop).toContain(lines[1]!)
   })
 
@@ -8883,7 +8888,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     await $.prompt.submit(prompt('hi'))
     const q = asked[0]!.question
     expectQuestion(q)
-    expect(q).toMatch(/up to 200,502 tokens; the price is unavailable, so there is no estimate\./)
+    expect(q).toMatch(/Rewrite: up to 200,502 tokens; price unavailable, so no estimate\./)
     expect(q).not.toMatch(/\$|no price row/)
     expect(asked[0]!.options).toEqual(['Send anyway', "Don't send"])
   })
@@ -8915,8 +8920,10 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     expect(asked.length).toBe(2)
     const [test, cold] = asked.map(a => a.question.split('\n'))
     expectQuestion(asked[0]!.question)
-    expect(test![0]).toMatch(/^cache-tax test: as if the cache were cold, this send re-writes /)
-    expect(test![0]!.replace(/^.*?this send re-writes /, '')).toBe(cold![0]!.replace(/^.*?this send re-writes /, ''))
+    expect(test![0]).toMatch(/^cache-tax test: As if cold\. Rewrite: /)
+    expect(cold![0]).toMatch(/^cache-tax: Cold for 2h00m\. Rewrite: /)
+    expect(test![0]!.replace(/^.*? Rewrite: /, '')).toBe(cold![0]!.replace(/^.*? Rewrite: /, ''))
+    expect(test!.slice(1)).toEqual(cold!.slice(1))
     expect(test!.at(-1)).toBe(cold!.at(-1)!)
     expect(asked[0]!.options).toEqual(asked[1]!.options)
   })
