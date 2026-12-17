@@ -1253,12 +1253,12 @@ describe('cache indicator', () => {
       await clock.advance(HOUR)
       expect((await ui.find({ type: 'Text', text: /^(warm|cold|unknown|stopped)$/ }))?.props.color).toBe('#d97757')
       expect((await ui.find({ type: 'Text', text: 'cache-tax' }))?.text).toMatch(/cold.*cold now/)
-      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/state       COLD/)
+      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/State: COLD/)
       expect(w.forks.length).toBe(1)
       expect((await ui.find({ text: /^other mod$/ }))?.text).toBe('other mod')
       await $.turn.complete(turn())
       expect((await ui.find({ type: 'Text', text: /^(warm|cold|unknown|stopped)$/ }))?.props.color).toBe('success')
-      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/state       warm/)
+      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/State: warm/)
       expect(w.status.filter(Boolean)).toEqual([])
       await $.command.run(run('keepwarm', 'off'))
       expect(await ui.find({ text: 'cache-tax' })).toBe(undefined)
@@ -1498,7 +1498,7 @@ describe('guard', () => {
     const r = await $.command.run(run('cache-tax', 'guard refuse 5'))
     expect(r.text).toMatch(/guard set to ask at \$5\.00 or more/)
     expect(store.get('guard')).toBe(5)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/guard       ask first at \$5\.00 or more/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Guard: ask first at \$5\.00 or more/)
     await $.turn.complete(turn())
     await clock.advance(3 * HOUR)
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
@@ -1588,8 +1588,8 @@ describe('guard', () => {
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(1)
     const card = await $.command.run(run('cache-tax', 'status'))
-    expect(card.text).toMatch(/session     1 cold write paid, \$4\.01/)
-    expect(card.text).toMatch(/keepwarm    on, 2h10m left/)
+    expect(card.text).toMatch(/Session: 1 cold write paid, \$4\.01/)
+    expect(card.text).toMatch(/Keepwarm: on, 2h10m left/)
   })
 
   test('context comes from the live window, not the turn\'s summed usage', async ($, on) => {
@@ -1601,7 +1601,7 @@ describe('guard', () => {
     live.tokens = 100000
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 500000, cache_creation_input_tokens: 2000 }) }))
     const card = await $.command.run(run('cache-tax', 'status'))
-    expect(card.text).toMatch(/context     100,000 tokens/)
+    expect(card.text).toMatch(/Context: 100,000 tokens/)
     expect(card.text).toMatch(/0 cold writes paid/)
     expect(w.status.at(-1)).toBe(undefined)
   })
@@ -1796,7 +1796,7 @@ describe('keepwarm', () => {
     await clock.advance(49 * MIN)
     expect(w.forks.length).toBe(1)
     const card = await $.command.run(run('cache-tax', ''))
-    expect(card.text).toMatch(/keepwarm    on, 5h10m left · ping in 50m · last ping read 200k \$0\.05 \(always\)/)
+    expect(card.text).toMatch(/Keepwarm: on, 5h10m left · ping in 50m · last ping read 200k \$0\.05 \(always\)/)
     const off = await $.command.run(run('keepwarm', 'off'))
     expect(off.text).toBe('keepwarm is off, and always is off for every session from its next turn')
     expect(store.has('always')).toBe(false)
@@ -1840,8 +1840,8 @@ describe('keepwarm', () => {
     await clock.advance(50 * MIN)
     expect(w.status.at(-1)).toBe('keepwarm 5h10m left · ping in 50m · last ping read 200k $0.05 · 201k tokens · 1h rewrite up to $0.80')
     const card = await $.command.run(run('cache-tax', ''))
-    expect(card.text).toMatch(/cold cost   \$0\.80 to re-write it \(warm turn \$0\.04\)/)
-    expect(card.text).toMatch(/break-even  up to 20 pings at the read rate cost one cold write, about 16h40m of idle at one ping per 50m/)
+    expect(card.text).toMatch(/Cold cost: \$0\.80 to re-write it \(warm turn \$0\.04\)/)
+    expect(card.text).toMatch(/Break-even: up to 20 pings at the read rate cost one cold write, about 16h40m of idle at one ping per 50m/)
   })
 
   test('a partial write, a zero read, or a full write stops the loop; a ping\'s own few tokens do not', async ($, on) => {
@@ -1888,7 +1888,7 @@ describe('keepwarm', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     const card = await $.command.run(run('cache-tax', ''))
-    expect(card.text).toMatch(/break-even  up to 80 pings at the read rate cost one cold write, about 2d 18h of idle at one ping per 50m/)
+    expect(card.text).toMatch(/Break-even: up to 80 pings at the read rate cost one cold write, about 2d 18h of idle at one ping per 50m/)
   })
 
   test('/keepwarm on a cold session schedules no fork before a turn, and does after one', async ($, on) => {
@@ -1905,7 +1905,7 @@ describe('keepwarm', () => {
     await clock.advance(60 * MIN)
     expect(w.forks.length).toBe(0)
     const card = await $.command.run(run('cache-tax', ''))
-    expect(card.text).toMatch(/keepwarm    on, paused · cold now, no pings until the next turn · window ends in 4h59m/)
+    expect(card.text).toMatch(/Keepwarm: on, paused · cold now, no pings until the next turn · window ends in 4h59m/)
     await $.turn.complete(turn())
     expect(w.status.at(-1)).toBe('keepwarm 4h59m left · ping in 50m · 201k tokens · 1h rewrite up to $4.01')
     await clock.advance(49 * MIN)
@@ -2100,8 +2100,8 @@ describe('prices', () => {
       await $.session.start(session)
       await $.turn.complete(turn({ usage: usage({ model }) }))
       const card = await $.command.run(run('cache-tax', ''))
-      expect(card.text).toMatch(`cold cost   $${cold} to re-write it (warm turn $${warmTurn})`)
-      expect(card.text).toMatch(`break-even  up to ${pings} pings`)
+      expect(card.text).toMatch(`Cold cost: $${cold} to re-write it (warm turn $${warmTurn})`)
+      expect(card.text).toMatch(`Break-even: up to ${pings} pings`)
     })
   }
 
@@ -2114,7 +2114,7 @@ describe('prices', () => {
       await $.turn.complete(turn({ usage: usage({ model }) }))
       await $.turn.complete(turn({ usage: usage({ model }) }))
       const card = await $.command.run(run('cache-tax', ''))
-      expect(card.text).toMatch('cold cost   n/a to re-write it (warm turn n/a)')
+      expect(card.text).toMatch('Cold cost: n/a to re-write it (warm turn n/a)')
       expect(card.text).not.toMatch('break-even')
       expect(w.logs).toEqual([`no price row for ${model} yet, so dollar figures show n/a. Token counts are unaffected. The Prices option in /config can add a row.`])
     })
@@ -2129,12 +2129,12 @@ describe('prices', () => {
     await clock.advance(3 * HOUR)
     await $.prompt.submit(prompt('hi'))
     await $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-3', cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     1 cold write paid, no price row$/m)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 1 cold write paid, no price row$/m)
     await $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-2' }) }))
     await clock.advance(3 * HOUR)
     await $.prompt.submit(prompt('hi'))
     await $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-2', cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     2 cold writes paid, \$3\.20 and 1 with no price row$/m)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 2 cold writes paid, \$3\.20 and 1 with no price row$/m)
   })
 
   test('Haiku 5.5 up to 100k tokens takes the short-prompt row', async ($, on) => {
@@ -2143,7 +2143,7 @@ describe('prices', () => {
     await $.session.start(session)
     await $.turn.complete(turn({ usage: usage({ model: 'claude-haiku-5-5' }) }))
     const card = await $.command.run(run('cache-tax', ''))
-    expect(card.text).toMatch('cold cost   $0.02 to re-write it (warm turn $0.00)')
+    expect(card.text).toMatch('Cold cost: $0.02 to re-write it (warm turn $0.00)')
   })
 })
 
@@ -2228,7 +2228,7 @@ describe('compaction readiness', () => {
       await $.command.run(run('keepwarm', '3h'))
       await clock.advance(10 * MIN)
       await $.session.compact({ trigger: kind === 'precompute' ? 'precompute' : 'auto', messages, agentId: kind === 'subagent' ? 'child' : undefined })
-      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/state       warm/)
+      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/State: warm/)
       await clock.advance(40 * MIN)
       expect(w.forks.length).toBe(1)
     })
@@ -2243,11 +2243,11 @@ describe('compaction readiness', () => {
       await $.command.run(run('keepwarm', '3h'))
       await $.session.compact({ trigger, messages })
       await request($)
-      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/state       warm/)
+      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/State: warm/)
       await clock.advance(50 * MIN)
       expect(w.forks.length).toBe(1)
       await $.turn.complete(turn({ usage: summary() }))
-      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
     })
   }
 
@@ -2314,7 +2314,7 @@ describe('compaction readiness', () => {
       await pending
       await clock.advance(50 * MIN)
       expect(w.forks.length).toBe(0)
-      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
     })
   }
 
@@ -2335,7 +2335,7 @@ describe('compaction readiness', () => {
     await $.turn.complete(turn())
     release()
     await pending
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/state       warm/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/State: warm/)
   })
 })
 
@@ -2676,7 +2676,7 @@ describe('guard by origin', () => {
     expect(w.entered).toEqual(['hi'])
     expect(w.logs.at(-1)).toMatch(/Sending anyway, since Headless prompts is set to send/)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     1 cold write paid/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 1 cold write paid/)
   })
 
   for (const kind of ['task-notification', 'scheduled-trigger', 'peer', 'peer-send-message', 'observer'] as const) {
@@ -2691,7 +2691,7 @@ describe('guard by origin', () => {
       expect(w.entered).toEqual(['agent finished'])
       expect(w.logs.at(-1)).toMatch(new RegExp(`Sending anyway, since this ${kind} prompt cannot be sent again`))
       await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
-      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     1 cold write paid/)
+      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 1 cold write paid/)
       await $.command.run(run('keepwarm', 'off'))
       await clock.advance(3 * HOUR)
       expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/^cache-tax: the prompt cache went cold/)
@@ -2885,7 +2885,7 @@ describe('price edge cases', () => {
     world(on, [], { live: { tokens: 200000 } })
     await $.session.start(session)
     await $.turn.complete(turn({ usage: usage({ model: 'Claude Haiku 3.5' }) }))
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch('cold cost   $0.32 to re-write it (warm turn $0.02)')
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch('Cold cost: $0.32 to re-write it (warm turn $0.02)')
   })
 
   test('without step usage, a Haiku 5.5 comeback is priced at the tier of the context it re-sent', async ($, on) => {
@@ -2897,7 +2897,7 @@ describe('price edge cases', () => {
     await clock.advance(2 * HOUR)
     // Two requests summed: the 99k comeback write under 100k, then a step that crossed it.
     await $.turn.complete(turn({ usage: usage({ model: 'claude-haiku-5-5', cache_read_input_tokens: 0, cache_creation_input_tokens: 100500 }) }))
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     1 cold write paid, \$0\.02/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 1 cold write paid, \$0\.02/)
   })
 })
 
@@ -2926,11 +2926,11 @@ describe('cold-write receipt evidence', () => {
     await $.turn.complete(turn({ usage: stepUsage }))
     await $.turn.complete(turn({ agentId: 'child', usage: stepUsage }))
     const cardText = async () => (await $.command.run(run('cache-tax', ''))).text
-    expect(await cardText()).toContain('main cache  360 tokens read, 60 written')
+    expect(await cardText()).toContain('Main cache: 360 tokens read, 60 written')
     await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
-    expect(await cardText()).toContain('main cache  360 tokens read, 60 written')
+    expect(await cardText()).toContain('Main cache: 360 tokens read, 60 written')
     await $.classic.SessionStart({ source: 'clear' })
-    expect(await cardText()).toContain('main cache  0 tokens read, 0 written')
+    expect(await cardText()).toContain('Main cache: 0 tokens read, 0 written')
   })
 
   test('clearing during the main turn usage read cannot credit the new conversation', async ($, on) => {
@@ -2946,7 +2946,7 @@ describe('cold-write receipt evidence', () => {
     await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
     release.open()
     await finishing
-    expect((await $.command.run(run('cache-tax', ''))).text).toContain('main cache  0 tokens read, 0 written')
+    expect((await $.command.run(run('cache-tax', ''))).text).toContain('Main cache: 0 tokens read, 0 written')
   })
 
   for (const action of ['turn', 'off', 'clear'] as const) {
@@ -3003,7 +3003,7 @@ describe('cold-write receipt evidence', () => {
         expect((await $.prompt.submit(prompt('continue'))).drop).toBe(undefined)
         if (perRequest) await step($, 0)
         await $.turn.complete(turn({ usage: receipt }))
-        expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+        expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
         expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
         expect(store.has('deadline:S1')).toBe(false)
         expect(w.logs).toEqual(['No cold rewrite was detected in the reported usage. No automatic warming window was opened; /keepwarm to arm one.'])
@@ -3024,7 +3024,7 @@ describe('cold-write receipt evidence', () => {
       if (perRequest) await step($, 0)
       await $.turn.complete(turn({ usage: receipt }))
       expect(w.logs.at(-1)).toMatch(/^cold write of 40k tokens paid \(\$0\.80\)/)
-      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     1 cold write paid/)
+      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 1 cold write paid/)
       expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 3h00m left/)
     })
   }
@@ -3038,7 +3038,7 @@ describe('cold-write receipt evidence', () => {
     await step($, 0)
     await $.turn.complete(turn({ usage: receipt }))
     expect(w.logs).toEqual([])
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
   })
 
   test('later cache reads cannot hide the first request rewriting the prefix', async ($, on) => {
@@ -3051,7 +3051,7 @@ describe('cold-write receipt evidence', () => {
     await step($, 1)
     await $.turn.complete(turn({ usage: usage({ cache_creation_input_tokens: 280000 }) }))
     expect(w.logs.at(-1)).toMatch(/^cold write of 200k tokens paid \(\$4\.00\)/)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     1 cold write paid/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 1 cold write paid/)
   })
 
   test('each rewrite uses its own model and prompt tier, and a warm unpriced step adds nothing', async ($, on) => {
@@ -3102,7 +3102,7 @@ describe('cold-write receipt evidence', () => {
     await pending
     await $.turn.complete(turn())
     expect(w.logs).toEqual([])
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
   })
 
   test('clear during the context read drops the old completion and its automatic window', async ($, on) => {
@@ -3126,9 +3126,9 @@ describe('cold-write receipt evidence', () => {
     release()
     await pending
     expect(w.logs).toEqual([])
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
     expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/context     0 tokens/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Context: 0 tokens/)
   })
 
   for (const mode of ['manual', 'always', 'disabled', 'stopped'] as const) {
@@ -3149,7 +3149,7 @@ describe('cold-write receipt evidence', () => {
           : mode === 'stopped' ? 'Keepwarm remains stopped: the engine did not send the ping, either the snapshot was cold or the API call failed. No automatic warming window was opened.'
             : 'Auto keepwarm is off; keepwarm stays off.'
       expect(w.logs.at(-1)).toBe(`No cold rewrite was detected in the reported usage. ${outcome}`)
-      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
       expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(mode === 'disabled' ? /^keepwarm is off$/ : mode === 'stopped' ? /^keepwarm stopped:/ : mode === 'always' ? /^keepwarm 2h00m left/ : /^keepwarm 1h30m left/)
     })
   }
@@ -3185,7 +3185,7 @@ describe('cold-write receipt evidence', () => {
       await pending
       if (!seatBeforeRelease) await $.classic.SessionStart({ source: 'clear', session_id: sid })
       expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
-      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+      expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
       expect(store.has('deadline:S1')).toBe(false)
       expect(store.has('deadline:S2')).toBe(false)
       expect(w.logs).toEqual([])
@@ -3227,7 +3227,7 @@ describe('cold-write receipt evidence', () => {
         await Promise.all([end, pending])
         if (!seatBeforeRelease) await $.classic.SessionStart({ source: 'clear', session_id: sid })
         expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
-        expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+        expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
         expect(deadlineWrites.filter(key => key !== 'deadline:S1')).toEqual([])
         expect(store.has('deadline:')).toBe(false)
         expect(store.has('deadline:S2')).toBe(false)
@@ -3292,7 +3292,7 @@ describe('per-request pricing and window extension', () => {
     await clock.advance(2 * HOUR)
     await step($, 0)
     await $.turn.complete(turn({ usage: haiku(0, 101000) }))
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     1 cold write paid, \$0\.10/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 1 cold write paid, \$0\.10/)
   })
 
   test('a long warm turn whose requests together write half the context is no cold write', async ($, on) => {
@@ -3306,7 +3306,7 @@ describe('per-request pricing and window extension', () => {
     // Thirty requests that each read the 200k context and write 5k of new tool output sum to 150k, three quarters of it.
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 30 * 200000, cache_creation_input_tokens: 150000 }) }))
     expect(w.logs).toEqual([])
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
   })
 
   test('a Haiku 5.5 comeback does not count later new content at the long tier as a rewrite', async ($, on) => {
@@ -3320,7 +3320,7 @@ describe('per-request pricing and window extension', () => {
     await step($, 1)
     // The 99k rewrite costs $0.0198. The later 60k is new content beside a full cache hit.
     await $.turn.complete(turn({ usage: haiku(99000, 159000) }))
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     1 cold write paid, \$0\.02/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 1 cold write paid, \$0\.02/)
   })
 
   test('a ping out when /keepwarm extends the window still counts', async ($, on) => {
@@ -4014,8 +4014,8 @@ describe('a managed plugin above the user tier', () => {
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(0)
     const card = (await $.command.run(run('cache-tax', ''))).text
-    expect(card).toMatch(/state       no request yet this session/)
-    expect(card).toMatch(/session     0 cold writes paid/)
+    expect(card).toMatch(/State: no request yet this session/)
+    expect(card).toMatch(/Session: 0 cold writes paid/)
     await $.command.run(run('keepwarm', '2h'))
     expect(store.get('deadline:S2')).toBe(START + 4 * HOUR + 50 * MIN)
     expect(store.has('deadline:S1')).toBe(false)
@@ -4076,7 +4076,7 @@ describe('a managed plugin above the user tier', () => {
     await $.session.start(session)
     await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true })
     expect(w.logs).toEqual([])
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/state       unknown, resumed without the time of its last response/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/State: unknown, resumed without the time of its last response/)
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
     expect(w.entered).toEqual(['hi'])
     expect(w.logs).toEqual(['resumed with up to 200,000 tokens of context and no time of its last response, so the cache may be cold. If it is, this message re-writes them at $20/MTok = $4.00.'])
@@ -4094,7 +4094,7 @@ describe('a managed plugin above the user tier', () => {
     await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 1800, context_tokens: 200000 })
     await $.prompt.submit(prompt('hi'))
     expect(w.logs).toEqual([])
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/state       no request yet this session/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/State: no request yet this session/)
   })
 
   test('a resumed transcript too young to be cold is warned about once it is old enough', { plugins: [managed] }, async ($, on) => {
@@ -4102,9 +4102,9 @@ describe('a managed plugin above the user tier', () => {
     const w = world(on, [], { live: { tokens: 200000 } })
     await $.session.start(session)
     await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 1800, context_tokens: 200000 })
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/state       resumed without the time of its last response, warm for up to 30m more/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/State: resumed without the time of its last response, warm for up to 30m more/)
     await clock.advance(HOUR)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/state       unknown, resumed without the time of its last response/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/State: unknown, resumed without the time of its last response/)
     await $.prompt.submit(prompt('hi'))
     expect(w.logs.length).toBe(1)
     expect(w.logs[0]).toMatch(/^resumed with up to 200,000 tokens/)
@@ -4141,8 +4141,8 @@ describe('a managed plugin above the user tier', () => {
     expect(w.logs).toEqual([])
     expect(w.status.at(-1)).toBe('keepwarm 3h00m left · waiting for the first turn · 80k tokens · 1h rewrite up to $1.60')
     const card = (await $.command.run(run('cache-tax', ''))).text
-    expect(card).toMatch(/context     80,000 tokens/)
-    expect(card).toMatch(/session     0 cold writes paid/)
+    expect(card).toMatch(/Context: 80,000 tokens/)
+    expect(card).toMatch(/Session: 0 cold writes paid/)
   })
 
   test('a restored window arms at session.start without the classic event', { plugins: [managed] }, async ($, on) => {
@@ -4178,11 +4178,11 @@ describe('a managed plugin above the user tier', () => {
     await $.turn.complete(turn())
     await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
     await step($, 'after', 0, 3)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/state       reset by compaction/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/State: reset by compaction/)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 150000 }) }))
     expect(w.logs).toEqual([])
     expect(w.status.at(-1)).toBe(undefined)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
   })
 
   test('a summary written after a warm request in the same turn is no cold write', { plugins: [managed] }, async ($, on) => {
@@ -4197,7 +4197,7 @@ describe('a managed plugin above the user tier', () => {
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 200000, cache_creation_input_tokens: 150500 }) }))
     expect(w.logs).toEqual([])
     expect(w.status.at(-1)).toBe(undefined)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
   })
 
   test('a rewind of a few messages is not a compaction', async ($, on) => {
@@ -4207,7 +4207,7 @@ describe('a managed plugin above the user tier', () => {
     await step($, 'first', 0, 40)
     await $.turn.complete(turn())
     await step($, 'rewound', 0, 38)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/state       warm/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/State: warm/)
   })
 
   test('a cold write and a compaction in the same turn still score the write', async ($, on) => {
@@ -4389,7 +4389,7 @@ describe('a managed plugin above the user tier', () => {
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 150000 }) }))
     expect(w.logs).toEqual(['No cold rewrite was detected in the reported usage. No automatic warming window was opened; /keepwarm to arm one.'])
     expect(w.status.at(-1)).toBe(undefined)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
   })
 
   test('a second compaction in one turn does not turn the first summary into a cold write', { plugins: [managed] }, async ($, on) => {
@@ -4406,7 +4406,7 @@ describe('a managed plugin above the user tier', () => {
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 200000, cache_creation_input_tokens: 241000 }) }))
     expect(w.logs).toEqual([])
     expect(w.status.at(-1)).toBe(undefined)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/session     0 cold writes paid/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Session: 0 cold writes paid/)
   })
 })
 
@@ -4431,7 +4431,7 @@ describe('always with a window of its own', () => {
     world(on, [], { store })
     await $.session.start(session)
     expect(store.get('deadline:S1')).toBe(START + 24 * HOUR)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/keepwarm    on, 24h00m left .*\(always\)/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Keepwarm: on, 24h00m left .*\(always\)/)
   })
 
   test('each turn rolls the window to at least the stored length', async ($, on) => {
@@ -4547,7 +4547,7 @@ describe('ask before a cold send', () => {
     expect(r.drop).toBe(undefined)
     expect(w.entered).toEqual(['hi'])
     expect(asked.length).toBe(1)
-    expect(asked[0]!.question).toBe(`cache-tax: the prompt cache went cold 2h00m ago. Sending this re-writes up to 200,502 tokens at $20/MTok = $4.01 (a warm turn would have cost $0.05). Don't send saves $4.01; after Send anyway, keepwarm is armed for up to 3h00m. The cache read alone is about $0.05 per ping. Pings may stop sooner at the idle spending limit, leaving the cache to go cold. Send it anyway?`)
+    expect(asked[0]!.question).toBe(`cache-tax: the cache went cold 2h00m ago, so this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (a warm turn would have cost $0.05).\nIf this send rewrites the cache, keepwarm is armed for up to 3h00m, about $0.05 per ping for cache reads alone; pings can stop sooner, at the idle spending limit or when a ping fails, and the cache may then go cold.\nSend it anyway?`)
     expect(asked[0]!.options).toEqual(['Send anyway ($4.01)', "Don't send"])
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
     expect(w.logs.at(-1)).toMatch(/cold write of 201k tokens paid \(\$4\.01\)\. Keepwarm armed for up to 3h00m/)
@@ -4607,10 +4607,10 @@ describe('ask before a cold send', () => {
     await $.turn.complete(turn())
     await $.prompt.submit(prompt('two'))
     expect(w.entered).toEqual(['one', 'two'])
-    expect(asked.map(a => a.question)).toEqual([`cache-tax test, as if the cache were cold: Sending this re-writes up to 200,502 tokens at $20/MTok = $4.01 (a warm turn would have cost $0.05). Don't send saves $4.01; after Send anyway, keepwarm is armed for up to 3h00m. The cache read alone is about $0.05 per ping. Pings may stop sooner at the idle spending limit, leaving the cache to go cold. Send it anyway?`])
+    expect(asked.map(a => a.question)).toEqual([`cache-tax test: as if the cache were cold, this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (a warm turn would have cost $0.05).\nIf this send rewrites the cache, keepwarm is armed for up to 3h00m, about $0.05 per ping for cache reads alone; pings can stop sooner, at the idle spending limit or when a ping fails, and the cache may then go cold.\nSend it anyway?`])
     expect(asked[0]!.options).toEqual(['Send anyway ($4.01)', "Don't send"])
     const card = await $.command.run(run('cache-tax', 'status'))
-    expect(card.text).toMatch(/session     0 cold writes paid/)
+    expect(card.text).toMatch(/Session: 0 cold writes paid/)
   })
 
   test('an unpriced model has no savings figure or idle spending limit in its messages', async ($, on) => {
@@ -4625,7 +4625,7 @@ describe('ask before a cold send', () => {
     expect(refused.drop).toMatch(/keepwarm will be armed for up to 3h00m\./)
     expect(refused.drop).not.toMatch(/idle spending limit/)
     expect(asked[0]!.options).toEqual(['Send anyway', "Don't send"])
-    expect(asked[0]!.question).toMatch(/at the cache-write rate = n\/a\. Don't send pays nothing; after Send anyway, keepwarm is armed for up to 3h00m\. Send it anyway\?$/)
+    expect(asked[0]!.question).toMatch(/re-writes up to 200,502 tokens; the price is unavailable, so there is no estimate\.\nIf this send rewrites the cache, keepwarm is armed for up to 3h00m; pings can stop sooner, when a ping fails, and the cache may then go cold\.\nSend it anyway\?$/)
     await $.prompt.submit(prompt('hi'))
     expect(w.entered).toEqual(['hi'])
     await $.turn.complete(turn({ usage: usage({ model: 'some-future-model', cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
@@ -4642,7 +4642,8 @@ describe('ask before a cold send', () => {
     await $.turn.complete(turn())
     await clock.advance(3 * HOUR)
     await $.prompt.submit(prompt('hi'))
-    expect(asked[0]!.question).toMatch(/keepwarm holds the cache for 3h00m at about \$0\.05 a ping, so the next break does not cost \$4\.01 again\./)
+    expect(asked[0]!.question).toMatch(/\nIf this send rewrites the cache, keepwarm is armed for up to 3h00m, about \$0\.05 per ping for cache reads alone; pings can stop sooner, when a ping fails, and the cache may then go cold\.\n/)
+    expect(asked[0]!.question).not.toMatch(/idle spending limit/)
     expect(asked[0]!.question).not.toMatch(/idle spending limit/)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
     expect(w.logs.at(-1)).toBe('cold write of 201k tokens paid ($4.01). Keeping the cache warm for 3h00m so it is not paid again today; /keepwarm off to stop.')
@@ -4862,7 +4863,7 @@ describe('the Auto keepwarm option', () => {
     expect(w.logs.at(-1)).not.toMatch(/Keeping the cache warm/)
     await clock.advance(2 * HOUR)
     expect(w.forks.length).toBe(0)
-    expect((await $.command.run(run('cache-tax', 'status'))).text).toMatch(/session     1 cold write paid, \$4\.01/)
+    expect((await $.command.run(run('cache-tax', 'status'))).text).toMatch(/Session: 1 cold write paid, \$4\.01/)
   })
 
   test('off: the question says keepwarm stays off after Send anyway', off, async ($, on) => {
@@ -4873,7 +4874,7 @@ describe('the Auto keepwarm option', () => {
     await $.turn.complete(turn())
     await clock.advance(3 * HOUR)
     await $.prompt.submit(prompt('hi'))
-    expect(asked[0]!.question).toMatch(/Don't send saves \$4\.01; after Send anyway, keepwarm stays off \(\/keepwarm to arm it\)\. Send it anyway\?$/)
+    expect(asked[0]!.question).toMatch(/\nIf you send, keepwarm stays off \(\/keepwarm to arm it\)\.\nSend it anyway\?$/)
   })
 
   test('off: a window armed by hand is promised until its deadline, and keeps pinging after a paid cold write', off, async ($, on) => {
@@ -4887,7 +4888,7 @@ describe('the Auto keepwarm option', () => {
     await clock.advance(20 * MIN)
     const forks = w.forks.length
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-    expect(asked.at(-1)?.question).toMatch(/after Send anyway, keepwarm is armed for up to 1h10m/)
+    expect(asked.at(-1)?.question).toMatch(/\nIf this send rewrites the cache, keepwarm is armed for up to 1h10m,/)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200502 }) }))
     expect(w.logs.at(-1)).toMatch(/cold write of 201k tokens paid/)
     expect(w.logs.at(-1)).not.toMatch(/Keeping the cache warm/)
@@ -4925,7 +4926,7 @@ describe('always with a window of its own, beside the guard question', () => {
       // Pings hold the cache through the 24h window; it goes cold an hour after they stop.
       await clock.advance(25 * HOUR)
       await $.prompt.submit(prompt('hi'))
-      expect(asked.at(-1)?.question).toMatch(/after Send anyway, keepwarm is armed for up to 24h00m/)
+      expect(asked.at(-1)?.question).toMatch(/\nIf this send rewrites the cache, keepwarm is armed for up to 24h00m,/)
     })
   }
 })
@@ -5545,7 +5546,7 @@ describe('guard limits', () => {
     expect(store.get('guard')).toEqual({ mode: 'limits', reservePercent: 15, ceilingUsd: 20, fableAndMythos: true })
     expect((await $.command.run(run('cache-tax', 'guard limits no-fable $30'))).text).toMatch(/Fable and Mythos models always ask\. Each guard limits command sets all three, so name the ones you want to keep$/)
     expect(store.get('guard')).toEqual({ mode: 'limits', reservePercent: 15, ceilingUsd: 30, fableAndMythos: false })
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/guard       limits: ask when a plan window has 15% or less left or the rewrite is \$30\.00 or more, and on Fable and Mythos models; /)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Guard: limits: ask when a plan window has 15% or less left or the rewrite is \$30\.00 or more, and on Fable and Mythos models; /)
     expect(JSON.parse((await $.command.run(peekCmd)).text ?? '{}')).toMatchObject({ guardLimits: { reservePercent: 15, ceilingUsd: 30, fableAndMythos: false } })
     await $.command.run(run('cache-tax', 'guard limits 40% $1'))
     expect(store.get('guard')).toEqual({ mode: 'limits', reservePercent: 40, ceilingUsd: 1, fableAndMythos: true })
@@ -5553,9 +5554,9 @@ describe('guard limits', () => {
     expect(store.get('guard')).toEqual({ mode: 'limits', reservePercent: 15, ceilingUsd: 20, fableAndMythos: false })
     await $.command.run(run('cache-tax', 'guard limits 20% $30 fable'))
     expect(store.get('guard')).toEqual({ mode: 'limits', reservePercent: 20, ceilingUsd: 30, fableAndMythos: true })
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/guard       limits: ask when a plan window has 20% or less left or the rewrite is \$30\.00 or more; no plan-limit reading yet, so the ceiling alone decides/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Guard: limits: ask when a plan window has 20% or less left or the rewrite is \$30\.00 or more; no plan-limit reading yet, so the ceiling alone decides/)
     await $.turn.complete(opusTurn())
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/guard       limits: .*; weekly 16% used, resets in 4d 0h/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Guard: limits: .*; weekly 16% used, resets in 4d 0h/)
     const status = JSON.parse((await $.command.run(peekCmd)).text ?? '{}')
     expect(status).toMatchObject({ guard: 'refuse', guardFloorUsd: null, guardLimits: { reservePercent: 20, ceilingUsd: 30, fableAndMythos: true } })
     await $.command.run(run('cache-tax', 'guard warn'))
@@ -5796,7 +5797,7 @@ describe('guard limits', () => {
     await $.session.end({ sessionId: 'S1', reason: 'clear' } as never)
     sid = 'S2'
     await $.session.start(session)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/guard       limits: .*; weekly 10% used, /)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Guard: limits: .*; weekly 10% used, /)
     await $.turn.complete(opusTurn())
     await clock.advance(70 * MIN)
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
@@ -6226,7 +6227,7 @@ describe('guard limits', () => {
     await clock.advance(70 * MIN)
     limits = [weekly(95)]
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/not sent, nothing paid/)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/guard       limits: .*; weekly 95% used, /)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Guard: limits: .*; weekly 95% used, /)
     down = true
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/not sent, nothing paid/)
     expect(asked.map(a => a.question)).toEqual([expect.stringMatching(/the weekly limit is 95% used\./), expect.stringMatching(/the weekly limit is 95% used\./)])
@@ -6506,7 +6507,7 @@ describe('guard limits', () => {
     limits = [weekly(20, 80 * MIN)]
     await $.turn.complete(opusTurn())
     await clock.advance(90 * MIN)
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/guard       limits: .*; weekly 20% used, reset since; an earlier weekly reading of 95% still counts until its window resets/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Guard: limits: .*; weekly 20% used, reset since; an earlier weekly reading of 95% still counts until its window resets/)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Asking because the latest weekly reading, 20% used, was for a window that has since reset, but an earlier weekly reading of 95% still counts until its window resets\./)
     expect(w.entered).toEqual([])
   })
@@ -6568,7 +6569,7 @@ describe('one guard setting for every pane', () => {
     await $.session.start(session)
     await $.turn.complete(opusTurn())
     store.set('guard', { mode: 'limits', reservePercent: 15, ceilingUsd: 20 })
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/guard       limits: ask when a plan window has 15% or less left/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Guard: limits: ask when a plan window has 15% or less left/)
     await clock.advance(70 * MIN)
     expect((await $.prompt.submit(prompt('a'))).drop).toBe(undefined)
     expect(w.logs.at(-1)).toMatch(/Sending anyway, since your plan limits have room/)
@@ -6577,7 +6578,7 @@ describe('one guard setting for every pane', () => {
     await clock.advance(70 * MIN)
     expect((await $.prompt.submit(prompt('b'))).drop).toMatch(/^cache-tax:/)
     store.delete('guard')
-    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/guard       ask first \(/)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/Guard: ask first \(/)
     expect(w.entered).toEqual(['a'])
   })
 
@@ -6789,8 +6790,8 @@ describe('the cache lifetime Claude Code reports', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     await clock.advance(2 * MIN)
-    expect(await card($)).toMatch(/^state       warm, 3m left \(5m cache\)$/m)
-    expect(await card($)).toMatch(/^cold cost   \$2\.50 to re-write it/m)
+    expect(await card($)).toMatch(/^State: warm, 3m left \(5m cache\)$/m)
+    expect(await card($)).toMatch(/^Cold cost: \$2\.50 to re-write it/m)
     await clock.advance(4 * MIN)
     const blocked = await $.prompt.submit(prompt('hi'))
     expect(blocked.drop).toMatch(/went cold 1m ago\. Sending this re-writes up to 200,000 tokens at \$12\.5\/MTok = \$2\.50/)
@@ -6835,7 +6836,7 @@ describe('the cache lifetime Claude Code reports', () => {
     expect(store.get('warm:S1')).toEqual({ at: START + 4 * MIN, responseAt: START, model: 'claude-fable-5-1', build: '1.2.3@test-build', ttlMs: 5 * MIN })
     // Minute six is past the expiry the turn's report named and inside the five minutes the ping bought.
     await clock.advance(2 * MIN)
-    expect(await card($)).toMatch(/^state       warm, 3m left \(5m cache\)$/m)
+    expect(await card($)).toMatch(/^State: warm, 3m left \(5m cache\)$/m)
     await clock.advance(2 * MIN)
     expect(w.forks.length).toBe(2)
   })
@@ -6847,7 +6848,7 @@ describe('the cache lifetime Claude Code reports', () => {
     await $.turn.complete(turn())
     expect((await $.command.run(run('keepwarm', ''))).text).toBe('keepwarm on for 6h00m, but no ping will go out: this cache lasts 5m, and a ping every 50m cannot hold it. A period under 5m does, such as /keepwarm 30m every 4m')
     expect(w.status.at(-1)).toBe('keepwarm 6h00m left · no pings: this cache lasts 5m, and a ping every 50m cannot hold it · 200k tokens · 5m rewrite up to $2.50')
-    expect(await card($)).toMatch(/^break-even  up to 50 pings at the read rate cost one cold write; none go out, since this cache lasts 5m, and a ping every 50m cannot hold it$/m)
+    expect(await card($)).toMatch(/^Break-even: up to 50 pings at the read rate cost one cold write; none go out, since this cache lasts 5m, and a ping every 50m cannot hold it$/m)
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(0)
     expect(w.status.at(-1)).toMatch(/^keepwarm 5h10m left · no pings: this cache lasts 5m, and a ping every 50m cannot hold it/)
@@ -6906,11 +6907,11 @@ describe('the cache lifetime Claude Code reports', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     await clock.advance(6 * MIN)
-    expect(await card($)).toMatch(/^state       COLD/m)
+    expect(await card($)).toMatch(/^State: COLD/m)
     current = hour(START + 6 * MIN + HOUR)
     await $.turn.complete(turn())
     await clock.advance(10 * MIN)
-    expect(await card($)).toMatch(/^state       warm, 50m left \(1h cache\)$/m)
+    expect(await card($)).toMatch(/^State: warm, 50m left \(1h cache\)$/m)
   })
 
   test('a turn that reports five minutes after one that reported the hour is cold five minutes on', async ($, on) => {
@@ -6964,9 +6965,9 @@ describe('the cache lifetime Claude Code reports', () => {
       await $.session.start(session)
       await $.turn.complete(turn())
       await clock.advance(10 * MIN)
-      expect(await card($)).toMatch(/^state       warm, 50m left$/m)
+      expect(await card($)).toMatch(/^State: warm, 50m left$/m)
       await clock.advance(50 * MIN)
-      expect(await card($)).toMatch(/^state       COLD/m)
+      expect(await card($)).toMatch(/^State: COLD/m)
     })
   }
 
@@ -6981,9 +6982,9 @@ describe('the cache lifetime Claude Code reports', () => {
     await $.turn.complete(turn())
     // Five minutes from this turn's request, since its own report named no usable expiry.
     await clock.advance(4 * MIN)
-    expect(await card($)).toMatch(/^state       warm, 1m left \(5m cache\)$/m)
+    expect(await card($)).toMatch(/^State: warm, 1m left \(5m cache\)$/m)
     await clock.advance(MIN)
-    expect(await card($)).toMatch(/^state       COLD/m)
+    expect(await card($)).toMatch(/^State: COLD/m)
   })
 
   test('a report that says nothing is cached is cold from that request: the guard asks and no ping goes out', async ($, on) => {
@@ -6993,7 +6994,7 @@ describe('the cache lifetime Claude Code reports', () => {
     await $.turn.complete(turn())
     await $.command.run(run('keepwarm', '1h every 4m'))
     await clock.advance(MIN)
-    expect(await card($)).toMatch(/^state       nothing cached, as Claude Code reports for the last request, 1m ago$/m)
+    expect(await card($)).toMatch(/^State: nothing cached, as Claude Code reports for the last request, 1m ago$/m)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/^cache-tax: Claude Code reports nothing cached after the last request\./)
     await clock.advance(4 * MIN)
     expect(w.forks.length).toBe(0)
@@ -7027,7 +7028,7 @@ describe('the cache lifetime Claude Code reports', () => {
     await older
     live.tokens = 200000
     await clock.advance(6 * MIN)
-    expect(await card($)).toMatch(/^context     200,000 tokens$/m)
+    expect(await card($)).toMatch(/^Context: 200,000 tokens$/m)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1m ago/)
     expect(w.entered).toEqual([])
   })
@@ -7055,7 +7056,7 @@ describe('the cache lifetime Claude Code reports', () => {
     await starting
     live.tokens = 200000
     await clock.advance(6 * MIN)
-    expect(await card($)).toMatch(/^context     200,000 tokens$/m)
+    expect(await card($)).toMatch(/^Context: 200,000 tokens$/m)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1m ago/)
     expect(w.entered).toEqual([])
   })
@@ -7074,7 +7075,7 @@ describe('the cache lifetime Claude Code reports', () => {
     } })
     await $.session.start(session)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 60000 }) }))
-    expect(await card($)).toMatch(/^context     60,502 tokens$/m)
+    expect(await card($)).toMatch(/^Context: 60,502 tokens$/m)
     await clock.advance(70 * MIN)
     hold = true
     // A turn longer than the gap since the last request leaves the cache clock where it was, so the send below is cold.
@@ -7083,7 +7084,7 @@ describe('the cache lifetime Claude Code reports', () => {
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/^cache-tax:/)
     release()
     await pending
-    expect(await card($)).toMatch(/^context     200,002 tokens$/m)
+    expect(await card($)).toMatch(/^Context: 200,002 tokens$/m)
     expect(w.entered).toEqual([])
   })
 
@@ -7119,7 +7120,7 @@ describe('the cache lifetime Claude Code reports', () => {
       await $.turn.complete(turn())
       release()
       await rewriting
-      expect(await card($)).toMatch(/^session     1 cold write paid, \$2\.50$/m)
+      expect(await card($)).toMatch(/^Session: 1 cold write paid, \$2\.50$/m)
       expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
     })
   }
@@ -7152,11 +7153,11 @@ describe('the cache lifetime Claude Code reports', () => {
     await $.prompt.submit(prompt('hi'))
     await $.prompt.submit(prompt('hi'))
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
-    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00$/m)
+    expect(await card($)).toMatch(/^Session: 1 cold write paid, \$4\.00$/m)
     const said = w.logs.length
     // The cold send is spent by its own turn: the warm turn after it is neither scored nor reported as a cold send that found the cache.
     await $.turn.complete(turn())
-    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00$/m)
+    expect(await card($)).toMatch(/^Session: 1 cold write paid, \$4\.00$/m)
     expect(w.logs.slice(said).filter(line => /cold rewrite|cold write/.test(line))).toEqual([])
   })
 
@@ -7198,7 +7199,7 @@ describe('the cache lifetime Claude Code reports', () => {
     // The next conversation's engine reports nothing, so it runs on the one-hour clock, not on S1's five minutes.
     await $.turn.complete(turn())
     await clock.advance(10 * MIN)
-    expect(await card($)).toMatch(/^state       warm, 50m left$/m)
+    expect(await card($)).toMatch(/^State: warm, 50m left$/m)
   })
 
   test('a cold send is judged on what the last turn reported, not on a report read at the send', async ($, on) => {
@@ -7234,8 +7235,8 @@ describe('the cache lifetime Claude Code reports', () => {
       await $.classic.SessionStart(resumed(20, false, 2.5))
       await clock.advance(10 * MIN)
       expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-      expect(await card($)).toMatch(/^state       warm, 50m left$/m)
-      expect(await card($)).toMatch(/^cold cost   \$4\.00 to re-write it/m)
+      expect(await card($)).toMatch(/^State: warm, 50m left$/m)
+      expect(await card($)).toMatch(/^Cold cost: \$4\.00 to re-write it/m)
       expect(w.entered).toEqual(['hi'])
     })
 
@@ -7246,7 +7247,7 @@ describe('the cache lifetime Claude Code reports', () => {
       await $.classic.SessionStart(resumed(20, false, 4))
       await clock.advance(10 * MIN)
       expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-      expect(await card($)).toMatch(/^state       warm, 50m left$/m)
+      expect(await card($)).toMatch(/^State: warm, 50m left$/m)
       expect(w.entered).toEqual(['hi'])
     })
 
@@ -7257,7 +7258,7 @@ describe('the cache lifetime Claude Code reports', () => {
       // A managed price can put the estimate at the five-minute share of the list price.
       await $.classic.SessionStart(resumed(360, false, 2.5))
       expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-      expect(await card($)).toMatch(/^state       warm, 54m left$/m)
+      expect(await card($)).toMatch(/^State: warm, 54m left$/m)
       await clock.advance(53 * MIN)
       expect((await $.prompt.submit(prompt('still'))).drop).toBe(undefined)
       expect(w.entered).toEqual(['hi', 'still'])
@@ -7283,9 +7284,9 @@ describe('the cache lifetime Claude Code reports', () => {
       world(on, [], { store })
       await $.session.start(session)
       await $.classic.SessionStart(resumed(5 * 60, false))
-      expect(await card($)).toMatch(/^state       warm, 4m left \(5m cache\) \(estimated from the last warm ping before restart\)$/m)
+      expect(await card($)).toMatch(/^State: warm, 4m left \(5m cache\) \(estimated from the last warm ping before restart\)$/m)
       await clock.advance(4 * MIN)
-      expect(await card($)).toMatch(/^state       COLD/m)
+      expect(await card($)).toMatch(/^State: COLD/m)
     })
 
     for (const order of ['session start, then the resume', 'the resume, then session start']) {
@@ -7387,7 +7388,7 @@ describe('the cache lifetime Claude Code reports', () => {
       }
       release()
       await starting
-      expect(await card($)).toMatch(/^state       COLD/m)
+      expect(await card($)).toMatch(/^State: COLD/m)
       expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1m ago/)
       expect(w.entered).toEqual([])
     })
@@ -7418,7 +7419,7 @@ describe('the cache lifetime Claude Code reports', () => {
     await $.classic.SessionStart({ ...cold, session_id: 'S1' })
     release()
     await finishing
-    expect(await card($)).toMatch(/^state       COLD/m)
+    expect(await card($)).toMatch(/^State: COLD/m)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1m ago/)
     expect(w.entered).toEqual([])
   })
@@ -7452,7 +7453,7 @@ describe('the cache lifetime Claude Code reports', () => {
       await step($, 'long')
       await clock.advance(51 * MIN)
       expect(w.forks.length).toBe(0)
-      expect(await card($)).toMatch(/^state       COLD, last request 51m ago$/m)
+      expect(await card($)).toMatch(/^State: COLD, last request 51m ago$/m)
       expect(w.status.at(-1)).toContain('no pings: this cache lasts 5m, and a ping every 50m cannot hold it')
     })
 
@@ -7513,7 +7514,7 @@ describe('the cache lifetime Claude Code reports', () => {
       current = undefined
       await $.turn.complete(turn())
       await clock.advance(10 * MIN)
-      expect(await card($)).toMatch(/^state       warm, 50m left$/m)
+      expect(await card($)).toMatch(/^State: warm, 50m left$/m)
     })
 
     test('a turn that ends while the timer reads the report owns the lifetime: the timer\'s older read brings nothing', async ($, on) => {
@@ -7536,7 +7537,7 @@ describe('the cache lifetime Claude Code reports', () => {
       current = hour(START + 110 * MIN)
       expect(w.forks.length).toBe(0)
       await clock.advance(10 * MIN)
-      expect(await card($)).toMatch(/^state       warm, 50m left \(1h cache\)$/m)
+      expect(await card($)).toMatch(/^State: warm, 50m left \(1h cache\)$/m)
     })
 
     test('a read that fails leaves the ping to the last report', async ($, on) => {
@@ -7565,7 +7566,7 @@ describe('the cache lifetime Claude Code reports', () => {
       await clock.advance(51 * MIN)
       expect(w.forks.length).toBe(0)
       // The clock and the price shown follow the shorter lifetime; the $3 floor is judged at the hour's rate.
-      expect(await card($)).toMatch(/^state       COLD, last request 51m ago$/m)
+      expect(await card($)).toMatch(/^State: COLD, last request 51m ago$/m)
       const drop = (await $.prompt.submit(prompt('hi'))).drop ?? ''
       expect(drop).toMatch(/re-writes up to 200,000 tokens at \$12\.5\/MTok = \$2\.50/)
       expect(drop).toMatch('The five-minute lifetime was read by a ping timer and no turn has confirmed it, so this was judged at the one-hour price, $4.00.')
@@ -7573,7 +7574,7 @@ describe('the cache lifetime Claude Code reports', () => {
       // The turn's own report then names five minutes: confirmed, so the $3 floor is judged at $2.50.
       await $.turn.complete(turn())
       await clock.advance(6 * MIN)
-      expect(await card($)).toMatch(/^cold cost   \$2\.50 to re-write it/m)
+      expect(await card($)).toMatch(/^Cold cost: \$2\.50 to re-write it/m)
       await $.prompt.submit(prompt('confirmed'))
       expect(w.entered).toEqual(['confirmed'])
       expect(w.logs.at(-1)).toMatch(/Sending anyway, since it is under your \$3\.00 floor/)
@@ -7682,8 +7683,8 @@ describe('the cache lifetime Claude Code reports', () => {
     release()
     await rewriting
     const text = await card($)
-    expect(text).toMatch(/^session     1 cold write paid, \$2\.50$/m)
-    expect(text).toMatch(/^keepwarm    off /m)
+    expect(text).toMatch(/^Session: 1 cold write paid, \$2\.50$/m)
+    expect(text).toMatch(/^Keepwarm: off /m)
     expect(text.split('\n')[0]).toBe('claude-opus-5-5')
     expect(w.logs.join('\n')).not.toMatch(/Keepwarm armed|Keeping the cache warm/)
     await clock.advance(50 * MIN)
@@ -7712,7 +7713,7 @@ describe('the cache lifetime Claude Code reports', () => {
     live.tokens = 55000
     release()
     await first
-    expect(await card($)).toMatch(/^context     55,000 tokens$/m)
+    expect(await card($)).toMatch(/^Context: 55,000 tokens$/m)
     await clock.advance(61 * MIN)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold/)
     expect(w.entered).toEqual([])
@@ -7740,7 +7741,7 @@ describe('the cache lifetime Claude Code reports', () => {
     live.tokens = undefined
     release()
     await first
-    expect(await card($)).toMatch(/^context     60,000 tokens$/m)
+    expect(await card($)).toMatch(/^Context: 60,000 tokens$/m)
   })
 
   test('a turn that waited on the store and reads first does not take the window from the cold write that overtook it', async ($, on) => {
@@ -7780,7 +7781,7 @@ describe('the cache lifetime Claude Code reports', () => {
     await first
     releaseUsage()
     await second
-    expect(await card($)).toMatch(/^keepwarm    on, 3h00m left/m)
+    expect(await card($)).toMatch(/^Keepwarm: on, 3h00m left/m)
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(1)
   })
@@ -7852,7 +7853,7 @@ describe('the cache lifetime Claude Code reports', () => {
     await $.command.run(run('keepwarm', '10m every 4m'))
     release()
     await rewriting
-    expect(await card($)).toMatch(/^keepwarm    on, 10m left/m)
+    expect(await card($)).toMatch(/^Keepwarm: on, 10m left/m)
     expect(w.logs.join('\n')).not.toMatch(/Keepwarm armed for up to 3h/)
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(2)
@@ -7892,11 +7893,11 @@ describe('the cache lifetime Claude Code reports', () => {
     await atUsage
     releaseStore()
     await first
-    expect(await card($)).toMatch(/^keepwarm    on, 3h00m left/m)
+    expect(await card($)).toMatch(/^Keepwarm: on, 3h00m left/m)
     await $.command.run(run('keepwarm', '10m every 4m'))
     releaseUsage()
     await second
-    expect(await card($)).toMatch(/^keepwarm    on, 10m left/m)
+    expect(await card($)).toMatch(/^Keepwarm: on, 10m left/m)
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(2)
   })
@@ -7927,7 +7928,7 @@ describe('the cache lifetime Claude Code reports', () => {
     await rewriting
     releases[1]!()
     await next
-    expect(await card($)).toMatch(/^keepwarm    on, 3h00m left/m)
+    expect(await card($)).toMatch(/^Keepwarm: on, 3h00m left/m)
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(1)
   })
@@ -7946,7 +7947,7 @@ describe('the cache lifetime Claude Code reports', () => {
     } })
     await $.session.start(session)
     await $.turn.complete(turn())
-    expect(await card($)).toMatch(/^keepwarm    on, .* \(always\)$/m)
+    expect(await card($)).toMatch(/^Keepwarm: on, .* \(always\)$/m)
     hold = true
     const first = $.turn.complete(turn())
     await waiting
@@ -8024,8 +8025,8 @@ describe('the Prices option', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     const text = await card($)
-    expect(text).toMatch('cold cost   $2.50 to re-write it (warm turn $0.02)')
-    expect(text).toMatch(/^prices      yours for this model, from the Prices option, not list price$/m)
+    expect(text).toMatch('Cold cost: $2.50 to re-write it (warm turn $0.02)')
+    expect(text).toMatch(/^Prices: yours for this model, from the Prices option, not list price$/m)
     // A negotiated rate is not for a screenshot: the card names no figure of the row.
     expect(text).not.toMatch(/12\.5/)
     await clock.advance(61 * MIN)
@@ -8039,8 +8040,8 @@ describe('the Prices option', () => {
     await $.session.start(session)
     await $.turn.complete(turn({ usage: usage({ model: 'claude-fable-5-3' }) }))
     const text = await card($)
-    expect(text).toMatch('cold cost   $3.20 to re-write it (warm turn $0.04)')
-    expect(text).toMatch(/^prices      yours for this model, from the Prices option, not list price$/m)
+    expect(text).toMatch('Cold cost: $3.20 to re-write it (warm turn $0.04)')
+    expect(text).toMatch(/^Prices: yours for this model, from the Prices option, not list price$/m)
     expect(w.logs).toEqual([])
   })
 
@@ -8050,9 +8051,9 @@ describe('the Prices option', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     const text = await card($)
-    expect(text).toMatch('cold cost   $4.00 to re-write it (warm turn $0.05)')
+    expect(text).toMatch('Cold cost: $4.00 to re-write it (warm turn $0.05)')
     // The session's totals price each write by the model that made it, so a card on a list-price model still says so.
-    expect(text).toMatch(/^prices      list price for this model; the Prices option sets fable-5-3, opus-5-5, and this session's totals use it for those$/m)
+    expect(text).toMatch(/^Prices: list price for this model; the Prices option sets fable-5-3, opus-5-5, and this session's totals use it for those$/m)
   })
 
   test('a cold write paid at your row stays marked in the totals after a switch to a list-price model', own('{"claude-fable-5-3": [0.2, 16, 40]}'), async ($, on) => {
@@ -8065,7 +8066,7 @@ describe('the Prices option', () => {
     await $.turn.complete(turn())
     const text = await card($)
     expect(text).toMatch(/1 cold write paid.*\$3\.20/)
-    expect(text).toMatch(/^prices      list price for this model; the Prices option sets fable-5-3, and this session's totals use it for those$/m)
+    expect(text).toMatch(/^Prices: list price for this model; the Prices option sets fable-5-3, and this session's totals use it for those$/m)
   })
 
   for (const [setting, asks] of [['guard refuse 0.82', /= \$0\.82/], ['guard limits $0.82', /Asking because the rewrite reaches your \$0\.82 ceiling\./]] as const) {
@@ -8075,8 +8076,8 @@ describe('the Prices option', () => {
       await $.session.start(session)
       await $.turn.complete(turn())
       // 200,000 tokens at $4.1 is $0.82 on paper and 0.8199999999999998 in binary.
-      expect(await card($)).toMatch('cold cost   $0.82 to re-write it')
-      expect(await card($)).toMatch('break-even  up to 41 pings')
+      expect(await card($)).toMatch('Cold cost: $0.82 to re-write it')
+      expect(await card($)).toMatch('Break-even: up to 41 pings')
       await $.command.run(run('cache-tax', setting))
       await clock.advance(61 * MIN)
       expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(asks)
@@ -8103,8 +8104,8 @@ describe('the Prices option', () => {
     await $.session.start(session)
     await $.turn.complete(turn({ usage: usage({ model: 'claude-opus-9' }) }))
     const text = await card($)
-    expect(text).toMatch('cold cost   n/a to re-write it (warm turn n/a)')
-    expect(text).toMatch(/^prices      none for this model; the Prices option sets fable-5-3, and this session's totals use it for those$/m)
+    expect(text).toMatch('Cold cost: n/a to re-write it (warm turn n/a)')
+    expect(text).toMatch(/^Prices: none for this model; the Prices option sets fable-5-3, and this session's totals use it for those$/m)
   })
 
   test('a resumed session is quoted at your row, not at Claude Code\'s list-price estimate', own('{"fable-5-1": [0.1, 12.5, 20]}'), async ($, on) => {
@@ -8121,7 +8122,7 @@ describe('the Prices option', () => {
     await $.session.start(session)
     await $.turn.complete(turn({ usage: usage({ model: 'claude-haiku-5-5' }) }))
     // 200,000 tokens is past the 100k tier, where the built-in row would quote $0.20.
-    expect(await card($)).toMatch('cold cost   $0.08 to re-write it (warm turn $0.00)')
+    expect(await card($)).toMatch('Cold cost: $0.08 to re-write it (warm turn $0.00)')
   })
 
   test('on a five-minute cache the rewrite is quoted at 0.625 of your one-hour row', own('{"fable-5-1": [0.1, 16, 20]}'), async ($, on) => {
@@ -8129,7 +8130,7 @@ describe('the Prices option', () => {
     world(on, [], { ...big, promptCache: { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN, recacheTokens: 200000 } })
     await $.session.start(session)
     await $.turn.complete(turn())
-    expect(await card($)).toMatch('cold cost   $2.00 to re-write it (warm turn $0.02)')
+    expect(await card($)).toMatch('Cold cost: $2.00 to re-write it (warm turn $0.02)')
   })
 
   test('a rewrite whose turn ends after a later turn on another model is priced at its own model\'s row', own('{"fable-5-1": [0.1, 16, 20]}'), async ($, on) => {
@@ -8157,8 +8158,8 @@ describe('the Prices option', () => {
     await rewriting
     // 200,000 tokens at your $16, not at the $8 of the model that answered last, which still prices what comes next.
     const text = await card($)
-    expect(text).toMatch(/^session     1 cold write paid, \$3\.20/m)
-    expect(text).toMatch('cold cost   $1.60 to re-write it')
+    expect(text).toMatch(/^Session: 1 cold write paid, \$3\.20/m)
+    expect(text).toMatch('Cold cost: $1.60 to re-write it')
   })
 
   test('the idle budget is met at the figure on screen: five pings of $0.09 do not slip under $0.45', { options: { prices: '{"fable-5-1": [0.9, 4.5, 20]}', pingFloor: 1 } }, async ($, on) => {
@@ -8204,7 +8205,7 @@ describe('the Prices option', () => {
       await $.session.start(session)
       await $.turn.complete(turn())
       const text = await card($)
-      expect(text).toMatch('cold cost   $4.00 to re-write it (warm turn $0.05)')
+      expect(text).toMatch('Cold cost: $4.00 to re-write it (warm turn $0.05)')
       expect(text).not.toMatch(/^prices /m)
       await $.session.start(session)
       expect(ignored(w.logs).length).toBe(1)
@@ -8229,13 +8230,13 @@ describe('why a cold write happened, as Claude Code reports it', () => {
     const w = world(on, [], { ...big, promptCache: () => current })
     await $.session.start(session)
     await $.turn.complete(turn())
-    expect(await card($)).not.toMatch(/^last miss /m)
+    expect(await card($)).not.toMatch(/^Last miss: /m)
     await clock.advance(10 * MIN)
     current = report(['model_changed', 'effort_changed'])
     await $.turn.complete(rewrite())
     expect(paid(w.logs)).toEqual(['cold write of 200k tokens paid ($4.00). Claude Code\'s likely cause for its latest miss: the model changed, the effort level changed. Keepwarm armed for up to 3h00m; pings may stop sooner at the idle spending limit. /keepwarm off to stop.'])
     await clock.advance(12 * MIN)
-    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00\nlast miss   12m ago, 200k tokens\. Claude Code\'s likely cause for its latest miss: the model changed, the effort level changed$/m)
+    expect(await card($)).toMatch(/^Session: 1 cold write paid, \$4\.00\nLast miss: 12m ago, 200k tokens\. Claude Code\'s likely cause for its latest miss: the model changed, the effort level changed$/m)
   })
 
   const said: Array<[string, unknown, string]> = [
@@ -8266,7 +8267,7 @@ describe('why a cold write happened, as Claude Code reports it', () => {
       expect(paid(w.logs).length).toBe(1)
       expect(paid(w.logs)[0]).toMatch(`cold write of 200k tokens paid ($4.00). ${text}. Keepwarm armed`)
       expect(paid(w.logs)[0]).not.toMatch(/[\n\r]/)
-      expect((await card($)).split('\n')).toContain(`last miss   0m ago, 200k tokens. ${text}`)
+      expect((await card($)).split('\n')).toContain(`Last miss: 0m ago, 200k tokens. ${text}`)
     })
   }
 
@@ -8278,8 +8279,8 @@ describe('why a cold write happened, as Claude Code reports it', () => {
     await clock.advance(10 * MIN)
     await $.turn.complete(rewrite())
     expect(paid(w.logs)).toEqual(['cold write of 200k tokens paid ($4.00). Keepwarm armed for up to 3h00m; pings may stop sooner at the idle spending limit. /keepwarm off to stop.'])
-    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00$/m)
-    expect(await card($)).not.toMatch(/^last miss /m)
+    expect(await card($)).toMatch(/^Session: 1 cold write paid, \$4\.00$/m)
+    expect(await card($)).not.toMatch(/^Last miss: /m)
   })
 
   test('causes reported on a turn that paid no cold write are not shown: the row is for a write this session paid', async ($, on) => {
@@ -8289,7 +8290,7 @@ describe('why a cold write happened, as Claude Code reports it', () => {
     await $.turn.complete(turn())
     await $.turn.complete(turn())
     expect(paid(w.logs)).toEqual([])
-    expect(await card($)).not.toMatch(/^last miss /m)
+    expect(await card($)).not.toMatch(/^Last miss: /m)
   })
 
   test('a causes field the mod cannot read does not cost the lifetime', async ($, on) => {
@@ -8298,7 +8299,7 @@ describe('why a cold write happened, as Claude Code reports it', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     await clock.advance(2 * MIN)
-    expect(await card($)).toMatch(/^state       warm, 3m left \(5m cache\)$/m)
+    expect(await card($)).toMatch(/^State: warm, 3m left \(5m cache\)$/m)
   })
 
   test('a lifetime the mod cannot read does not cost the causes', async ($, on) => {
@@ -8347,7 +8348,7 @@ describe('why a cold write happened, as Claude Code reports it', () => {
         'cold write of 200k tokens paid ($4.00)',
       ])
       // Both ended in the same millisecond and the first was recorded last; the row is still the later turn's.
-      expect(await card($)).toMatch(/^session     2 cold writes paid, \$8\.00\nlast miss   0m ago, 200k tokens\. Claude Code\'s likely cause for its latest miss: the effort level changed$/m)
+      expect(await card($)).toMatch(/^Session: 2 cold writes paid, \$8\.00\nLast miss: 0m ago, 200k tokens\. Claude Code\'s likely cause for its latest miss: the effort level changed$/m)
     })
   }
 
@@ -8376,8 +8377,8 @@ describe('why a cold write happened, as Claude Code reports it', () => {
     release()
     await first
     expect(paid(w.logs).map(line => line.replace(/ Keepwarm.*$/, ''))).toEqual(['cold write of 200k tokens paid ($4.00).'])
-    expect(await card($)).toMatch(/^session     1 cold write paid, \$4\.00$/m)
-    expect(await card($)).not.toMatch(/^last miss /m)
+    expect(await card($)).toMatch(/^Session: 1 cold write paid, \$4\.00$/m)
+    expect(await card($)).not.toMatch(/^Last miss: /m)
   })
 
   test('a /clear starts the row afresh with the session\'s tally', async ($, on) => {
@@ -8389,10 +8390,10 @@ describe('why a cold write happened, as Claude Code reports it', () => {
     await clock.advance(10 * MIN)
     current = report(['model_changed'])
     await $.turn.complete(rewrite())
-    expect(await card($)).toMatch(/^last miss /m)
+    expect(await card($)).toMatch(/^Last miss: /m)
     await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
     await $.session.start(session)
-    expect(await card($)).not.toMatch(/^last miss /m)
+    expect(await card($)).not.toMatch(/^Last miss: /m)
   })
 })
 
@@ -8413,8 +8414,8 @@ describe('when Claude Code reports nothing cached', () => {
     await clock.advance(3 * MIN)
     const r = await $.prompt.submit(prompt('hi'))
     expect(asked.length).toBe(1)
-    expect(asked[0]!.question).toMatch(`cache-tax: Claude Code reports nothing cached after the last request. ${prices}`)
-    expect(asked[0]!.question).toMatch("Don't send pays nothing now, and saves nothing if caching is off, since the next send costs the same; after Send anyway, keepwarm has nothing to hold unless this send writes a cache. Send it anyway?")
+    expect(asked[0]!.question).toMatch(`cache-tax: Claude Code reports nothing cached after the last request. ${prices}\n`)
+    expect(asked[0]!.question.endsWith("Not sending saves nothing if caching is off, since the next send costs the same; if you send, keepwarm has nothing to hold unless this send writes a cache.\nSend it anyway?")).toBe(true)
     expect(asked[0]!.question).not.toMatch(untrue)
     // One of two prices would be paid, so the button names neither.
     expect(asked[0]!.options).toEqual(['Send anyway', "Don't send"])
@@ -8457,8 +8458,8 @@ describe('when Claude Code reports nothing cached', () => {
     await $.turn.complete(turn())
     await clock.advance(3 * MIN)
     const text = await card($)
-    expect(text).toMatch(/^state       nothing cached, as Claude Code reports for the last request, 3m ago$/m)
-    expect(text).toMatch(/^cold cost   \$4\.00 if the next send writes a cache, \$2\.00 as ordinary input if prompt caching is off$/m)
+    expect(text).toMatch(/^State: nothing cached, as Claude Code reports for the last request, 3m ago$/m)
+    expect(text).toMatch(/^Cold cost: \$4\.00 if the next send writes a cache, \$2\.00 as ordinary input if prompt caching is off$/m)
     expect(text).not.toMatch(/COLD|warm turn/)
   })
 
@@ -8483,8 +8484,8 @@ describe('when Claude Code reports nothing cached', () => {
     // A response of the next turn: the cache clock moves, and the report describes the request before it.
     for await (const c of $.turn.step({ turnId: 'next', index: 0, model: 'claude-fable-5-1', messageCount: 4 })) void c
     await clock.advance(61 * MIN)
-    expect(await card($)).toMatch(/^state       COLD, last request 1h01m ago$/m)
-    expect(await card($)).toMatch(/^cold cost   \$4\.00 to re-write it \(warm turn \$0\.05\)$/m)
+    expect(await card($)).toMatch(/^State: COLD, last request 1h01m ago$/m)
+    expect(await card($)).toMatch(/^Cold cost: \$4\.00 to re-write it \(warm turn \$0\.05\)$/m)
   })
 
   test('a later turn that reports a cache brings the ordinary wording back', async ($, on) => {
@@ -8498,7 +8499,7 @@ describe('when Claude Code reports nothing cached', () => {
     current = { isWarm: true, ttl: '1h', expiresAt: START + 63 * MIN }
     await $.turn.complete(turn())
     await clock.advance(70 * MIN)
-    expect(await card($)).toMatch(/^state       COLD, last request 1h10m ago$/m)
+    expect(await card($)).toMatch(/^State: COLD, last request 1h10m ago$/m)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 10m ago\. Sending this re-writes up to 200,000 tokens at \$20\/MTok = \$4\.00 \(a warm turn would have cost \$0\.05\)\./)
   })
 
@@ -8510,7 +8511,7 @@ describe('when Claude Code reports nothing cached', () => {
     await $.turn.complete(turn())
     await $.command.run(run('cache-tax', 'guard test'))
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe('cache-tax test: not sent.')
-    expect(asked[0]!.question).toBe(`cache-tax test, as if the cache were cold: ${prices} Don't send pays nothing now, and saves nothing if caching is off, since the next send costs the same; after Send anyway, keepwarm has nothing to hold unless this send writes a cache. Send it anyway?`)
+    expect(asked[0]!.question).toBe(`cache-tax test: Claude Code reports nothing cached after the last request. ${prices}\nNot sending saves nothing if caching is off, since the next send costs the same; if you send, keepwarm has nothing to hold unless this send writes a cache.\nSend it anyway?`)
     expect(asked[0]!.options).toEqual(['Send anyway', "Don't send"])
   })
 
@@ -8605,5 +8606,246 @@ describe('when Claude Code reports nothing cached', () => {
     expect(drop).toMatch(/went cold 2h00m ago\./)
     expect(drop).toMatch(/Send it again to pay it, and keepwarm will be armed for up to 3h00m/)
     expect(drop).not.toMatch(/keepwarm stays off/)
+  })
+})
+
+// A host may draw this text in a proportional font, collapse runs of spaces and wrap long lines, so neither the
+// card nor the question may lean on padding or a column.
+describe('text that reads the same in a terminal and in the Desktop app', () => {
+  const cardText = async ($: Engine) => (await $.command.run(run('cache-tax', ''))).text ?? ''
+  const expectPlainLines = (text: string) => {
+    expect(text).not.toMatch(/ {2}|\t|[|]|\*\*|^#/m)
+    for (const line of text.split('\n')) expect(line).toBe(line.trim())
+  }
+  const expectCard = (text: string) => {
+    expectPlainLines(text)
+    const [head, ...rows] = text.split('\n')
+    expect(head!.length).toBeGreaterThan(0)
+    expect(rows.length).toBeGreaterThan(3)
+    for (const row of rows) expect(row).toMatch(/^[A-Z][a-z]+(?:[ -][a-z]+)?: \S/)
+  }
+  const expectQuestion = (question: string) => {
+    expectPlainLines(question)
+    const lines = question.split('\n')
+    expect(lines[0]).toMatch(/^cache-tax(?: test)?: /)
+    expect(lines.at(-1)).toBe('Send it anyway?')
+    for (const line of lines) expect(line).toMatch(/^[A-Zc].*[.?]$/)
+    // Run together by a host that turns line breaks into spaces, the sentences still stand apart.
+    expect(lines.join(' ')).not.toMatch(/[.?][A-Za-z]/)
+  }
+
+  test('the card before the first turn, warm, cold and with keepwarm armed is one "Label: value" per line', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start(session)
+    expectCard(await cardText($))
+    await $.turn.complete(turn())
+    const warm = await cardText($)
+    expectCard(warm)
+    expect(warm).toMatch(/^State: warm, /m)
+    expect(warm).toMatch(/^Context: 200,502 tokens/m)
+    await $.command.run(run('keepwarm', '2h'))
+    const armed = await cardText($)
+    expectCard(armed)
+    expect(armed).toMatch(/^Keepwarm: /m)
+    await clock.advance(3 * HOUR)
+    const cold = await cardText($)
+    expectCard(cold)
+    expect(cold).toMatch(/^State: COLD/m)
+    expect(cold).toMatch(/^Cold cost: .*\$4\.01/m)
+  })
+
+  test('the card keeps the same rows on a model with no price', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { model: 'some-future-model' })
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'some-future-model' }) }))
+    const text = await cardText($)
+    expectCard(text)
+    expect(text).toMatch(/^Context: 200,502 tokens/m)
+    expect(text).not.toMatch(/\$NaN|undefined|null/)
+  })
+
+  test('the card keeps the same rows when nothing is cached', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { live: { tokens: 200000 }, promptCache: { isWarm: false, ttl: '1h' } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expectCard(await cardText($))
+  })
+
+  test('the card is the same text with a terminal and the Desktop app both attached', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start({ ...session, surface: 'cli' as Surface })
+    await $.turn.complete(turn())
+    const alone = await cardText($)
+    await $.session.attach({ surface: 'desktop' as const, clientId: 'desktop:default' })
+    const both = await cardText($)
+    expectCard(both)
+    expect(both).toBe(alone)
+  })
+
+  test('the card does not change with the width or colour the command reports', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    const at = async (presentation: CommandRunInput['presentation']) => (await $.command.run({ ...run('cache-tax', ''), presentation })).text
+    expect(await at({ isFullscreen: true, columns: 40, isColorless: true })).toBe(await at({ isFullscreen: false, columns: 200 }))
+  })
+
+  test('a priced cold question is three sentences: the upper bound, what sending arms, the question', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [])
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    const q = asked[0]!.question
+    expectQuestion(q)
+    const lines = q.split('\n')
+    expect(lines.length).toBe(3)
+    expect(lines[0]).toMatch(/up to 200,502 tokens at \$20\/MTok, about \$4\.01 /)
+    expect(lines[1]).toMatch(/^If this send rewrites the cache, keepwarm is armed for up to 3h00m, about \$0\.05 per ping for cache reads alone; pings can stop sooner, .* and the cache may then go cold\.$/)
+    expect(q).not.toMatch(/holds the cache|keeps the cache warm for/)
+  })
+
+  test('the dollar figure is called an estimate, since it is rounded and can sit below the exact product', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [])
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    expect(200502 * 20 / 1e6).toBeGreaterThan(4.01)
+    expect(asked[0]!.question).toMatch(/up to 200,502 tokens at \$20\/MTok, about \$4\.01 /)
+    expect(asked[0]!.question).not.toMatch(/at most|= \$/)
+  })
+
+  test('arming is promised only for a send that rewrites the cache, and a send that rewrites nothing opens no window', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const w = world(on, [], { store })
+    const asked = answering(on, 'Send anyway ($4.01)')
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    expect(asked[0]!.question).toMatch(/\nIf this send rewrites the cache, keepwarm is armed for up to 3h00m/)
+    expect(asked[0]!.question).not.toMatch(/If you send, keepwarm is armed/)
+    await $.turn.complete(turn())
+    expect(w.entered).toEqual(['hi'])
+    expect([...store.keys()].filter(k => k.startsWith('deadline:'))).toEqual([])
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+  })
+
+  test('with auto keepwarm unable to ping, the consequence is unconditional and names no window', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [], { promptCache: { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN } })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    await $.prompt.submit(prompt('hi'))
+    expect(asked.length).toBe(1)
+    expectQuestion(asked[0]!.question)
+    expect(asked[0]!.question).toMatch(/\nIf you send, keepwarm sends no pings, since /)
+    expect(asked[0]!.question).not.toMatch(/is armed for/)
+  })
+
+  test('the guard reason is a line of its own between the cost and the consequence, and the refusal gives the same reason', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [])
+    const asked = answering(on, null)
+    await $.session.start(session)
+    await $.command.run(run('cache-tax', 'guard limits $2'))
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    const r = await $.prompt.submit(prompt('hi'))
+    const lines = asked[0]!.question.split('\n')
+    expectQuestion(asked[0]!.question)
+    expect(lines.length).toBe(4)
+    expect(lines[1]).toBe('Asking because the rewrite reaches your $2.00 ceiling.')
+    expect(lines[2]).toMatch(/^If this send rewrites the cache, /)
+    expect(r.drop).toContain(lines[1]!)
+  })
+
+  test('with no price the question gives the token bound and no dollar figure', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [], { model: 'some-future-model' })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'some-future-model' }) }))
+    await clock.advance(3 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    const q = asked[0]!.question
+    expectQuestion(q)
+    expect(q).toMatch(/up to 200,502 tokens; the price is unavailable, so there is no estimate\./)
+    expect(q).not.toMatch(/\$|no price row/)
+    expect(asked[0]!.options).toEqual(['Send anyway', "Don't send"])
+  })
+
+  test('with nothing cached the question keeps both prices and claims no saving', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [], { live: { tokens: 200000 }, promptCache: { isWarm: false, ttl: '1h' } })
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * MIN)
+    await $.prompt.submit(prompt('hi'))
+    const q = asked[0]!.question
+    expectQuestion(q)
+    expect(q).toMatch(/about \$2\.00.*up to \$4\.00/)
+    expect(q).not.toMatch(/went cold|is armed for/)
+  })
+
+  test('the test question is the cold question with a different opening and no guard reason', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [])
+    const asked = answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('cache-tax', 'guard test'))
+    await $.prompt.submit(prompt('one'))
+    await clock.advance(3 * HOUR)
+    await $.prompt.submit(prompt('two'))
+    expect(asked.length).toBe(2)
+    const [test, cold] = asked.map(a => a.question.split('\n'))
+    expectQuestion(asked[0]!.question)
+    expect(test![0]).toMatch(/^cache-tax test: as if the cache were cold, this send re-writes /)
+    expect(test![0]!.replace(/^.*?this send re-writes /, '')).toBe(cold![0]!.replace(/^.*?this send re-writes /, ''))
+    expect(test!.at(-1)).toBe(cold!.at(-1)!)
+    expect(asked[0]!.options).toEqual(asked[1]!.options)
+  })
+
+  test("Don't send is asked about again each time; a dismissal is refused once and its one resend is not asked about", async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [])
+    let answer: string | null = "Don't send"
+    const asked: string[] = []
+    on('tool.call', { tool: 'AskUserQuestion' }, ($, e) => {
+      const q = e.questions[0]!
+      asked.push(q.question)
+      return answer === null ? { deny: 'dismissed' } : { result: { questions: e.questions, answers: { [q.question]: answer } } }
+    })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(3 * HOUR)
+    const declined = [await $.prompt.submit(prompt('hi')), await $.prompt.submit(prompt('hi'))]
+    for (const r of declined) expect(r.drop).toMatch(/^cache-tax: not sent, nothing paid \(\$4\.01 saved\)\. Send it again to be asked again/)
+    expect(asked.length).toBe(2)
+    answer = null
+    const dismissed = await $.prompt.submit(prompt('hi'))
+    expect(dismissed.drop).toMatch(/Send it again to pay it/)
+    expect(dismissed.drop).not.toMatch(/nothing paid/)
+    expect(asked.length).toBe(3)
+    expect(asked[2]).toBe(asked[0]!)
+    expect(w.entered).toEqual([])
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    expect(w.entered).toEqual(['hi'])
+    expect(asked.length).toBe(3)
   })
 })

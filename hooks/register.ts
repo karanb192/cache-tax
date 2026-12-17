@@ -728,18 +728,38 @@ function guardText(s: State, now: number): string {
   return `the prompt cache went cold ${fmtDuration(now - expiryOf(s))} ago. ${costText(s)}`
 }
 
-/** What each answer saves. The dialog's options are bare labels, so the question carries it. */
-function saveText(s: State, now: number): string {
-  if (nothingCached(s)) return `${KEEP_LABEL} pays nothing now, and saves nothing if caching is off, since the next send costs the same; after ${SEND_LABEL}, keepwarm has nothing to hold unless this send writes a cache.`
-  const cold = coldUsd(s)
+/**
+ * The cold-send question as a few whole sentences, one to a line: what this send costs, why the guard asks when it says,
+ * and what keepwarm does if it goes, then the question. Each sentence stands alone, so the question reads the same
+ * where a host runs the lines together. The buttons carry the choice and the price, so the sentences do not repeat them.
+ * It opens with the mod's name: a host may draw the dialog with no header.
+ */
+function questionLines(s: State, now: number, kind: 'cold' | 'test', asking: readonly string[]): string[] {
+  if (nothingCached(s)) {
+    return [`${kind === 'test' ? 'cache-tax test' : 'cache-tax'}: Claude Code reports nothing cached after the last request. ${emptyCostText(s)}`, ...asking,
+      'Not sending saves nothing if caching is off, since the next send costs the same; if you send, keepwarm has nothing to hold unless this send writes a cache.',
+      'Send it anyway?']
+  }
+  const usd = coldUsd(s)
   const warm = warmUsd(s)
-  if (holds(s, now) && !pingsHold(s, holdEvery(s))) return `${KEEP_LABEL} ${cold == null ? 'pays nothing' : `saves ${fmtUsd(cold)}`}; after ${SEND_LABEL}, keepwarm sends no pings: ${shortLifeText(s, holdEvery(s))}.`
-  if (!holds(s, now)) return `${KEEP_LABEL} ${cold == null ? 'pays nothing' : `saves ${fmtUsd(cold)}`}; after ${SEND_LABEL}, keepwarm stays off (/keepwarm to arm it).`
-  if (pingFloor > 0) return `${KEEP_LABEL} ${cold == null ? 'pays nothing' : `saves ${fmtUsd(cold)}`}; after ${SEND_LABEL}, keepwarm is armed for up to ${fmtDuration(holdMs(s, now))}.` +
-    (warm == null ? '' : ` The cache read alone is about ${fmtUsd(warm)} per ping.`) + (cold == null ? '' : ' Pings may stop sooner at the idle spending limit, leaving the cache to go cold.')
-  if (cold == null || warm == null) return `${KEEP_LABEL} pays nothing; after ${SEND_LABEL}, keepwarm holds the cache for ${fmtDuration(holdMs(s, now))}.`
-  return `${KEEP_LABEL} saves ${fmtUsd(cold)}; after ${SEND_LABEL}, keepwarm holds the cache for ${fmtDuration(holdMs(s, now))} ` +
-    `at about ${fmtUsd(warm)} a ping, so the next break does not cost ${fmtUsd(cold)} again.`
+  const price = priceOf(s.lastModel, s.ctx)
+  const lead = kind === 'test' ? 'cache-tax test: as if the cache were cold, this send re-writes' : `cache-tax: the cache went cold ${fmtDuration(now - expiryOf(s))} ago, so this send re-writes`
+  const tokens = `up to ${s.ctx.toLocaleString('en-US')} tokens`
+  const cost = usd == null || !price ? `${lead} ${tokens}; the price is unavailable, so there is no estimate.`
+    : `${lead} ${tokens} at $${writeRate(price, ttlOf(s))}/MTok, about ${fmtUsd(usd)}` + (warm == null ? '.' : ` (a warm turn would have cost ${fmtUsd(warm)}).`)
+  return [cost, ...asking, sendConsequence(s, now, usd, warm), 'Send it anyway?']
+}
+
+/**
+ * What keepwarm does after Send anyway: armed for up to a window, never a promise that the cache stays warm through it.
+ * A send that rewrites nothing opens no window, so arming is conditional on the rewrite.
+ */
+function sendConsequence(s: State, now: number, cold: number | null, warm: number | null): string {
+  if (!holds(s, now)) return 'If you send, keepwarm stays off (/keepwarm to arm it).'
+  if (!pingsHold(s, holdEvery(s))) return `If you send, keepwarm sends no pings, since ${shortLifeText(s, holdEvery(s))}.`
+  const stops = pingFloor > 0 && cold != null ? 'at the idle spending limit or when a ping fails' : 'when a ping fails'
+  return `If this send rewrites the cache, keepwarm is armed for up to ${fmtDuration(holdMs(s, now))}` + (warm == null ? '' : `, about ${fmtUsd(warm)} per ping for cache reads alone`) +
+    `; pings can stop sooner, ${stops}, and the cache may then go cold.`
 }
 
 function sendLabel(s: State): string {
@@ -1466,45 +1486,45 @@ async function startWindow($: EngineInterface, s: State, windowMs: number, every
 function card(s: State, now: number): string {
   const lines: string[] = []
   lines.push(`${s.lastModel ?? 'model not seen yet'}`)
-  if (awaitingPrefix(s)) lines.push('state       reset by compaction, waiting for the first turn')
-  else if (s.resumedAt) lines.push(mayBeCold(s, now) ? 'state       unknown, resumed without the time of its last response' : `state       resumed without the time of its last response, warm for up to ${fmtDuration(s.resumedAt + ttlOf(s) - now)} more`)
-  else if (!s.lastRequestAt) lines.push('state       no request yet this session')
-  else if (isCold(s, now) && nothingCached(s)) lines.push(`state       nothing cached, as Claude Code reports for the last request, ${fmtDuration(now - s.lastRequestAt)} ago`)
-  else if (isCold(s, now)) lines.push(`state       COLD, last request ${fmtDuration(now - s.lastRequestAt)} ago`)
-  else lines.push(`state       warm, ${fmtDuration(expiryOf(s) - now)} left` +
+  if (awaitingPrefix(s)) lines.push('State: reset by compaction, waiting for the first turn')
+  else if (s.resumedAt) lines.push(mayBeCold(s, now) ? 'State: unknown, resumed without the time of its last response' : `State: resumed without the time of its last response, warm for up to ${fmtDuration(s.resumedAt + ttlOf(s) - now)} more`)
+  else if (!s.lastRequestAt) lines.push('State: no request yet this session')
+  else if (isCold(s, now) && nothingCached(s)) lines.push(`State: nothing cached, as Claude Code reports for the last request, ${fmtDuration(now - s.lastRequestAt)} ago`)
+  else if (isCold(s, now)) lines.push(`State: COLD, last request ${fmtDuration(now - s.lastRequestAt)} ago`)
+  else lines.push(`State: warm, ${fmtDuration(expiryOf(s) - now)} left` +
     (s.cache ? ` (${ttlLabel(s)} cache)` : '') +
     (s.restoredPingAt === s.lastRequestAt ? ' (estimated from the last warm ping before restart)' : ''))
-  lines.push(`context     ${s.ctx.toLocaleString('en-US')} tokens`)
-  if (nothingCached(s)) lines.push(`cold cost   ${fmtUsd(coldUsd(s))} if the next send writes a cache, ${fmtUsd(plainUsd(s))} as ordinary input if prompt caching is off`)
-  else lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
+  lines.push(`Context: ${s.ctx.toLocaleString('en-US')} tokens`)
+  if (nothingCached(s)) lines.push(`Cold cost: ${fmtUsd(coldUsd(s))} if the next send writes a cache, ${fmtUsd(plainUsd(s))} as ordinary input if prompt caching is off`)
+  else lines.push(`Cold cost: ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
   // A card is screenshotted and shared: figures at a rate the user typed must not pass for list price. The rates
   // themselves stay off it, since a negotiated rate is not for a screenshot. The session's totals price each write and
   // ping by the model that made it, so a session with any row of its own says which models those are.
   const ownRows = Object.keys(userPrices)
-  if (userPriced(s.lastModel)) lines.push('prices      yours for this model, from the Prices option, not list price')
-  else if (ownRows.length) lines.push(`prices      ${priceOf(s.lastModel, s.ctx) ? 'list price' : 'none'} for this model; the Prices option sets ${ownRows.join(', ')}, and this session's totals use it for those`)
+  if (userPriced(s.lastModel)) lines.push('Prices: yours for this model, from the Prices option, not list price')
+  else if (ownRows.length) lines.push(`Prices: ${priceOf(s.lastModel, s.ctx) ? 'list price' : 'none'} for this model; the Prices option sets ${ownRows.join(', ')}, and this session's totals use it for those`)
   const always = s.always ? ' (always)' : ''
   const idle = s.always ? `off until the next turn, which arms ${fmtDuration(s.alwaysMs)} (always)` : 'off (/keepwarm to arm it for 6h00m)'
-  lines.push(`keepwarm    ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
+  lines.push(`Keepwarm: ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
   const pings = breakEvenPings(s)
-  if (pings != null && pingsHold(s)) lines.push(`break-even  up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * s.every)} of idle at one ping per ${fmtDuration(s.every)}`)
-  else if (pings != null) lines.push(`break-even  up to ${pings} pings at the read rate cost one cold write; none go out, since ${shortLifeText(s)}`)
-  lines.push(`guard       ${guardLine(s, now)}`)
+  if (pings != null && pingsHold(s)) lines.push(`Break-even: up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * s.every)} of idle at one ping per ${fmtDuration(s.every)}`)
+  else if (pings != null) lines.push(`Break-even: up to ${pings} pings at the read rate cost one cold write; none go out, since ${shortLifeText(s)}`)
+  lines.push(`Guard: ${guardLine(s, now)}`)
   const priced = s.misses.filter(m => m.usd != null)
   const unpriced = s.misses.length - priced.length
   const paid = priced.reduce((a, m) => a + (m.usd ?? 0), 0)
   const total = !unpriced ? fmtUsd(paid) : priced.length ? `${fmtUsd(paid)} and ${unpriced} with no price row` : 'no price row'
-  lines.push(`session     ${s.misses.length} cold write${s.misses.length === 1 ? '' : 's'} paid, ${total}`)
+  lines.push(`Session: ${s.misses.length} cold write${s.misses.length === 1 ? '' : 's'} paid, ${total}`)
   // The latest by its turn's place, not by when it was recorded: a turn whose usage read came back after a newer
   // turn's is recorded after it, and two turns can end in the same millisecond.
   const lastMiss = s.misses.reduce<Miss | null>((latest, m) => !latest || m.seq > latest.seq ? m : latest, null)
   const cause = lastMiss && causeText(lastMiss.causes)
-  if (lastMiss && cause) lines.push(`last miss   ${fmtDuration(now - lastMiss.at)} ago, ${fmtTok(lastMiss.tokens)} tokens. ${cause}`)
+  if (lastMiss && cause) lines.push(`Last miss: ${fmtDuration(now - lastMiss.at)} ago, ${fmtTok(lastMiss.tokens)} tokens. ${cause}`)
   const { read, written, pings: receiptCount, pingUsd, unpriced: unpricedPings } = s.sessionUsage
   const pingCost = unpricedPings && unpricedPings === receiptCount ? 'cost unavailable'
     : `~${fmtUsd(pingUsd)}` + (unpricedPings ? ` plus ${unpricedPings} unpriced` : '')
-  lines.push(`main cache  ${read.toLocaleString('en-US')} tokens read, ${written.toLocaleString('en-US')} written (since this conversation loaded)`)
-  lines.push(`warming     ${receiptCount} ping receipt${receiptCount === 1 ? '' : 's'}, ${pingCost}`)
+  lines.push(`Main cache: ${read.toLocaleString('en-US')} tokens read, ${written.toLocaleString('en-US')} written (since this conversation loaded)`)
+  lines.push(`Warming: ${receiptCount} ping receipt${receiptCount === 1 ? '' : 's'}, ${pingCost}`)
   return lines.join('\n')
 }
 
@@ -1848,7 +1868,7 @@ export const register: Register = (on, options) => {
       tellUnpriced($, s)
       const sid = s.sid
       const send = sendLabel(s)
-      const answer = await ask($, `cache-tax test, as if the cache were cold: ${nothingCached(s) ? emptyCostText(s) : costText(s)} ${saveText(s, now)} Send it anyway?`, send)
+      const answer = await ask($, questionLines(s, now, 'test', []).join('\n'), send)
       // The answer can take minutes, and the cache may have gone cold while the question was open. The clock is read
       // before the conversation check, so nothing awaits between that check and the send.
       const answeredAt = await $.clock.now()
@@ -1931,16 +1951,20 @@ export const register: Register = (on, options) => {
     // Ask before the turn starts: the button lets this very prompt through, still the user's own.
     const send = sendLabel(s)
     // The figure in the question is the five-minute one the clock is on; the reader is told which one decided.
-    const unconfirmed = judged != null && usd != null && judged !== usd
-      ? ` The five-minute lifetime was read by a ping timer and no turn has confirmed it, so this was judged at the one-hour price, ${fmtUsd(judged)}.` : ''
-    const asking = (verdict && !verdict.allow ? ` Asking because ${verdict.why}.` : '') + unconfirmed
+    const askingParts = [
+      verdict && !verdict.allow ? `Asking because ${verdict.why}.` : '',
+      judged != null && usd != null && judged !== usd
+        ? `The five-minute lifetime was read by a ping timer and no turn has confirmed it, so this was judged at the one-hour price, ${fmtUsd(judged)}.` : '',
+    ].filter(Boolean)
+    // One list for the question and the refusal, so the two cannot give different reasons.
+    const asking = askingParts.map(part => ` ${part}`).join('')
     // What the question says of the cache is settled before anyone is asked: a turn that ends while the dialog is open
     // can change what is cached, and the answer is to this question, with these figures. What keepwarm will do is a
     // promise, so the refusal reads it after the answer, when a window may have been armed, stopped or run out.
     const told = guardText(s, at)
     const empty = nothingCached(s)
     const savedNote = usd == null || empty ? '' : ` (${fmtUsd(usd)} saved)`
-    const answer = await ask($, `cache-tax: ${told}${asking} ${saveText(s, at)} Send it anyway?`, send)
+    const answer = await ask($, questionLines(s, at, 'cold', askingParts).join('\n'), send)
     // A person can take minutes to answer. If /clear or a resume moved the process to another conversation meanwhile, the
     // answer belongs to the old one: nothing is sent, scored or stored under the new id.
     if (s.sid !== submitSid) return { drop: MOVED_TEXT }

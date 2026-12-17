@@ -19,7 +19,7 @@ A two-line recap in a 330k-token session triggered a **$6.61 estimate**. After r
 
 <img src="docs/assets/desktop-cold-send-question.png" alt="Real capture of cache-tax asking before a cold send in the Claude Code Desktop app, with Send anyway ($0.15) and Don't send" width="506">
 
-The current confirmation in the Claude Code Desktop app: a throwaway session of 148,609 tokens, two days cold, on Haiku 5.5 at $1/MTok, so the estimate is **$0.15**. A real screen capture on 2.6.0 with Claude Code 2.1.347, 16 December 2026, cropped to the question and converted to standard sRGB; nothing in it is redrawn. **Something else** is the app's own third choice; the mod offers two. The question reads the same in 2.6.1.
+The current confirmation in the Claude Code Desktop app: a throwaway session of 148,609 tokens, two days cold, on Haiku 5.5 at $1/MTok, so the estimate is **$0.15**. A real screen capture on 2.6.0 with Claude Code 2.1.347, 16 December 2026, cropped to the question and converted to standard sRGB; nothing in it is redrawn. **Something else** is the app's own third choice; the mod offers two. The capture is historical: it shows the 2.6.0 wording, which 2.6.1 shares; the current wording is under [Commands](#commands).
 
 <img src="docs/assets/desktop-warm-row.png" alt="Real capture of the cache-tax row above the prompt in the Claude Code Desktop app: a green cube, warm, keepwarm 2m left, ping in 50m, 109k tokens, 1h rewrite up to $0.11" width="800">
 
@@ -101,7 +101,7 @@ Prices sets your own price rows, for a model the built-in table does not list ye
 - Your row is the price at every prompt length. The built-in long-prompt tier for that model (Haiku 5.5 past 100k tokens) is not mixed in, so one row cannot express two tiers.
 - A five-minute rewrite is quoted at 0.625 of your one-hour write figure, as for built-in rows.
 - A value that is not valid is ignored whole: every built-in price stands, and one line at startup says what was wrong. A typo cannot zero a price or apply half of what you typed. One model under two spellings (`fable-5-3` and `claude-fable-5-3`) counts as not valid, and so does a model name with anything but plain ASCII characters in it, a line break or a tab included. The same spelling typed twice is settled by JSON itself before the mod sees it: the last one stands.
-- `/cache-tax` adds a `prices` line so a shared card is not read as list price. It says when the model in use is priced by your row, and otherwise names the models your rows set, because the session's cold-write and ping totals price each request by the model that made it. The line never prints your figures. The guard's question does show the write rate it multiplied, as it always has.
+- `/cache-tax` adds a `Prices:` line so a shared card is not read as list price. It says when the model in use is priced by your row, and otherwise names the models your rows set, because the session's cold-write and ping totals price each request by the model that made it. The line never prints your figures. The guard's question does show the write rate it multiplied, as it always has.
 - A resumed session is quoted at your row too, where Claude Code's own resume estimate would be at list price.
 - Like every option it is read when Claude Code starts, so a change needs a restart. It is a plugin option, not a file or an environment variable: [what the mod can reach](#what-it-can-reach) is unchanged.
 
@@ -135,7 +135,7 @@ The tally follows cache receipts. For each request, it estimates the old context
 
 The card also totals the main conversation’s cache tokens read and written across completed turns. Repeated reads in a multi-request turn count each time. Warming pings have a separate line with their receipt count and estimated cost (at list price, or at your [Prices](#options) rows), including usage returned by a failed fork. A failed attempt reporting zero tokens and a ping without a receipt add nothing. If only some receipts have a price, the card shows their estimated cost and how many receipts are unpriced. Both lines start fresh on process restart, `/clear` or a switch to another conversation. They survive compaction and `/keepwarm off`. Subagent turns are excluded.
 
-After a cold write, the cold-write line and a `last miss` row on the card say why, in Claude Code's words: `Claude Code's likely cause for its latest miss: the model changed`. Claude Code works the cause out from what it changed in the request (the model, the effort level, the tool list, the system prompt and the like), from an expired cache (`the five-minute cache had expired`), or else points at the server side. From Claude Code 2.1.337 the mod repeats that report and adds no guess of its own. When Claude Code could not tell, or named no cause, the row says that. The cause is shown only for a cold write this session paid, and only when nothing else was sent between that turn's end and the read of its report, since the report describes Claude Code's latest miss and a later request can replace it; such a write is listed with no cause. Like the tally, the row is kept in memory and emptied by /clear.
+After a cold write, the cold-write line and a `Last miss:` row on the card say why, in Claude Code's words: `Claude Code's likely cause for its latest miss: the model changed`. Claude Code works the cause out from what it changed in the request (the model, the effort level, the tool list, the system prompt and the like), from an expired cache (`the five-minute cache had expired`), or else points at the server side. From Claude Code 2.1.337 the mod repeats that report and adds no guess of its own. When Claude Code could not tell, or named no cause, the row says that. The cause is shown only for a cold write this session paid, and only when nothing else was sent between that turn's end and the read of its report, since the report describes Claude Code's latest miss and a later request can replace it; such a write is listed with no cause. Like the tally, the row is kept in memory and emptied by /clear.
 
 If the host reports only summed turn usage, the estimate can miss a rewrite hidden by later cache reads, and a turn that compacted is left unscored without per-request receipts.
 
@@ -185,9 +185,13 @@ New to caching? [Anthropic explains how Claude Code uses it](https://code.claude
 
 `/keepwarm` rejects extra words, invalid durations and windows outside the limits without changing the current warming window. It also discards invalid or overlong stored deadlines on startup. A window that ends before its first ping is due says so in its reply.
 
-The question, verbatim, with **Send anyway ($4.01)** and **Don't send** beneath it:
+The question, verbatim as of this version, with **Send anyway ($4.01)** and **Don't send** beneath it:
 
-    cache-tax: the prompt cache went cold 2h00m ago. Sending this re-writes up to 200,502 tokens at $20/MTok = $4.01 (a warm turn would have cost $0.05). Don't send saves $4.01; after Send anyway, keepwarm is armed for up to 3h00m. The cache read alone is about $0.05 per ping. Pings may stop sooner at the idle spending limit, leaving the cache to go cold. Send it anyway?
+    cache-tax: the cache went cold 2h00m ago, so this send re-writes up to 200,502 tokens at $20/MTok, about $4.01 (a warm turn would have cost $0.05).
+    If this send rewrites the cache, keepwarm is armed for up to 3h00m, about $0.05 per ping for cache reads alone; pings can stop sooner, at the idle spending limit or when a ping fails, and the cache may then go cold.
+    Send it anyway?
+
+Each sentence is a line of its own, and a host may run them together. When the guard asks for a stated reason, such as a plan limit or your ceiling, that reason is a line of its own after the first.
 
 When the question is dismissed or a guarded headless run cannot show it, the refusal appears instead, and the resend goes through:
 
@@ -294,7 +298,7 @@ claude plugin validate .claude-plugin/plugin.json
 claude plugin test .
 ```
 
-The [658 tests](tests/register.test.ts) use a mock clock and engine. They cover:
+The [672 tests](tests/register.test.ts) use a mock clock and engine. They cover:
 
 - **Prices option:** a row replaces a listed model's price in the card and the guard and adds an unlisted model with no missing-row notice, a model it does not name keeps its built-in row, a row stands at every prompt length, a five-minute rewrite takes 0.625 of it, the card marks a price that is yours without printing it and names your models from a list-price one, a paid cold write stays marked after a model switch, a rate that is no exact binary number still meets a floor or a ceiling set at the price on screen, a floor typed to the estimate's last digit is met with nothing rounded first, the idle budget is met at the figure on screen (five pings of $0.09 against $0.45), a rewrite whose turn ends after a later turn on another model is priced at its own model's row, a model with no row of either kind says so, a resumed session is quoted at your row, and a value that does not parse, a negative, zero, missing, extra or quoted number, a row that is no array, a value that is no object, a model named under two spellings, a line break, a tab or any other character outside plain ASCII inside a model name and one bad row beside a good one each leave every built-in price standing with one line saying why.
 
