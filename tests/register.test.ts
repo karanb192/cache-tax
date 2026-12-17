@@ -656,7 +656,7 @@ describe('cache indicator', () => {
           run: async ($, move) => {
             await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
             move('S2')
-            await $.session.start(session)
+            await $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
           },
           keepwarm: 'Keepwarm: off (/keepwarm to arm it for 6h00m)', row: false, forks: 0,
         },
@@ -685,12 +685,13 @@ describe('cache indicator', () => {
           await change.run($, id => { sid = id })
           if (read) g.release()
           await attaching
+          // Read before anything is drawn: a desktop draw is itself word that the app is here and would turn the row on.
+          expect(w.status.at(-1)).toBeUndefined()
           const card = (await $.command.run(run('cache-tax', ''))).text ?? ''
           expect(card.split('\n').find(line => line.startsWith('Keepwarm:'))).toBe(change.keepwarm)
-          const ui = await $.ui.mount({ ...band, surface: 'desktop' })
-          expect(Boolean(await ui.find({ type: 'Svg' }))).toBe(change.row)
-          // The row is the session's choice, so the status entry stays cleared whatever keepwarm does.
-          expect(w.status.at(-1)).toBeUndefined()
+          // A phone draws the row only while the session has one, and its asking turns none on.
+          const phone = await $.ui.mount({ ...band, surface: 'mobile' })
+          expect(Boolean(await phone.find({ type: 'Text', text: /^warm$/ }))).toBe(change.row)
           await clock.advance(55 * MIN)
           expect(w.forks.length).toBe(change.forks)
         })
