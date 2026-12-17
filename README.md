@@ -15,7 +15,7 @@ Cache Tax is a Claude Code mod that refreshes your prompt cache while you step a
 
 <img src="docs/assets/desktop-guard-test-question.png" alt="Real capture of the cache-tax self-test question in the Claude Code Desktop app: cache-tax test, as if cold, rewrite up to 0 tokens at $16/MTok, about $0.00, with Send anyway ($0.00) and Don't send" width="537">
 
-A real capture of the current question in the Claude Code Desktop app on 2.6.2, from the self-test `/cache-tax guard test` in a fresh session with no request yet: it asks "as if cold", so the figures are zero and this is not a real cold send. **Something else** is the app's own third choice, and **Don't send** was chosen.
+Cache Tax 2.6.2 in the Claude Code Desktop app, a real capture. The self-test `/cache-tax guard test` simulated a cold send; this fresh session had zero context, so every estimate reads $0.00, which a session with context would not. **Something else** is Desktop's own third choice, and **Don't send** was chosen.
 
 In one real cold send on 2.1.1, a two-line recap in a 330k-token session triggered a **$6.61 estimate**. After resending, the reported cache write was **$6.28**. These are API-equivalent costs, not extra subscription charges.
 
@@ -163,7 +163,7 @@ What the mode does with a plan reading depends on how recent the reading is:
 
 <a href="docs/assets/cli-card-empty-session.png"><img src="docs/assets/cli-card-empty-session.png" alt="Real capture of the /cache-tax card in a terminal: claude-fable-5-2, State: no request yet this session, Context: 0 tokens, Cold cost: $0.00, Keepwarm: off, Guard: limits, Session: 0 cold writes paid, Main cache: 0 tokens read, Warming: 0 ping receipts"></a>
 
-`/cache-tax` on 2.6.2 in the Claude Code CLI, before the first model request. The empty session has zero context and no warming pings. The guard is set to limits mode.
+The `/cache-tax` card from Cache Tax 2.6.2 in the Claude Code CLI, a real capture taken before the first model request. The empty session has zero context and no warming pings. The guard is set to limits mode.
 
 **The cold-write tally follows cache receipts.** For each request, it estimates the old context written again as the smaller of the reported write and the prior context minus the reported read. A missing tail smaller than 10% of the read is treated as a cache hit. New content on a hit does not count or arm keepwarm; a substantial partial rewrite still can. Each rewrite uses that request's model and price tier. A compaction's summary writes stay out of the tally; a rewrite paid before compaction retains its original context and price.
 
