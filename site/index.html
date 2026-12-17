@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Cache Tax for Claude Code | Keep your prompt cache warm</title>
-  <meta name="description" content="Cache Tax is a Claude Code mod that keeps your prompt cache warm during breaks and shows the estimated rewrite cost before a cold send. Open source, with real session recordings.">
+  <meta name="description" content="Cache Tax is a Claude Code mod that keeps your prompt cache warm during breaks and shows the estimated rewrite cost before a cold send. Open source, with a real session recording.">
   <meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#141413" media="(prefers-color-scheme: dark)">
   <link rel="canonical" href="https://cachetax.aidojo.si/">
@@ -72,13 +72,7 @@
           <a href="assets/keepwarm-receipt.png"><img src="assets/keepwarm-receipt.png" width="2072" height="580" alt="Recorded warming receipt: last ping read 75k tokens, costing $0.02. Open full-size recording." loading="lazy"></a>
           <figcaption>Sonnet 5, 16 September 2026: a 75k-token cache read at $0.02. This recording used the one-minute testing interval on 2.0.0. Its $0.45 rewrite estimate used an older price row; the current build prints $0.30 for the same context. Current versions show the receipt in the row above the prompt in terminal and Desktop sessions. A receipt for this session, not a universal ping price.</figcaption>
         </figure>
-        <details>
-          <summary>See the cold-send refusal</summary>
-          <figure>
-            <a href="assets/refusal.gif"><img src="assets/refusal.gif" width="960" height="540" alt="Recorded cold-send guard showing a $6.61 rewrite estimate. Open full-size recording." loading="lazy"></a>
-            <figcaption>Recorded on 2.1.1, before the 2.1.2 wording change. The estimate was $6.61; the subsequent reported cache write was $6.28. Current wording says “up to” the estimated token count. These are API-equivalent costs, not extra subscription charges.</figcaption>
-          </figure>
-        </details>
+        <p>One real cold send on 2.1.1: the estimate was $6.61, and the cache write reported after resending was $6.28. These are API-equivalent costs, not extra subscription charges.</p>
       </section>
       <section aria-labelledby="install">
         <h2 id="install">Two commands to install.</h2>

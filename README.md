@@ -13,13 +13,11 @@ Cache Tax is a Claude Code mod that refreshes your prompt cache while you step a
 
 **[Install](#install)** · [Website](https://cachetax.aidojo.si/) · [How it works](#how-it-works) · [Costs and limits](#cost-and-the-plan-limit-question) · [Commands](#commands)
 
-![Real recording of cache-tax stopping a cold send with a $6.61 estimate](site/assets/refusal.gif)
-
-A two-line recap in a 330k-token session triggered a **$6.61 estimate**. After resending, the reported cache write was **$6.28**. A real cold send, recorded on 2.1.1: its refusal wording predates the current question, shown below and under [Commands](#commands), which says “up to” the estimated token count. These are API-equivalent costs, not extra subscription charges.
-
 <img src="docs/assets/desktop-guard-test-question.png" alt="Real capture of the cache-tax self-test question in the Claude Code Desktop app: cache-tax test, as if cold, rewrite up to 0 tokens at $16/MTok, about $0.00, with Send anyway ($0.00) and Don't send" width="537">
 
 A real capture of the current question in the Claude Code Desktop app on 2.6.2, from the self-test `/cache-tax guard test` in a fresh session with no request yet: it asks "as if cold", so the figures are zero and this is not a real cold send. **Something else** is the app's own third choice, and **Don't send** was chosen.
+
+In one real cold send on 2.1.1, a two-line recap in a 330k-token session triggered a **$6.61 estimate**. After resending, the reported cache write was **$6.28**. These are API-equivalent costs, not extra subscription charges.
 
 <img src="docs/assets/desktop-warm-row.png" alt="Real capture of the cache-tax row above the prompt in the Claude Code Desktop app: a green cube, warm, keepwarm 2m left, ping in 50m, 109k tokens, 1h rewrite up to $0.11" width="800">
 
@@ -197,8 +195,6 @@ Sonnet 5, 16 September 2026: the status reported **75k tokens read at $0.02**. N
 ## Why a short message can cost so much
 
 When the cached prefix expires, even “give me a recap” can trigger a rewrite of the old context before the answer. Cache Tax's Fable 5.1 price row compares a $20 one-hour write with a $0.25 cache read per million tokens: 80x per token, not 80x total savings. See the [pricing assumptions](#cost-and-the-plan-limit-question) and [Anthropic's price table](https://platform.claude.com/docs/en/about-claude/pricing).
-
-[Watch the 23-second overview](docs/assets/cache-cost-explainer.mp4). Its designed scenes label Fable 5.1 list prices; every terminal and status-line pixel comes from the real refusal recording and keep-warm receipt above. The refusal was recorded on 2.1.1 and the keep-warm crop on 2.0.0.
 
 New to caching? [Anthropic explains how Claude Code uses it](https://code.claude.com/docs/en/prompt-caching).
 
