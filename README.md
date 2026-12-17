@@ -17,6 +17,10 @@ Cache Tax is a Claude Code mod that refreshes your prompt cache while you step a
 
 Cache Tax 2.6.2 in the Claude Code Desktop app, a real capture. The self-test `/cache-tax guard test` simulated a cold send; this fresh session had zero context, so every estimate reads $0.00; estimates depend on the session's context. **Something else** is Desktop's own third choice, and **Don't send** was chosen.
 
+<a href="docs/assets/cli-guard-test-question.png"><img src="docs/assets/cli-guard-test-question.png" alt="Real capture of the same cache-tax self-test question in the Claude Code CLI: Ask, Cache Tax, cache-tax test, as if cold, rewrite up to 0 tokens at $16/MTok, about $0.00, with Send anyway ($0.00) highlighted, Don't send and Type something else"></a>
+
+The same self-test in the Claude Code CLI on Cache Tax 2.6.2, a real capture. The session had empty context, so the $0.00 figures are not a real cost event. Claude Code highlights the first option and adds **Type something else**; **Don't send** was chosen.
+
 In one real cold send on 2.1.1, a two-line recap in a 330k-token session triggered a **$6.61 estimate**. After resending, the reported cache write was **$6.28**. These are API-equivalent costs, not extra subscription charges.
 
 <img src="docs/assets/desktop-warm-row.png" alt="Real capture of the cache-tax row above the prompt in the Claude Code Desktop app: a green cube, warm, keepwarm 2m left, ping in 50m, 109k tokens, 1h rewrite up to $0.11" width="800">
