@@ -47,7 +47,7 @@ const LONG_PROMPT_TOKENS = 100000
 
 type Price = [number, number, number]
 
-// $ per million tokens, [cache read, 1h cache write, output], list prices November 2026.
+// $ per million tokens, [cache read, 1h cache write, output], list prices December 2026.
 // A model is priced only when its id, less the spellings familyOf() strips, is one of these keys: a version this
 // table does not list gets no price, never the row of an older one.
 const OPUS_4_5: Price = [0.5, 10, 25]
@@ -61,6 +61,7 @@ const PRICES: Record<string, Price> = {
   'mythos-5-1': [0.25, 20, 50],
   'fable-5': [1, 20, 50],
   'mythos-5': [1, 20, 50],
+  'opus-5-6': [0.2, 8, 20],
   'opus-5-5': [0.2, 8, 20],
   'opus-5': [0.5, 10, 25],
   'opus-4-8': OPUS_4_5,
@@ -70,6 +71,7 @@ const PRICES: Record<string, Price> = {
   'opus-4-1': OPUS_4,
   'opus-4-0': OPUS_4,
   'opus-4': OPUS_4,
+  'sonnet-5-6': [0.1, 4, 10],
   'sonnet-5-5': [0.1, 4, 10],
   'sonnet-5': [0.2, 4, 10],
   'sonnet-4-6': SONNET_4,
@@ -1301,7 +1303,8 @@ async function reseat($: EngineInterface, s: State) {
   // seated under the old id, and a window opened meanwhile waits in memory for the id it belongs to.
   if (id === s.endingSid) return
   const now = await seat($, s, id)
-  if (s.always) await startWindow($, s, s.alwaysMs, PING_AFTER_MS)
+  // Always is a floor here too: a longer window carried through a resume keeps its own end. A /clear left none.
+  if (s.always) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS)
   // A window carried over, or armed while the conversation was ending, is written under this id.
   else if (s.deadline) await startWindow($, s, s.deadline - now, s.every)
   else updateStatus($, s, now)
@@ -1737,7 +1740,8 @@ export const register: Register = (on, options) => {
       s.every = typeof savedEvery === 'number' && savedEvery >= MIN_PING_MS && savedEvery < TTL_MS ? savedEvery : PING_AFTER_MS
       s.always = stored > 0
       if (stored) s.alwaysMs = stored
-      if (s.always) await startWindow($, s, s.alwaysMs, PING_AFTER_MS)
+      // A longer window armed by hand outlives the restart, as it does each turn.
+      if (s.always) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS)
       else if (s.deadline) await arm($, s)
     }
     await $.command.register({

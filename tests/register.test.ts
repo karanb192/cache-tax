@@ -2140,8 +2140,10 @@ describe('store per session', () => {
 
 describe('prices', () => {
   for (const [model, cold, warmTurn, pings] of [
+    ['claude-opus-5-6', '1.60', '0.04', 40],
     ['claude-opus-5-5', '1.60', '0.04', 40],
     ['claude-opus-5', '2.00', '0.10', 20],
+    ['claude-sonnet-5-6', '0.80', '0.02', 40],
     ['claude-sonnet-5-5', '0.80', '0.02', 40],
     ['claude-haiku-5-5', '0.20', '0.01', 20],
     ['claude-fable-5-2', '3.20', '0.04', 80],
@@ -2177,7 +2179,7 @@ describe('prices', () => {
     })
   }
 
-  for (const model of ['claude-fable-5-3', 'claude-opus-5-6', 'claude-opus-4-9', 'claude-sonnet-6', 'claude-sonnet-4-7', 'claude-haiku-6',
+  for (const model of ['claude-fable-5-3', 'claude-opus-5-7', 'claude-opus-4-9', 'claude-sonnet-6', 'claude-sonnet-4-7', 'claude-haiku-6',
     'claude-haiku-5-5-extra', 'claude-opus-5-5-extra', 'not-claude-opus-5-5', 'claude-3-haiku-20240307', 'anthropic.claude-opus-5-5-v1-extra']) {
     test(`${model}, a version the table does not list, borrows no other row`, async ($, on) => {
       mock.clock(on, { now: START })
@@ -4540,6 +4542,34 @@ describe('always with a window of its own', () => {
     sid = 'S2'
     await $.classic.SessionStart({ source: 'clear' })
     expect(store.get('deadline:S2')).toBe(START + 24 * HOUR)
+  })
+
+  for (const [left, kept] of [[30, 30], [6, 24]] as const) {
+    test(`a restart ${left > 24 ? 'keeps' : 'stretches'} a window with ${left}h left`, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = always24h().set('deadline:S1', START + left * HOUR)
+      world(on, [], { store })
+      await $.session.start(session)
+      expect(store.get('deadline:S1')).toBe(START + kept * HOUR)
+    })
+  }
+
+  test('a longer window is carried through an in-process resume, and ends with a /clear', async ($, on) => {
+    mock.clock(on, { now: START })
+    let sid = 'S1'
+    const store = always24h()
+    world(on, [], { store, sid: () => sid })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '30h'))
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    expect(store.get('deadline:S2')).toBe(START + 30 * HOUR)
+    await $.session.end({ reason: 'clear', sessionId: 'S2', resume: { id: 'S2' } })
+    sid = 'S3'
+    await $.classic.SessionStart({ source: 'clear', session_id: 'S3' })
+    expect(store.get('deadline:S3')).toBe(START + 24 * HOUR)
   })
 
   test('bare /keepwarm always goes back to six hours', async ($, on) => {

@@ -13,15 +13,19 @@ from pathlib import Path
 URI = "ui://cache-tax/footer"
 DEFAULTS = {"warn_after_minutes": 360, "warn_tokens": 50_000}
 # Standard credits per million input tokens (ordinary, cached).
-# https://learn.chatgpt.com/docs/pricing, 2026-12-16
+# https://learn.chatgpt.com/docs/pricing, 2026-12-22
 RATES = {
     "gpt-6.3-astra": (200, 10),
     "gpt-6.2-astra": (200, 10),
     "gpt-6-astra": (250, 25),
     "gpt-6.2-sol": (50, 2.5),
     "gpt-6.1-sol": (50, 2.5),
-    "gpt-6-sol": (50, 2.5),
+    "gpt-6-sol": (50, 5),
     "gpt-6.1-terra": (25, 1.25),
+    "gpt-6-luna": (2.5, 0.25),
+    "gpt-5.6-sol": (125, 12.5),
+    "gpt-5.6-terra": (50, 5),
+    "gpt-5.6-luna": (5, 0.5),
 }
 
 
