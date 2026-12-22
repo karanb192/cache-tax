@@ -374,12 +374,6 @@ function fmtUsd(usd: number | null): string {
   return usd == null ? 'n/a' : '$' + (usd >= 100 ? usd.toFixed(0) : usd.toFixed(2))
 }
 
-/** A price that may be a fraction of a cent, such as one ping's: two significant digits under ten cents. */
-function fmtSmallUsd(usd: number): string {
-  if (usd >= 0.0995 || usd <= 0) return fmtUsd(usd)
-  return usd < 0.0001 ? 'under $0.0001' : '$' + usd.toPrecision(2)
-}
-
 function fmtTok(n: number): string {
   if (n < 1000) return String(n)
   const thousands = Math.round(n / 1000)
@@ -1560,13 +1554,19 @@ function estimateText(s: State, now: number, windowMs: number): string {
   if (exhausted) p = plan(true)
   if (!p.due) return ''
   const lead = exhausted ? '\nThis break has reached the idle spending limit, so pings resume after your next turn. From then: estimated ' : p.afterTurn ? '\nFrom your next turn: estimated ' : '\nEstimated '
-  if (!p.sent) return `\nNo ping goes out: one, about ${fmtSmallUsd(each)}, already reaches the idle spending limit. A cold write costs ${fmtSmallUsd(cold)}`
   const total = p.sent * each + warm
-  const verdict = reaches(total, cold) ? `costing ${fmtSmallUsd(Math.max(0, total - cold))} more` : `saving ${fmtSmallUsd(cold - total)}`
-  const summary = `${lead}${fmtSmallUsd(total)} (${p.sent} ping${p.sent === 1 ? '' : 's'} + warm send) instead of ${fmtSmallUsd(cold)} (cold write), ${verdict}`
+  // One precision for the whole summary, finer when the pings cost under a cent, and the difference is taken between
+  // the amounts as shown, so the line adds up.
+  const digits = total < 0.01 ? 4 : 2
+  const show = (usd: number) => '$' + usd.toFixed(digits)
+  const shown = (usd: number) => Number(usd.toFixed(digits))
+  if (!p.sent) return `\nNo ping goes out: one, about ${show(each)}, already reaches the idle spending limit. A cold write costs ${show(cold)}`
+  const saved = shown(cold) - shown(total)
+  const verdict = saved > 0 ? `saving ${show(saved)}` : `costing ${show(-saved)} more`
+  const summary = `${lead}${show(total)} (${p.sent} ping${p.sent === 1 ? '' : 's'} + warm turn) instead of ${show(cold)} (cold write), ${verdict}`
   if (p.sent === p.due || p.warmFor >= windowMs) return summary
   return `${summary}, if you are back within ${fmtDuration(p.warmFor)}.\n` +
-    `After that the cache is cold, since the idle spending limit allows ${p.sent} of ${p.due} pings; coming back then costs ${fmtSmallUsd(p.sent * each + cold)} (pings + cold write)`
+    `After that the cache is cold, since the idle spending limit allows ${p.sent} of ${p.due} pings; coming back then costs ${show(p.sent * each + cold)} (pings + cold write)`
 }
 
 // A /keepwarm off after `offs` was read wins: the window it cancelled is not written back. A caller that awaited

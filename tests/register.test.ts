@@ -1970,7 +1970,7 @@ describe('keepwarm', () => {
     await $.turn.complete(turn())
     await clock.advance(15 * 24 * HOUR)
     const r = await $.command.run(run('keepwarm', ''))
-    expect(r.text).toBe('keepwarm on for 6h00m. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit\nFrom your next turn: estimated $0.40 (7 pings + warm send) instead of $4.01 (cold write), saving $3.61')
+    expect(r.text).toBe('keepwarm on for 6h00m. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit\nFrom your next turn: estimated $0.40 (7 pings + warm turn) instead of $4.01 (cold write), saving $3.61')
     expect(w.status.at(-1)).toBe('keepwarm paused · cold now, no pings until the next turn · window ends in 6h00m · 201k tokens · 1h rewrite up to $4.01')
     await clock.advance(1 * MIN)
     expect(w.forks.length).toBe(0)
@@ -2001,7 +2001,7 @@ describe('keepwarm', () => {
     await clock.advance(1 * MIN)
     expect(w.forks.length).toBe(0)
     const r = await $.command.run(run('keepwarm', 'always'))
-    expect(r.text).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit\nFrom your next turn: estimated $0.40 (7 pings + warm send) instead of $4.01 (cold write), saving $3.61')
+    expect(r.text).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit\nFrom your next turn: estimated $0.40 (7 pings + warm turn) instead of $4.01 (cold write), saving $3.61')
     await clock.advance(60 * MIN)
     expect(w.forks.length).toBe(0)
     await $.turn.complete(turn())
@@ -7303,7 +7303,7 @@ describe('the cache lifetime Claude Code reports', () => {
     const w = world(on, [warm], { ...big, promptCache: hour(START + 40 * MIN) })
     await $.session.start(session)
     await $.turn.complete(turn())
-    expect((await $.command.run(run('keepwarm', '6h'))).text).toBe('keepwarm on for 6h00m. The cache lapses in 40m, before a ping is due, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit\nFrom your next turn: estimated $0.40 (7 pings + warm send) instead of $4.00 (cold write), saving $3.60')
+    expect((await $.command.run(run('keepwarm', '6h'))).text).toBe('keepwarm on for 6h00m. The cache lapses in 40m, before a ping is due, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit\nFrom your next turn: estimated $0.40 (7 pings + warm turn) instead of $4.00 (cold write), saving $3.60')
     expect(w.status.at(-1)).toBe('keepwarm 6h00m left · the cache lapses in 40m, before a ping is due · 200k tokens · 1h rewrite up to $4.00')
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(0)
@@ -9373,7 +9373,7 @@ describe('the estimate in the arming reply', () => {
     await $.turn.complete(turn())
     await clock.advance(20 * MIN)
     const r = await $.command.run(run('keepwarm', '5h30m'))
-    expect(r.text).toMatch(/\nEstimated \$0\.35 \(6 pings \+ warm send\) instead of \$4\.01 \(cold write\), saving \$3\.66$/)
+    expect(r.text).toMatch(/\nEstimated \$0\.35 \(6 pings \+ warm turn\) instead of \$4\.01 \(cold write\), saving \$3\.66$/)
     await clock.advance(6 * HOUR)
     expect(w.forks.length).toBe(6)
   })
@@ -9385,7 +9385,7 @@ describe('the estimate in the arming reply', () => {
     await $.turn.complete(small(OPUS))
     // $0.10 a ping against a $2.00 rewrite and floor 2: the tenth would reach $1.00.
     const r = await $.command.run(run('keepwarm', '24h'))
-    expect(r.text).toMatch(/\nEstimated \$1\.00 \(9 pings \+ warm send\) instead of \$2\.00 \(cold write\), saving \$1\.00, if you are back within 8h30m\.\nAfter that the cache is cold, since the idle spending limit allows 9 of 28 pings; coming back then costs \$2\.90 \(pings \+ cold write\)$/)
+    expect(r.text).toMatch(/\nEstimated \$1\.00 \(9 pings \+ warm turn\) instead of \$2\.00 \(cold write\), saving \$1\.00, if you are back within 8h30m\.\nAfter that the cache is cold, since the idle spending limit allows 9 of 28 pings; coming back then costs \$2\.90 \(pings \+ cold write\)$/)
     await clock.advance(24 * HOUR)
     expect(w.forks.length).toBe(9)
   })
@@ -9398,7 +9398,7 @@ describe('the estimate in the arming reply', () => {
     await $.command.run(run('keepwarm', '6h'))
     await clock.advance(5 * HOUR)
     expect(w.forks.length).toBe(6)
-    expect((await $.command.run(run('keepwarm', '24h'))).text).toMatch(/\(3 pings \+ warm send\).* if you are back within 3h30m\.\n.*allows 3 of 28 pings/)
+    expect((await $.command.run(run('keepwarm', '24h'))).text).toMatch(/\(3 pings \+ warm turn\).* if you are back within 3h30m\.\n.*allows 3 of 28 pings/)
     await clock.advance(24 * HOUR)
     expect(w.forks.length).toBe(9)
   })
@@ -9408,7 +9408,24 @@ describe('the estimate in the arming reply', () => {
     world(on, [], { model: OPUS })
     await $.session.start(session)
     await $.turn.complete(small(OPUS))
-    expect((await $.command.run(run('keepwarm', '24h'))).text).toMatch(/\nEstimated \$2\.90 \(28 pings \+ warm send\) instead of \$2\.00 \(cold write\), costing \$0\.90 more$/)
+    expect((await $.command.run(run('keepwarm', '24h'))).text).toMatch(/\nEstimated \$2\.90 \(28 pings \+ warm turn\) instead of \$2\.00 \(cold write\), costing \$0\.90 more$/)
+  })
+
+  test('the amounts shown add up, though each is rounded', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start(session)
+    // $0.1062 against $0.944 differ by $0.8378, which alone would round to $0.84.
+    await $.turn.complete(small('claude-fable-5-2', 59000))
+    expect((await $.command.run(run('keepwarm', '7h'))).text).toMatch(/\nEstimated \$0\.11 \(8 pings \+ warm turn\) instead of \$0\.94 \(cold write\), saving \$0\.83$/)
+  })
+
+  test('amounts under a cent keep one finer precision', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start(session)
+    await $.turn.complete(small('claude-haiku-5-5', 50000))
+    expect((await $.command.run(run('keepwarm', '6h'))).text).toMatch(/\nEstimated \$0\.0040 \(7 pings \+ warm turn\) instead of \$0\.0100 \(cold write\), saving \$0\.0060$/)
   })
 
   test('/keepwarm always carries it for one break', async ($, on) => {
@@ -9416,7 +9433,7 @@ describe('the estimate in the arming reply', () => {
     world(on, [])
     await $.session.start(session)
     await $.turn.complete(turn())
-    expect((await $.command.run(run('keepwarm', 'always'))).text).toMatch(/\nEstimated \$0\.40 \(7 pings \+ warm send\) instead of \$4\.01/)
+    expect((await $.command.run(run('keepwarm', 'always'))).text).toMatch(/\nEstimated \$0\.40 \(7 pings \+ warm turn\) instead of \$4\.01/)
   })
 
   test('without a context, a price row or a ping it invents no figure', async ($, on) => {
