@@ -2140,8 +2140,10 @@ describe('store per session', () => {
 
 describe('prices', () => {
   for (const [model, cold, warmTurn, pings] of [
+    ['claude-opus-5-6', '1.60', '0.04', 40],
     ['claude-opus-5-5', '1.60', '0.04', 40],
     ['claude-opus-5', '2.00', '0.10', 20],
+    ['claude-sonnet-5-6', '0.80', '0.02', 40],
     ['claude-sonnet-5-5', '0.80', '0.02', 40],
     ['claude-haiku-5-5', '0.20', '0.01', 20],
     ['claude-fable-5-2', '3.20', '0.04', 80],
@@ -2177,7 +2179,7 @@ describe('prices', () => {
     })
   }
 
-  for (const model of ['claude-fable-5-3', 'claude-opus-5-6', 'claude-opus-4-9', 'claude-sonnet-6', 'claude-sonnet-4-7', 'claude-haiku-6',
+  for (const model of ['claude-fable-5-3', 'claude-opus-5-7', 'claude-opus-4-9', 'claude-sonnet-6', 'claude-sonnet-4-7', 'claude-haiku-6',
     'claude-haiku-5-5-extra', 'claude-opus-5-5-extra', 'not-claude-opus-5-5', 'claude-3-haiku-20240307', 'anthropic.claude-opus-5-5-v1-extra']) {
     test(`${model}, a version the table does not list, borrows no other row`, async ($, on) => {
       mock.clock(on, { now: START })
