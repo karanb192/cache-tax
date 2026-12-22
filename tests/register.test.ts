@@ -39,14 +39,14 @@ type PromptCacheFixture = { isWarm?: boolean; expiresAt?: unknown; ttl?: string;
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; keysGate?: () => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
     on('store.get', async ($, e) => { const value = store.get(e.key); await opts.storeGate?.('get', e.key); return { value } })
     on('store.set', async ($, e) => { await opts.storeGate?.('set', e.key); store.set(e.key, e.value); return { value: undefined } })
     on('store.delete', async ($, e) => { await opts.storeGate?.('delete', e.key); store.delete(e.key); return { value: undefined } })
-    on('store.keys', () => ({ value: [...store.keys()] }))
+    on('store.keys', async () => { const value = [...store.keys()]; await opts.keysGate?.(); return { value } })
   } else mock.store(on, {})
   const reads = { theme: 0, env: 0 }
   on('env.get', async ($, e) => { reads.env++; await opts.envGate?.(); return { value: e.name === 'NO_COLOR' && opts.noColor ? '1' : undefined } })
@@ -9459,5 +9459,229 @@ describe('keepwarm until a time', () => {
     const time = { day: null, hour: new Date(back).getHours(), minute: 30 }
     expect(clockTimeAt(time, back - HOUR)).toBe(back - 30 * MIN)
     expect(clockTimeAt(time, back)).toBe(back + 30 * MIN)
+  })
+})
+
+describe('/cache-tax prune', () => {
+  const NOW = 1000 * HOUR
+  const WEEK = 168 * HOUR
+  const stale = NOW - WEEK - 1
+  const open = NOW + 90 * MIN
+  const receipt = { at: 1 }
+  const prune = run('cache-tax', 'prune')
+
+  test('removes the keys of windows that ended more than 168 hours ago, and nothing else', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const kept: Array<[string, unknown]> = [
+      ['acked:old', 123],
+      ['deadline:edge', NOW - WEEK], ['warm:edge', receipt],
+      ['deadline:recent', NOW - HOUR], ['every:recent', 5 * MIN],
+      ['deadline:open', open], ['warm:open', receipt],
+      ['deadline:odd', 'soon'], ['warm:orphan', receipt], ['every:orphan', 5 * MIN],
+      ['guard', 'warn'],
+    ]
+    const store = new Map<string, unknown>([
+      ['deadline:old', stale], ['every:old', 5 * MIN], ['warm:old', receipt],
+      ['deadline:older', 1], ...kept,
+    ])
+    world(on, [], { store })
+    await $.session.start(session)
+    expect((await $.command.run(prune)).text).toBe('removed 2 windows that ended more than 168 hours ago (keys deleted: 2 deadline, 1 ping period, 1 warm ping)')
+    expect([...store]).toEqual(kept)
+  })
+
+  test('a window renewed while the prune runs keeps all of its keys', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch()
+    const store = new Map<string, unknown>([['deadline:a', stale], ['deadline:b', stale], ['warm:b', receipt], ['every:b', MIN]])
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'deadline:a') { held.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    const renewed: Array<[string, unknown]> = [['deadline:b', open], ['warm:b', { at: NOW }], ['every:b', 5 * MIN]]
+    for (const [key, value] of renewed) store.set(key, value)
+    release.open()
+    expect((await pruning).text).toContain('removed 1 window that')
+    expect([...store]).toEqual(renewed)
+  })
+
+  test('a window written again after its deadline was deleted keeps the keys beside it', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    // The renewal lands as the delete does, so the next thing the prune reads is the new window.
+    class Renewing extends Map<string, unknown> {
+      override delete(key: string) {
+        const had = super.delete(key)
+        if (key === 'deadline:a') this.set(key, open)
+        return had
+      }
+    }
+    const store = new Renewing([['deadline:a', stale], ['every:a', 5 * MIN], ['warm:a', receipt]])
+    world(on, [], { store })
+    await $.session.start(session)
+    await $.command.run(prune)
+    expect(store.get('deadline:a')).toBe(open)
+    expect(store.get('every:a')).toBe(5 * MIN)
+    expect(store.get('warm:a')).toEqual(receipt)
+  })
+
+  test('a conversation resumed into while the prune reads its deadline is left alone', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch()
+    let sid = 'S1'
+    const store = new Map<string, unknown>([['deadline:S2', stale], ['warm:S2', receipt]])
+    world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'deadline:S2') { held.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    release.open()
+    expect((await pruning).text).toBe('no keys were removed for windows that ended more than 168 hours ago')
+    expect([...store]).toEqual([['deadline:S2', stale], ['warm:S2', receipt]])
+  })
+
+  for (const kind of ['deadline', 'every', 'warm'] as const) {
+    test(`/keepwarm does not wait on the prune's delete of the ${kind} key`, async ($, on) => {
+      mock.clock(on, { now: NOW })
+      const held = latch(), release = latch()
+      let sid = 'S1', first = true
+      const store = new Map<string, unknown>([['deadline:S2', stale], ['every:S2', 5 * MIN], ['warm:S2', receipt]])
+      world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+        if (first && op === 'delete' && key === `${kind}:S2`) { first = false; held.open(); await release.wait }
+      } })
+      await $.session.start(session)
+      const pruning = $.command.run(prune)
+      await held.wait
+      await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+      sid = 'S2'
+      await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+      // Queued behind the prune's delete of the same key, this would never come back.
+      expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off')
+      release.open()
+      await pruning
+    })
+  }
+
+  test('a window written while its ping period is being deleted keeps its warm-ping record', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch()
+    const store = new Map<string, unknown>([['deadline:a', stale], ['every:a', 5 * MIN], ['warm:a', receipt]])
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'every:a') { held.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    store.set('deadline:a', open)
+    store.set('warm:a', { at: NOW })
+    release.open()
+    await pruning
+    expect([...store.keys()].sort()).toEqual(['deadline:a', 'warm:a'])
+    expect(store.get('warm:a')).toEqual({ at: NOW })
+  })
+
+  test('a window the current session is still writing keeps its ping period', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch(), writing = latch(), written = latch()
+    let sid = 'S1'
+    const store = new Map<string, unknown>([['deadline:S2', stale], ['every:S2', 5 * MIN]])
+    world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'deadline:S2') { held.open(); await release.wait }
+      if (op === 'set' && key === 'deadline:S2') { writing.open(); await written.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    // The period lands first, so the prune finds no deadline yet beside a period that is new.
+    const arming = $.command.run(run('keepwarm', '2h every 2m'))
+    await writing.wait
+    release.open()
+    await pruning
+    written.open()
+    await arming
+    expect(store.get('every:S2')).toBe(2 * MIN)
+    expect(store.get('deadline:S2')).toBe(NOW + 2 * HOUR)
+  })
+
+  test('a conversation still being ended is left alone', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch()
+    let sid = 'S1'
+    const store = new Map<string, unknown>([['deadline:S2', stale]])
+    world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'deadline:S2') { held.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    await $.session.end({ reason: 'resume', sessionId: 'S2', resume: { id: 'S2' } })
+    // Another process arms it again while the prune still holds the old answer.
+    store.set('deadline:S2', open)
+    release.open()
+    await pruning
+    expect(store.get('deadline:S2')).toBe(open)
+  })
+
+  test('a conversation left with a write still out keeps what that write belongs to', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const writing = latch(), written = latch()
+    let sid = 'S1'
+    const store = new Map<string, unknown>([['deadline:S2', stale]])
+    world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'set' && key === 'deadline:S2') { writing.open(); await written.wait }
+    } })
+    await $.session.start(session)
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    store.set('deadline:S2', stale)
+    const arming = $.command.run(run('keepwarm', '2h every 2m'))
+    await writing.wait
+    sid = 'S3'
+    await $.session.start(session)
+    expect((await $.command.run(prune)).text).toBe('no keys were removed for windows that ended more than 168 hours ago')
+    written.open()
+    await arming
+    expect(store.get('every:S2')).toBe(2 * MIN)
+  })
+
+  test('a failed delete keeps that window\'s other keys and goes on to the next', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const store = new Map<string, unknown>([['deadline:a', stale], ['warm:a', receipt], ['deadline:b', stale], ['warm:b', receipt]])
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'deadline:a') throw new Error('store unavailable')
+    } })
+    await $.session.start(session)
+    expect((await $.command.run(prune)).text).toBe('removed 1 window that ended more than 168 hours ago (keys deleted: 1 deadline, 0 ping period, 1 warm ping). The store failed on 1 window, so some old keys may be left')
+    expect([...store.keys()]).toEqual(['deadline:a', 'warm:a'])
+  })
+
+  test('removes nothing when the store cannot be listed', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const store = new Map<string, unknown>([['deadline:a', stale]])
+    world(on, [], { store, keysGate: async () => { throw new Error('store unavailable') } })
+    await $.session.start(session)
+    expect((await $.command.run(prune)).text).toBe('prune could not list the stored keys, so nothing was removed')
+    expect(store.has('deadline:a')).toBe(true)
+  })
+
+  test('removes nothing when given another word', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const store = new Map<string, unknown>([['deadline:a', stale]])
+    world(on, [], { store })
+    await $.session.start(session)
+    expect((await $.command.run(run('cache-tax', 'prune all'))).text).toBe('/cache-tax prune takes no other words; nothing was removed')
+    expect(store.has('deadline:a')).toBe(true)
   })
 })
