@@ -1257,7 +1257,8 @@ async function reseat($: EngineInterface, s: State) {
   // seated under the old id, and a window opened meanwhile waits in memory for the id it belongs to.
   if (id === s.endingSid) return
   const now = await seat($, s, id)
-  if (s.always) await startWindow($, s, s.alwaysMs, PING_AFTER_MS)
+  // Always is a floor here too: a longer window carried through a resume keeps its own end. A /clear left none.
+  if (s.always) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS)
   // A window carried over, or armed while the conversation was ending, is written under this id.
   else if (s.deadline) await startWindow($, s, s.deadline - now, s.every)
   else updateStatus($, s, now)
@@ -1693,7 +1694,8 @@ export const register: Register = (on, options) => {
       s.every = typeof savedEvery === 'number' && savedEvery >= MIN_PING_MS && savedEvery < TTL_MS ? savedEvery : PING_AFTER_MS
       s.always = stored > 0
       if (stored) s.alwaysMs = stored
-      if (s.always) await startWindow($, s, s.alwaysMs, PING_AFTER_MS)
+      // A longer window armed by hand outlives the restart, as it does each turn.
+      if (s.always) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS)
       else if (s.deadline) await arm($, s)
     }
     await $.command.register({
