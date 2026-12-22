@@ -3,7 +3,7 @@ import type { Engine, Plugin, TestBody } from 'claude-code/testing'
 import type { CommandRunInput, ConfigSetInput, ModelForkResult, On, PromptSubmitInput, RenderPropsOf, SessionRateLimit, SessionStartInput, TurnCompleteInput, TurnUsage } from 'claude-code'
 
 import { statusIcons } from '../hooks/status-icons'
-import { autoWarmFrom, fmtDuration, freshState, parseDuration, pingFloorFrom, pricesFrom, readSurfaces, resetForClear, seedFromResume } from '../hooks/register'
+import { autoWarmFrom, clockTimeAt, fmtClockTime, fmtDuration, freshState, parseClockTime, parseDuration, pingFloorFrom, pricesFrom, readSurfaces, resetForClear, seedFromResume } from '../hooks/register'
 
 tier('user')
 
@@ -1970,7 +1970,7 @@ describe('keepwarm', () => {
     await $.turn.complete(turn())
     await clock.advance(15 * 24 * HOUR)
     const r = await $.command.run(run('keepwarm', ''))
-    expect(r.text).toBe('keepwarm on for 6h00m. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit')
+    expect(r.text).toBe('keepwarm on for 6h00m. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit\nFrom your next turn: estimated $0.40 (7 pings + warm send) instead of $4.01 (cold write), saving $3.61')
     expect(w.status.at(-1)).toBe('keepwarm paused · cold now, no pings until the next turn · window ends in 6h00m · 201k tokens · 1h rewrite up to $4.01')
     await clock.advance(1 * MIN)
     expect(w.forks.length).toBe(0)
@@ -2001,7 +2001,7 @@ describe('keepwarm', () => {
     await clock.advance(1 * MIN)
     expect(w.forks.length).toBe(0)
     const r = await $.command.run(run('keepwarm', 'always'))
-    expect(r.text).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit')
+    expect(r.text).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit\nFrom your next turn: estimated $0.40 (7 pings + warm send) instead of $4.01 (cold write), saving $3.61')
     await clock.advance(60 * MIN)
     expect(w.forks.length).toBe(0)
     await $.turn.complete(turn())
@@ -2484,7 +2484,7 @@ describe('keepwarm input', () => {
       const reply = await $.command.run(run('keepwarm', args))
       expect(reply.text).toBe(args.startsWith('off ') ? 'off takes no other words; keepwarm is unchanged'
         : args.startsWith('status ') ? 'status takes no other words; keepwarm is unchanged'
-        : 'keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, or status; keepwarm is unchanged')
+        : 'keepwarm takes a window from 1m to 168h, such as 6h, 90m or 2h30m, a time such as 19:00 or 2026-12-23 08:30, or always, off, or status; keepwarm is unchanged')
       expect([...store]).toEqual(before)
       expect(writes).toEqual([])
       expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/24h00m left · ping in 50m/)
@@ -2562,7 +2562,7 @@ describe('keepwarm input', () => {
       world(on, [])
       await $.session.start(session)
       const r = await $.command.run(run('keepwarm', args))
-      expect(r.text).toBe('keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, or status; keepwarm is unchanged')
+      expect(r.text).toBe('keepwarm takes a window from 1m to 168h, such as 6h, 90m or 2h30m, a time such as 19:00 or 2026-12-23 08:30, or always, off, or status; keepwarm is unchanged')
     })
   }
 
@@ -3840,7 +3840,7 @@ describe('always, from the PR review', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     const r = await $.command.run(run('keepwarm', '48h every 2m'))
-    expect(r.text).toMatch(/Always is on, so your next turn makes it at least 6h00m at one ping per 50m$/)
+    expect(r.text).toMatch(/Always is on, so your next turn makes it at least 6h00m at one ping per 50m\nEstimated /)
     await $.turn.complete(turn())
     expect(store.get('deadline:S1')).toBe(START + 48 * HOUR)
     expect(store.has('every:S1')).toBe(false)
@@ -7303,7 +7303,7 @@ describe('the cache lifetime Claude Code reports', () => {
     const w = world(on, [warm], { ...big, promptCache: hour(START + 40 * MIN) })
     await $.session.start(session)
     await $.turn.complete(turn())
-    expect((await $.command.run(run('keepwarm', '6h'))).text).toBe('keepwarm on for 6h00m. The cache lapses in 40m, before a ping is due, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit')
+    expect((await $.command.run(run('keepwarm', '6h'))).text).toBe('keepwarm on for 6h00m. The cache lapses in 40m, before a ping is due, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit\nFrom your next turn: estimated $0.40 (7 pings + warm send) instead of $4.00 (cold write), saving $3.60')
     expect(w.status.at(-1)).toBe('keepwarm 6h00m left · the cache lapses in 40m, before a ping is due · 200k tokens · 1h rewrite up to $4.00')
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(0)
@@ -9254,5 +9254,179 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
     expect(w.entered).toEqual(['hi'])
     expect(asked.length).toBe(3)
+  })
+})
+
+describe('keepwarm until a time', () => {
+  // Local time, as a person types it, so these hold in any time zone.
+  const at = (day: number, hour: number, minute = 0) => new Date(2026, 11, day, hour, minute).getTime()
+  const NOW = at(22, 13, 48)
+
+  test('parses a time, and a date with a time, and nothing else', () => {
+    expect(parseClockTime('19:00')).toEqual({ day: null, hour: 19, minute: 0 })
+    expect(parseClockTime('7:05')).toEqual({ day: null, hour: 7, minute: 5 })
+    expect(parseClockTime('2026-12-23 08:30')).toEqual({ day: [2026, 12, 23], hour: 8, minute: 30 })
+    expect(parseClockTime('2026-12-23T08:30')).toEqual({ day: [2026, 12, 23], hour: 8, minute: 30 })
+    for (const text of ['24:00', '19:60', '19', '19:0', '2026-02-30 10:00', '2026-13-01 10:00', '2026-12-23', '23-12-2026 08:30', '6h']) expect(parseClockTime(text)).toBe(null)
+  })
+
+  test('a bare time is its next occurrence, over a month end too', () => {
+    const time = parseClockTime('09:00')!
+    expect(clockTimeAt(time, at(22, 8, 59))).toBe(at(22, 9))
+    expect(clockTimeAt(time, at(22, 9))).toBe(at(23, 9))
+    expect(clockTimeAt(time, at(31, 10))).toBe(new Date(2027, 0, 1, 9).getTime())
+    expect(fmtClockTime(at(22, 19), NOW)).toBe('19:00')
+    expect(fmtClockTime(at(23, 9), NOW)).toBe('2026-12-23 09:00')
+  })
+
+  for (const [args, deadline, reply] of [
+    ['19:00', at(22, 19), /^keepwarm on until 19:00 \(5h12m\), a ping 50m after/],
+    ['09:15', at(23, 9, 15), /^keepwarm on until 2026-12-23 09:15 \(19h27m\), a ping 50m after/],
+    ['2026-12-24 08:30', at(24, 8, 30), /^keepwarm on until 2026-12-24 08:30 \(42h42m\), a ping 50m after/],
+    ['2026-12-22T19:00 every 10m', at(22, 19), /^keepwarm on until 19:00 \(5h12m\), a ping 10m after/],
+  ] as const) {
+    test(`/keepwarm ${args} arms at once until that moment`, async ($, on) => {
+      mock.clock(on, { now: NOW })
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      expect((await $.command.run(run('keepwarm', args))).text).toMatch(reply)
+      expect(store.get('deadline:S1')).toBe(deadline)
+      expect(store.get('every:S1')).toBe(args.endsWith('every 10m') ? 10 * MIN : undefined)
+    })
+  }
+
+  for (const [args, reply] of [
+    ['2026-12-22 13:00', '13:00 has already passed; keepwarm is unchanged'],
+    ['2026-12-21 13:00', '2026-12-21 13:00 has already passed; keepwarm is unchanged'],
+    ['2027-01-20 08:00', '2027-01-20 08:00 is 28d 18h away, and keepwarm takes at most 168h; keepwarm is unchanged'],
+    ['19:00 off', 'keepwarm takes a window from 1m to 168h, such as 6h, 90m or 2h30m, a time such as 19:00 or 2026-12-23 08:30, or always, off, or status; keepwarm is unchanged'],
+    ['always 19:00', 'always takes one window from 1h to 168h, such as always 24h'],
+  ] as const) {
+    test(`/keepwarm ${args} is refused and leaves the window alone`, async ($, on) => {
+      mock.clock(on, { now: NOW })
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      await $.command.run(run('keepwarm', '2h30m'))
+      expect((await $.command.run(run('keepwarm', args))).text).toBe(reply)
+      expect(store.get('deadline:S1')).toBe(NOW + 150 * MIN)
+    })
+  }
+
+  test('a time less than a minute away is refused, not taken as tomorrow', async ($, on) => {
+    mock.clock(on, { now: at(22, 19) - 20 * 1000 })
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    expect((await $.command.run(run('keepwarm', '19:00'))).text).toBe('19:00 is less than a minute away; keepwarm is unchanged')
+    expect(store.has('deadline:S1')).toBe(false)
+  })
+
+  // The clock read that checks a time is held open while another command runs.
+  for (const [later, held, deadline] of [
+    ['off', 'keepwarm was superseded by a newer command or conversation', undefined],
+    ['20:00', 'keepwarm was superseded by a newer command or conversation', at(22, 20)],
+    ['2026-12-21 10:00', /^keepwarm on until 19:00/, at(22, 19)],
+  ] as const) {
+    test(`/keepwarm ${later} typed while 19:00 reads the clock`, async ($, on) => {
+      let hold = false
+      let release = () => {}
+      let reading = () => {}
+      const holding = new Promise<void>(done => { reading = done })
+      on('clock.now', async () => {
+        if (hold) {
+          hold = false
+          await new Promise<void>(done => { release = done; reading() })
+        }
+        return { value: NOW }
+      })
+      on('clock.after', () => new Promise<{ value: void }>(() => {}))
+      on('clock.every', () => new Promise<{ value: void }>(() => {}))
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      hold = true
+      const first = $.command.run(run('keepwarm', '19:00'))
+      await holding
+      await $.command.run(run('keepwarm', later))
+      release()
+      const text = (await first).text
+      if (typeof held === 'string') expect(text).toBe(held)
+      else expect(text).toMatch(held)
+      expect(store.get('deadline:S1')).toBe(deadline)
+    })
+  }
+})
+
+describe('the estimate in the arming reply', () => {
+  const OPUS = 'claude-opus-5'
+  const small = (model: string, tokens = 200000) => turn({ usage: usage({ model, input_tokens: 0, cache_read_input_tokens: tokens, cache_creation_input_tokens: 0 }) })
+  // A ping that bills its cache read alone, so receipts and the bare read rate agree.
+  const read: ForkAnswer = { read: 200000, write: 0, input: 0, out: 0 }
+
+  test('the pings it counts are the pings sent, part way into a break too', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(20).fill(warm))
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(20 * MIN)
+    const r = await $.command.run(run('keepwarm', '5h30m'))
+    expect(r.text).toMatch(/\nEstimated \$0\.35 \(6 pings \+ warm send\) instead of \$4\.01 \(cold write\), saving \$3\.66$/)
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(6)
+  })
+
+  test('names where the idle spending limit ends a long window, and the pings stop there', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small(OPUS))
+    // $0.10 a ping against a $2.00 rewrite and floor 2: the tenth would reach $1.00.
+    const r = await $.command.run(run('keepwarm', '24h'))
+    expect(r.text).toMatch(/\nEstimated \$1\.00 \(9 pings \+ warm send\) instead of \$2\.00 \(cold write\), saving \$1\.00, if you are back within 8h30m\.\nAfter that the cache is cold, since the idle spending limit allows 9 of 28 pings; coming back then costs \$2\.90 \(pings \+ cold write\)$/)
+    await clock.advance(24 * HOUR)
+    expect(w.forks.length).toBe(9)
+  })
+
+  test('counts what this break already spent', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small(OPUS))
+    await $.command.run(run('keepwarm', '6h'))
+    await clock.advance(5 * HOUR)
+    expect(w.forks.length).toBe(6)
+    expect((await $.command.run(run('keepwarm', '24h'))).text).toMatch(/\(3 pings \+ warm send\).* if you are back within 3h30m\.\n.*allows 3 of 28 pings/)
+    await clock.advance(24 * HOUR)
+    expect(w.forks.length).toBe(9)
+  })
+
+  test('says when the pings cost more than the cold send', { options: { pingFloor: 0 } }, async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small(OPUS))
+    expect((await $.command.run(run('keepwarm', '24h'))).text).toMatch(/\nEstimated \$2\.90 \(28 pings \+ warm send\) instead of \$2\.00 \(cold write\), costing \$0\.90 more$/)
+  })
+
+  test('/keepwarm always carries it for one break', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect((await $.command.run(run('keepwarm', 'always'))).text).toMatch(/\nEstimated \$0\.40 \(7 pings \+ warm send\) instead of \$4\.01/)
+  })
+
+  test('without a context, a price row or a ping it invents no figure', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start(session)
+    expect((await $.command.run(run('keepwarm', '6h'))).text).toMatch(/\nNo estimate yet: the next turn shows how large the context is$/)
+    await $.turn.complete(turn())
+    expect((await $.command.run(run('keepwarm', '30m'))).text).not.toMatch(/estimate/i)
+    await $.turn.complete(small('claude-unlisted-9'))
+    expect((await $.command.run(run('keepwarm', '6h'))).text).toMatch(/\nNo estimate: there is no price row for claude-unlisted-9$/)
   })
 })

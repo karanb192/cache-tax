@@ -324,6 +324,38 @@ export function parseDuration(text: string): number | null {
   return Number.isSafeInteger(ms) ? ms : null
 }
 
+/** A local wall-clock time, on a given day or, without one, at its next occurrence. */
+export type ClockTime = { day: [number, number, number] | null; hour: number; minute: number }
+
+/** Parses 19:00, 2026-12-23 19:00 or 2026-12-23T19:00; null for anything else, a day the calendar does not have included. */
+export function parseClockTime(text: string): ClockTime | null {
+  const m = /^(?:(\d{4})-(\d{2})-(\d{2})[ T])?(\d{1,2}):(\d{2})$/.exec(text)
+  if (!m) return null
+  const hour = Number(m[4])
+  const minute = Number(m[5])
+  if (hour > 23 || minute > 59) return null
+  if (m[1] === undefined) return { day: null, hour, minute }
+  const day: [number, number, number] = [Number(m[1]), Number(m[2]), Number(m[3])]
+  const check = new Date(Date.UTC(day[0], day[1] - 1, day[2]))
+  return check.getUTCMonth() === day[1] - 1 && check.getUTCDate() === day[2] ? { day, hour, minute } : null
+}
+
+/** When that time comes, in this machine's time zone. Without a day it is today, or tomorrow once today's has passed. */
+export function clockTimeAt(time: ClockTime, now: number): number {
+  if (time.day) return new Date(time.day[0], time.day[1] - 1, time.day[2], time.hour, time.minute).getTime()
+  const today = new Date(now)
+  const at = (days: number) => new Date(today.getFullYear(), today.getMonth(), today.getDate() + days, time.hour, time.minute).getTime()
+  return at(0) > now ? at(0) : at(1)
+}
+
+/** A moment as /keepwarm takes it: 19:00, with its date when that is not today. */
+export function fmtClockTime(at: number, now: number): string {
+  const two = (n: number) => String(n).padStart(2, '0')
+  const d = new Date(at)
+  const clock = `${two(d.getHours())}:${two(d.getMinutes())}`
+  return d.toDateString() === new Date(now).toDateString() ? clock : `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${clock}`
+}
+
 /** The always switch as stored: true is the default window (all a store written by 2.3 or earlier holds), a number the window /keepwarm always <window> set. Anything else is off. */
 export function alwaysWindow(value: unknown): number {
   if (value === true) return DEFAULT_WINDOW_MS
@@ -340,6 +372,12 @@ export function fmtDuration(ms: number): string {
 
 function fmtUsd(usd: number | null): string {
   return usd == null ? 'n/a' : '$' + (usd >= 100 ? usd.toFixed(0) : usd.toFixed(2))
+}
+
+/** A price that may be a fraction of a cent, such as one ping's: two significant digits under ten cents. */
+function fmtSmallUsd(usd: number): string {
+  if (usd >= 0.0995 || usd <= 0) return fmtUsd(usd)
+  return usd < 0.0001 ? 'under $0.0001' : '$' + usd.toPrecision(2)
 }
 
 function fmtTok(n: number): string {
@@ -1477,15 +1515,58 @@ function noRewriteText(s: State, now: number): string {
   return `No cold rewrite was detected in the reported usage. ${outcome}`
 }
 
-function armedText(s: State, now: number, windowMs: number): string {
-  if (!pingsHold(s)) return `keepwarm on for ${fmtDuration(windowMs)}, but no ping will go out: ${shortLifeText(s)}. A period under ${ttlLabel(s)} does, such as /keepwarm 30m every 4m`
+function armedText(s: State, now: number, windowMs: number, until?: number): string {
+  const on = `keepwarm on ${until === undefined ? `for ${fmtDuration(windowMs)}` : `until ${fmtClockTime(until, now)} (${fmtDuration(windowMs)})`}`
+  if (!pingsHold(s)) return `${on}, but no ping will go out: ${shortLifeText(s)}. A period under ${ttlLabel(s)} does, such as /keepwarm 30m every 4m`
   const every = s.every
   const delay = s.lastRequestAt && !awaitingPrefix(s) && !isCold(s, now) ? Math.max(1000, s.lastRequestAt + s.every - now) : every
-  if (windowMs <= delay) return `keepwarm on for ${fmtDuration(windowMs)}. At the current timing, the window ends before a ping is due; use a longer window or a shorter every period`
-  if (isCold(s, now)) return `keepwarm on for ${fmtDuration(windowMs)}. The cache is cold now, so the first ping comes ${fmtDuration(every)} after the next turn` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
-  if (s.lastRequestAt && !awaitingPrefix(s) && lapsesFirst(s)) return `keepwarm on for ${fmtDuration(windowMs)}. The cache lapses in ${fmtDuration(expiryOf(s) - now)}, before a ping is due, so the first ping comes ${fmtDuration(every)} after the next turn` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
-  return `keepwarm on for ${fmtDuration(windowMs)}, a ping ${fmtDuration(every)} after each idle stretch keeps the cache read, not re-written` +
+  if (windowMs <= delay) return `${on}. At the current timing, the window ends before a ping is due; use a longer window or a shorter every period`
+  if (isCold(s, now)) return `${on}. The cache is cold now, so the first ping comes ${fmtDuration(every)} after the next turn` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
+  if (s.lastRequestAt && !awaitingPrefix(s) && lapsesFirst(s)) return `${on}. The cache lapses in ${fmtDuration(expiryOf(s) - now)}, before a ping is due, so the first ping comes ${fmtDuration(every)} after the next turn` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
+  return `${on}, a ping ${fmtDuration(every)} after each idle stretch keeps the cache read, not re-written` +
     (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
+}
+
+/**
+ * What the pings of an idle window cost beside the one cold send they replace, as a line for the arming reply; empty
+ * when no ping goes out, which armedText explains. It counts the pings the scheduler would send, the idle spending
+ * limit included, at the price that limit judges the next ping by, or the bare cache read before any receipt.
+ */
+function estimateText(s: State, now: number, windowMs: number): string {
+  if (!pingsHold(s)) return ''
+  if (s.ctx <= 0 || awaitingPrefix(s)) return '\nNo estimate yet: the next turn shows how large the context is'
+  const cold = coldUsd(s)
+  const warm = warmUsd(s)
+  const each = nextPingUsd(s) ?? warm
+  if (cold == null || warm == null || each == null) return `\nNo estimate: there is no price row for ${s.lastModel ?? 'this model'}`
+  const plan = (afterTurn: boolean) => {
+    const first = afterTurn ? s.every : Math.max(1000, s.lastRequestAt + s.every - now)
+    const due = windowMs > first ? Math.ceil((windowMs - first) / s.every) : 0
+    // A turn starts a new budget; one unpriced ping leaves the break's spend unknown, and then nothing is limited.
+    const spent = afterTurn ? 0 : s.idleSpentUsd
+    let sent = 0
+    while (sent < due) {
+      // The limit judges by a receipt, so with none yet the first ping goes out whatever it costs.
+      const judged = pingFloor > 0 && spent != null && (sent > 0 || s.warmReceipts.length > 0)
+      if (judged && reaches(spent + (sent + 1) * each, cold / pingFloor)) break
+      sent++
+    }
+    return { afterTurn, due, sent, warmFor: first + (sent - 1) * s.every + ttlOf(s) }
+  }
+  const waits = !s.lastRequestAt || isCold(s, now) || lapsesFirst(s) || s.waitForTurn || s.skipping
+  let p = plan(waits)
+  if (!p.due) return ''
+  const exhausted = !waits && !p.sent
+  if (exhausted) p = plan(true)
+  if (!p.due) return ''
+  const lead = exhausted ? '\nThis break has reached the idle spending limit, so pings resume after your next turn. From then: estimated ' : p.afterTurn ? '\nFrom your next turn: estimated ' : '\nEstimated '
+  if (!p.sent) return `\nNo ping goes out: one, about ${fmtSmallUsd(each)}, already reaches the idle spending limit. A cold write costs ${fmtSmallUsd(cold)}`
+  const total = p.sent * each + warm
+  const verdict = reaches(total, cold) ? `costing ${fmtSmallUsd(Math.max(0, total - cold))} more` : `saving ${fmtSmallUsd(cold - total)}`
+  const summary = `${lead}${fmtSmallUsd(total)} (${p.sent} ping${p.sent === 1 ? '' : 's'} + warm send) instead of ${fmtSmallUsd(cold)} (cold write), ${verdict}`
+  if (p.sent === p.due || p.warmFor >= windowMs) return summary
+  return `${summary}, if you are back within ${fmtDuration(p.warmFor)}.\n` +
+    `After that the cache is cold, since the idle spending limit allows ${p.sent} of ${p.due} pings; coming back then costs ${fmtSmallUsd(p.sent * each + cold)} (pings + cold write)`
 }
 
 // A /keepwarm off after `offs` was read wins: the window it cancelled is not written back. A caller that awaited
@@ -1696,8 +1777,8 @@ export const register: Register = (on, options) => {
     }
     await $.command.register({
       name: 'keepwarm',
-      description: 'Keep the prompt cache warm: bare for 6h, a window such as 90m, always (or always 24h), off, or status (cache-tax)',
-      argumentHint: '[6h | always [24h] | off | status]',
+      description: 'Keep the prompt cache warm: bare for 6h, a window such as 90m or 2h30m, a time such as 19:00 or 2026-12-23 08:30, always (or always 24h), off, or status (cache-tax)',
+      argumentHint: '[6h | 2h30m | 19:00 | YYYY-MM-DD HH:MM | always [24h] | off | status]',
       immediate: true,
     })
     await $.command.register({
@@ -1770,20 +1851,29 @@ export const register: Register = (on, options) => {
     return r
   })
 
+  // The order /keepwarm commands were typed in, and the latest one accepted: a time is checked against the clock before
+  // it is accepted, and a command typed after it may be accepted during that read.
+  let typed = 0
+  let accepted = 0
+
   on('command.run', { command: 'keepwarm' }, async ($, e) => {
+    const order = ++typed
     const words = String(e.args ?? '').trim().split(/\s+/).filter(Boolean)
+    // A date and its time are two words but one window.
+    if (words.length > 1 && parseClockTime(`${words[0]} ${words[1]}`)) words.splice(0, 2, `${words[0]} ${words[1]}`)
     const mode = words[0]
-    const window = (mode === 'always'
+    const time = mode === undefined ? null : parseClockTime(mode)
+    let window = (mode === 'always'
       ? words.length === 1 ? DEFAULT_WINDOW_MS : words.length === 2 ? parseDuration(words[1]!) : null
       : !words.length ? DEFAULT_WINDOW_MS : parseDuration(mode!)) ?? 0
     let every = PING_AFTER_MS
-    const usage = 'keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, or status; keepwarm is unchanged'
+    const usage = 'keepwarm takes a window from 1m to 168h, such as 6h, 90m or 2h30m, a time such as 19:00 or 2026-12-23 08:30, or always, off, or status; keepwarm is unchanged'
     if (mode === 'off' || mode === 'status') {
       if (words.length !== 1) return { text: `${mode} takes no other words; keepwarm is unchanged` }
     } else if (mode === 'always') {
       if (window < TTL_MS || window > MAX_WINDOW_MS) return { text: 'always takes one window from 1h to 168h, such as always 24h' }
     } else {
-      if (window < MIN_PING_MS || window > MAX_WINDOW_MS ||
+      if ((!time && (window < MIN_PING_MS || window > MAX_WINDOW_MS)) ||
         (words.length > 1 && (words.length !== 3 || words[1] !== 'every'))) return { text: usage }
       if (words[1] === 'every') {
         const period = parseDuration(words[2]!)
@@ -1791,10 +1881,25 @@ export const register: Register = (on, options) => {
         every = period
       }
     }
+    const superseded = 'keepwarm was superseded by a newer command or conversation'
+    let until: number | undefined
+    if (time) {
+      const sid = s.sid
+      const asked = await $.clock.now()
+      if (accepted > order || s.sid !== sid) return { text: superseded }
+      until = clockTimeAt(time, asked)
+      const away = until - asked
+      const named = fmtClockTime(until, asked)
+      if (away <= 0) return { text: `${named} has already passed; keepwarm is unchanged` }
+      if (away < MIN_PING_MS) return { text: `${named} is less than a minute away; keepwarm is unchanged` }
+      if (away > MAX_WINDOW_MS) return { text: `${named} is ${fmtDuration(away)} away, and keepwarm takes at most 168h; keepwarm is unchanged` }
+    }
+    if (mode !== 'status') accepted = order
     const command = mode === 'status' ? s.commandGen : ++s.commandGen
     await reseat($, s)
     const now = await $.clock.now()
-    if (command !== s.commandGen && mode !== 'status') return { text: 'keepwarm was superseded by a newer command or conversation' }
+    if (command !== s.commandGen && mode !== 'status') return { text: superseded }
+    if (until !== undefined) window = until - now
     if (words[0] === 'off') {
       const wasAlways = s.always
       await stop($, s, null, true)
@@ -1813,16 +1918,16 @@ export const register: Register = (on, options) => {
       ])
       const cold = !pingsHold(s, PING_AFTER_MS) ? `. No ping goes out here: ${shortLifeText(s, PING_AFTER_MS)}`
         : isCold(s, now) ? `. The cache is cold now, so the first ping comes ${fmtDuration(s.every)} after the next turn` : ''
-      return { text: `keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '') }
+      return { text: `keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '') + estimateText(s, now, windowMs) }
     }
     if (!words.length) {
       await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS)
-      return { text: armedText(s, now, DEFAULT_WINDOW_MS) }
+      return { text: armedText(s, now, DEFAULT_WINDOW_MS) + estimateText(s, now, DEFAULT_WINDOW_MS) }
     }
     if (words[0] !== 'status') {
       await startWindow($, s, window, every)
       const rolls = s.always && (window < s.alwaysMs || every !== PING_AFTER_MS)
-      return { text: armedText(s, now, window) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') }
+      return { text: armedText(s, now, window, until) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') + estimateText(s, now, window) }
     }
     return { text: statusText(s, now) ?? 'keepwarm is off' }
   })

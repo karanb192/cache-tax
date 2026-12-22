@@ -38,7 +38,7 @@ claude plugin install cache-tax@claude-code-mods
 
 Restart Claude Code or run `/reload-plugins` in an open session. No early-access flag is needed. If you set `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS` previously, remove it; current Claude Code ignores it.
 
-In a warm session, run `/keepwarm` to arm six hours. Use `/keepwarm 90m` for a shorter window, or `/keepwarm off` to stop.
+In a warm session, run `/keepwarm` to arm six hours. Use `/keepwarm 90m` for a shorter window, `/keepwarm 19:00` to stay warm until a time, or `/keepwarm off` to stop. The reply estimates what the pings cost against one cold send.
 
 **Check the main cache lifetime.** Included subscription usage defaults to one hour. API-key, usage-credit and cloud-provider sessions default to five minutes, so set [`promptCacheTtl`](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself) to `"1h"` for those billing paths. A 50-minute timer cannot protect a five-minute main cache, so on one the mod sends no ping at that period and says so (from Claude Code 2.1.337, which reports the lifetime). See [Limits](#limits) for the fork evidence and [Which cache lifetime the mod uses](#which-cache-lifetime-the-mod-uses) for the guard.
 
@@ -206,6 +206,9 @@ New to caching? [Anthropic explains how Claude Code uses it](https://code.claude
 
     /keepwarm               keep warm for six hours
     /keepwarm 90m           keep warm for a window of your own, 1m to 168h (also 2h30m, 6h)
+    /keepwarm 19:00         keep warm until that time, today or, once it has passed, tomorrow (your machine's time zone)
+    /keepwarm 2026-12-23 08:30
+                            keep warm until that date and time, at most 168h away
     /keepwarm always        keep every session warm until six hours after its last turn, remembered across sessions
     /keepwarm always 24h    the same, until 24 hours after the last turn (1h to 168h)
     /keepwarm 6h every 2m   pinging every two minutes; a testing knob, 1m to 59m, forgotten after this window (with always on, at your next turn)
@@ -224,7 +227,13 @@ New to caching? [Anthropic explains how Claude Code uses it](https://code.claude
                             the same with your own reserve and ceiling
     /cache-tax guard test   ask once on the next prompt you send as if the cache were cold, priced at this session's context; the test scores nothing, a send into a really cold cache is scored as usual
 
-`/keepwarm` rejects extra words, invalid durations and windows outside the limits without changing the current warming window. It also discards invalid or overlong stored deadlines on startup. A window that ends before its first ping is due says so in its reply.
+`/keepwarm` rejects extra words, invalid durations and windows outside the limits without changing the current warming window. It also discards invalid or overlong stored deadlines on startup. A window that ends before its first ping is due says so in its reply. A date and time in the past, or less than a minute away, is refused the same way; `every 2m` works after a time too.
+
+The window is armed at once, and the reply adds an estimate for staying idle until it ends:
+
+    Estimated $0.40 (7 pings + warm send) instead of $4.01 (cold write), saving $3.61
+
+It counts the pings the schedule would send, each at the cheapest of the recent ping receipts (or the bare cache read before the first one), and the re-read your next message pays. When the idle spending limit would stop the pings before the window ends, the estimate says after how many, when the cache then goes cold, and what coming back later costs: the pings and the cold send. On a cold cache it counts from your next turn. It is left out when no ping goes out, and says so when the context size or the model's price is not known.
 
 The question, verbatim as of this version, with **Send anyway ($4.01)** and **Don't send** beneath it:
 
@@ -339,7 +348,7 @@ claude plugin validate .claude-plugin/plugin.json
 claude plugin test .
 ```
 
-The [702 tests](tests/register.test.ts) use a mock clock and engine. They cover:
+The [723 tests](tests/register.test.ts) use a mock clock and engine. They cover:
 
 - **Prices option:** a row replaces a listed model's price in the card and the guard and adds an unlisted model with no missing-row notice, a model it does not name keeps its built-in row, a row stands at every prompt length, a five-minute rewrite takes 0.625 of it, the card marks a price that is yours without printing it and names your models from a list-price one, a paid cold write stays marked after a model switch, a rate that is no exact binary number still meets a floor or a ceiling set at the price on screen, a floor typed to the estimate's last digit is met with nothing rounded first, the idle budget is met at the figure on screen (five pings of $0.09 against $0.45), a rewrite whose turn ends after a later turn on another model is priced at its own model's row, a model with no row of either kind says so, a resumed session is quoted at your row, and a value that does not parse, a negative, zero, missing, extra or quoted number, a row that is no array, a value that is no object, a model named under two spellings, a line break, a tab or any other character outside plain ASCII inside a model name and one bad row beside a good one each leave every built-in price standing with one line saying why.
 
@@ -352,6 +361,7 @@ The [702 tests](tests/register.test.ts) use a mock clock and engine. They cover:
 - **Limits guard:** the 84/85/86% boundary, the overage spend limit ignored, the ceiling at and above the price, an unpriced model selected just before the send, a Fable or Mythos model sent with a note on the share it cannot see, held to the same reserve, named on a ceiling-only send too, and asked about under `no-fable`, every command setting all three, the ceiling deciding alone with no reading, a six-hour-old weekly figure, a five-hour figure past 30 minutes, a reset window and a newer empty reading, a window that was close still asking when its figure is old, when the usage lookup fails at the send, when a later read leaves it out or reports nothing, when the send that saw it was declined and when the rest of the reading is malformed or missing, until it resets, a late read adding a window and never replacing a newer figure, the read that begins last deciding, a figure one prompt read used by another whose lookup fails, `/clear` during a read, an entry already reset beside or after a running one, a window used past its limit, a reset that passes while a finished turn waits, a reset time reported a second or six minutes apart, the entries of one response in any order, a lower reading with an earlier or equal reset time beside an older close one, on the card and in the question, a slow usage read that leaves the cache clock alone, `/clear`, unattended prompts, Don't send, Headless prompts: send, a malformed stored record, a stored read that resolves after a newer command, newer figures held at the send, a reading dated by its request rather than the end of a long turn, a late usage read and a turn that finishes late, a conversation that changes while the model is read, a usage or model change during the refusal read, a failed refusal read, two prompts in flight on one refusal, a dismissal's single resend, deleted before it is sent and dropped if the conversation changed meanwhile, a failed or empty model lookup (no price on the question or its button), a close window that resets during the lookup, and a model switched while the clock is read under a dollar floor.
 - **One setting for every pane:** a mode another pane stored used at the next cold send and on the card, a guard command here winning over a stored mode still being read, a failed read leaving the mode alone, a startup read that finishes after the read at a send, two reads in flight resolving in either order, a read begun while a guard command was still storing, a mode that changes while the model is read, a `guard limits` command that does not depend on the stored setting, and the headless opt-in waiting for the stored mode.
 - **Guard:** the Send anyway / Don't send question, its dismissed fallback and the guard test, refuse once and resend, including from a new process and after an API error with no response, warn mode, a dollar floor (under it, at it, an unpriced model, a model switched since the last turn), slash commands, small contexts, prompts nobody typed, resume seeding and cold-write scoring.
+- **Until a time, and its estimate:** a bare time today and tomorrow, dates over a month end, refused past, far and impossible ones, a time overtaken by another command while it reads the clock; the pings the reply counts against the pings sent, where the idle spending limit stops them, what the break already spent, and no figure without a context or a price row.
 - **Warming:** command defaults and refused windows and periods, always/off, always with its own window and the windows it refuses, always after `/clear`, always rolling from the last turn, idle resets, usage-based stopping, cold-window expiry and delayed timers after sleep.
 - **Session state:** isolated store keys, restored windows, legacy cleanup, clear/compaction resets and subagent isolation. A clear during an automatic window's clock or store wait cannot arm the next conversation or erase its manual window.
 - **Compaction readiness:** preparing or skipping a summary leaves warming alone. After an applied compaction, a main response that reads or writes cache lets warming resume while the turn waits on tools or a user answer. Summary writes stay out of the cold-write tally; failed requests and stale responses after a clear, stop or newer compaction cannot restart pings.
