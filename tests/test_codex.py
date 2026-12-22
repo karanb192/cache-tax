@@ -69,6 +69,10 @@ class CacheTax(unittest.TestCase):
         self.assertIn("+4.75 std cr", self.show(model="gpt-6.2-sol"))
         self.assertIn("+2.38 std cr", self.show(model="gpt-6.2-sol", size=50000))
         self.assertNotIn("Cold", self.show(model="unpriced"))
+        for model, amount in [("gpt-6-sol", "4.50"), ("gpt-6-luna", "0.23"), ("gpt-5.6-sol", "11.25"),
+                              ("gpt-5.6-terra", "4.50"), ("gpt-5.6-luna", "0.45")]:
+            with self.subTest(model=model):
+                self.assertIn(f"+{amount} std cr", self.show(model=model))
         self.assertIn("20,000/100,000", self.show(size=0))
         self.assertNotIn("Cold", self.show(size=0))
         self.assertIn("<0.01", self.show(size=1))
