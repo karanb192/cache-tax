@@ -196,7 +196,7 @@ export type State = {
   prefixReady: boolean
   preCompactCtx: number
   resumedAt: number
-  /** What a cold resume will cost, shown until a main request starts. Kept off the transcript, where every launch would add it again. */
+  /** The price of a cold resume, shown until a main request starts. Kept off the transcript, where every launch would add it again. */
   coldResume: string
   transcript: number
   guard: GuardMode
@@ -857,9 +857,15 @@ function resumedCache(s: State, e: ResumeFields, now: number): CacheReport | nul
   return { ttlMs: SHORT_TTL_MS, expiresAt: Math.min(now, s.lastRequestAt + SHORT_TTL_MS), asOf: s.lastRequestAt }
 }
 
-/** Applies a resumed session's fields to the state; returns what to show of a cold one, if any. */
-export function seedFromResume(s: State, e: ResumeFields, now: number): string | null {
-  if (e.source !== 'resume' && e.source !== 'fork') return null
+/** Claude Code's own estimate, at its list price or a managed one. A model the Prices option sets is quoted at that row, as on the card and in the guard's question. */
+function resumePrice(s: State, estimate: number | undefined): string {
+  const usd = typeof estimate === 'number' && !userPriced(s.lastModel) ? estimate : coldUsd(s)
+  return usd == null ? 'price n/a' : `about ${fmtUsd(usd)}`
+}
+
+/** Applies a resumed session's fields to the state, with the price to show when it is cold. */
+export function seedFromResume(s: State, e: ResumeFields, now: number) {
+  if (e.source !== 'resume' && e.source !== 'fork') return
   if (typeof e.context_tokens === 'number' && e.context_tokens > 0) s.ctx = e.context_tokens
   if (typeof e.seconds_since_last_response === 'number') {
     s.lastResponseAt = now - e.seconds_since_last_response * 1000
@@ -872,11 +878,7 @@ export function seedFromResume(s: State, e: ResumeFields, now: number): string |
   s.compacted = false
   s.prefixReady = false
   s.preCompactCtx = 0
-  if (e.prompt_cache_likely_expired !== true || s.ctx < BIG_TOKENS) return null
-  // Claude Code's own estimate is at its list price. A model the Prices option sets is quoted at that row here too,
-  // as on the card and in the guard's question.
-  const usd = typeof e.estimated_cache_write_usd === 'number' && !userPriced(s.lastModel) ? fmtUsd(e.estimated_cache_write_usd) : fmtUsd(coldUsd(s))
-  return `the next message re-writes ${fmtTok(s.ctx)} tokens, about ${usd} · /clear starts without them`
+  s.coldResume = e.prompt_cache_likely_expired === true && s.ctx >= BIG_TOKENS ? resumePrice(s, e.estimated_cache_write_usd) : ''
 }
 
 /** A transcript resumed without the time of its last response: that response came after its first launch, so an hour after that launch the cache may be cold. */
@@ -959,7 +961,7 @@ function cacheState(s: State, now: number) {
 function displayText(s: State, now: number): string | undefined {
   const window = statusText(s, now)
   // The resume's own price stands here, so the row never quotes a second one beside it.
-  if (s.coldResume) return window ? `${window} · ${s.coldResume}` : s.coldResume
+  if (s.coldResume) return `${window ? `${window} · ` : ''}the next message re-writes ${fmtTok(s.ctx)} tokens, ${s.coldResume} · /clear starts without them`
   if (!window || s.deadline <= now || s.ctx <= 0 || awaitingPrefix(s)) return window
   const cost = coldUsd(s)
   return `${window} · ${fmtTok(s.ctx)} tokens` + (cost == null ? '' : ` · ${ttlLabel(s)} rewrite up to ${fmtUsd(cost)}`)
@@ -983,6 +985,13 @@ function updateStatus($: EngineInterface, s: State, now: number) {
     s.statusRefresh.cancel()
     s.statusRefresh = null
   }
+}
+
+/** A main request started, so the price of the cold resume no longer holds. */
+function dropColdResume($: EngineInterface, s: State, now: number) {
+  if (!s.coldResume) return
+  s.coldResume = ''
+  updateStatus($, s, now)
 }
 
 /** Cancels the ping and display timers. Every new ping timer is set right after this, so the tick also says the schedule changed. */
@@ -1251,6 +1260,7 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
   // end cut short by its budget leaves no timer and no old id behind, only the keys below.
   const keys = [deadlineKey(s), everyKey(s), ackedKey(s)]
   const ending = s.sid
+  const shown = s.coldResume !== ''
   s.commandGen++
   s.windowGen++
   resetForClear(s)
@@ -1264,7 +1274,12 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
     s.stopped = null
     s.retries = 0
   }
-  await Promise.all([...keys.map(key => persist($, s, key)), forgetWarmPing($, s, ending)])
+  await Promise.all([
+    ...keys.map(key => persist($, s, key)),
+    forgetWarmPing($, s, ending),
+    // The next conversation may raise nothing for a while and the store can be slow, so the old price waits for neither.
+    shown ? $.clock.now().then(now => updateStatus($, s, now)) : undefined,
+  ])
   if (reason === 'clear') updateStatus($, s, await $.clock.now())
 }
 
@@ -1796,7 +1811,7 @@ export const register: Register = (on, options) => {
     const idleGen = s.idleGen
     const observedAt = await $.clock.now()
     if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== last || s.idleGen !== idleGen) return r
-    const line = seedFromResume(s, e, observedAt)
+    seedFromResume(s, e, observedAt)
     if (e.source === 'resume' && sid && s.build && typeof e.seconds_since_last_response === 'number') {
       // Seed the guard first. A slow optional read must never leave the first returning send unguarded.
       const responseAt = s.lastResponseAt
@@ -1810,6 +1825,7 @@ export const register: Register = (on, options) => {
           if (at) {
             s.lastRequestAt = at
             s.restoredPingAt = at
+            s.coldResume = ''
             s.waitForTurn = true
             // The receipt names its lifetime where the resume fields named none: the ping held the cache that long.
             // A lifetime only a ping timer had named stays marked, so the restart does not turn it into a confirmed one.
@@ -1819,13 +1835,21 @@ export const register: Register = (on, options) => {
       }
       if (s.sid !== sid || s.gen !== gen || s.idleGen !== idleGen || s.lastRequestAt !== (s.restoredPingAt || responseAt)) return r
     }
-    if (line && !s.restoredPingAt) {
-      s.coldResume = line
-      updateStatus($, s, observedAt)
-    }
+    if (s.coldResume) updateStatus($, s, observedAt)
     // The seeded clock decides whether a restored or always window pings before the first turn: never when it is cold.
     await arm($, s)
     return r
+  })
+
+  // Another model has another price, and the row must not show the old one beside the guard's question.
+  on('classic.PostModelSwitch', async ($, e, next) => {
+    if (s.coldResume && !e.agent_id) {
+      setModel(s, e.to_model)
+      // Claude Code guesses a tier for a model it does not know; the mod says n/a.
+      s.coldResume = resumePrice(s, e.pricing === 'default' ? undefined : e.estimated_cache_write_usd)
+      updateStatus($, s, await $.clock.now())
+    }
+    return next(e)
   })
 
   on('command.run', { command: 'keepwarm' }, async ($, e) => {
@@ -2019,13 +2043,13 @@ export const register: Register = (on, options) => {
     // send, so another process cannot either. The conversation is checked again after that wait.
     const storedAck = typeof acked === 'number' && acked !== s.ackClaimed && s.lastResponseAt > 0 && Math.abs(acked - s.lastResponseAt) < ACK_SLACK_MS
     if (!unattended && (s.ackedAt === s.lastRequestAt || storedAck)) {
-      const refusedHere = s.ackedAt === s.lastRequestAt
+      // Another process gave the price when it refused this; here it has not been printed. Worded before the wait below.
+      const unsaid = s.ackedAt === s.lastRequestAt ? '' : `${guardText(s, at)} Sending it, since it was refused once.`
       s.ackedAt = 0
       if (typeof acked === 'number') s.ackClaimed = acked
       await $.store.delete(ackedKey(s))
       if (s.sid !== submitSid) return { drop: MOVED_TEXT }
-      // Another process gave the price when it refused this; here it has not been printed.
-      if (!refusedHere) $.ui.log(`${guardText(s, at)} Sending it, since it was refused once.`)
+      if (unsaid && !awaitingPrefix(s)) $.ui.log(unsaid)
       s.coldWritePending = true
       return next(e)
     }
@@ -2107,10 +2131,7 @@ export const register: Register = (on, options) => {
       }
       s.lastRequestAt = now
       requestAt = now
-      if (s.coldResume) {
-        s.coldResume = ''
-        updateStatus($, s, now)
-      }
+      dropColdResume($, s, now)
     }
     const previous = s.ctx
     const r = yield* next(e)
@@ -2197,6 +2218,8 @@ export const register: Register = (on, options) => {
     if (s.lastRequestAt) s.resumedAt = 0
     s.waitForTurn = false
     if (e.usage || (!e.isAborted && e.reason !== 'error')) {
+      // For a host that raised no step.
+      dropColdResume($, s, now)
       s.skipping = false
       s.skipSaid = false
       s.idleSpentUsd = 0
@@ -2306,12 +2329,11 @@ export const register: Register = (on, options) => {
       markCompacted($, s)
       // Between turns nothing is left to score, and the next turn's summary write is not a cold write.
       s.ctx = 0
-      const shown = s.coldResume
+      const shown = s.coldResume !== ''
       s.coldResume = ''
       disarm(s)
       await arm($, s)
-      // With no window open, arm leaves the row as it was.
-      if (shown && !s.deadline) updateStatus($, s, await $.clock.now())
+      if (shown) updateStatus($, s, await $.clock.now())
     }
     return r
   })

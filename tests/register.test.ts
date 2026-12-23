@@ -149,6 +149,7 @@ describe('warm pings across a restart', () => {
     await $.classic.SessionStart(resume)
     expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left')
     expect(w.logs).toEqual([])
+    expect(w.status.some(text => text?.includes('re-writes'))).toBe(false)
     expect((await $.prompt.submit(prompt('continue'))).drop).toBe(undefined)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 51885, cache_creation_input_tokens: 1816 }) }))
     expect((await $.command.run(run('cache-tax', ''))).text).toContain('0 cold writes paid')
@@ -176,6 +177,7 @@ describe('warm pings across a restart', () => {
     await $.session.start(session)
     expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left')
     expect(w.logs).toEqual([])
+    expect(w.status.some(text => text?.includes('re-writes'))).toBe(false)
   })
 
   test('a delayed response timestamp still matches the same real turn', async ($, on) => {
@@ -1720,15 +1722,18 @@ describe('guard', () => {
     expect(card.text).toMatch(/reset by compaction/)
   })
 
-  test('a cold resume seeds the guard before any turn and returns the estimate to show', async () => {
+  test('a cold resume seeds the guard before any turn and keeps the estimate to show', async () => {
     const s = freshState()
     const now = START
-    const line = seedFromResume(s, { source: 'resume', model: 'claude-fable-5-1', context_tokens: 396113, seconds_since_last_response: 3 * 3600, prompt_cache_likely_expired: true, estimated_cache_write_usd: 7.92 }, now)
-    expect(line).toBe('the next message re-writes 396k tokens, about $7.92 · /clear starts without them')
+    seedFromResume(s, { source: 'resume', model: 'claude-fable-5-1', context_tokens: 396113, seconds_since_last_response: 3 * 3600, prompt_cache_likely_expired: true, estimated_cache_write_usd: 7.92 }, now)
+    expect(s.coldResume).toBe('about $7.92')
     expect(s.ctx).toBe(396113)
     expect(s.lastRequestAt).toBe(now - 3 * HOUR)
-    expect(seedFromResume(freshState(), { source: 'startup' }, now)).toBe(null)
-    expect(seedFromResume(freshState(), { source: 'resume', context_tokens: 20000, prompt_cache_likely_expired: true }, now)).toBe(null)
+    for (const fields of [{ source: 'startup' }, { source: 'resume', context_tokens: 20000, prompt_cache_likely_expired: true }] as const) {
+      const other = freshState()
+      seedFromResume(other, fields, now)
+      expect(other.coldResume).toBe('')
+    }
   })
 
   test('warns once when the hook form is installed beside it', async ($, on) => {
@@ -9293,6 +9298,7 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
 describe('a cold session opened again', () => {
   const cold = { session_id: 'S1', source: 'resume' as const, model: 'claude-fable-5-1', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true, estimated_cache_write_usd: 4 }
   const NOTICE = 'the next message re-writes 200k tokens, about $4.00 · /clear starts without them'
+  const settle = () => new Promise<void>(r => { (globalThis as unknown as { setTimeout(fn: () => void, ms: number): unknown }).setTimeout(r, 20) })
   const request = async ($: Engine, agentId?: string) => {
     for await (const c of $.turn.step({ turnId: 'first', index: 0, model: 'claude-fable-5-1', messageCount: 3, agentId })) void c
   }
@@ -9401,6 +9407,98 @@ describe('a cold session opened again', () => {
       expect(w.status.at(-1)).toBe(undefined)
     })
   }
+
+  test('a turn that raised no step takes it off as it ends', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    await $.turn.complete(turn())
+    expect(w.status.filter(Boolean)).toEqual([NOTICE])
+    expect(w.status.at(-1)).toBe(undefined)
+  })
+
+  test('an ended conversation takes its price along at once, with a slow store and nothing heard of the next', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const entered = latch(), release = latch()
+    const w = world(on, [], { store: new Map<string, unknown>(), live: { tokens: 200000 }, storeGate: async op => {
+      if (op === 'delete') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    expect(w.status.at(-1)).toBe(NOTICE)
+    const ending = $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    await entered.wait
+    await settle()
+    expect(w.status.at(-1)).toBe(undefined)
+    release.open()
+    await ending
+  })
+
+  test('a /keepwarm off while the saved ping is read leaves the price on screen', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const entered = latch(), release = latch()
+    const store = new Map<string, unknown>([['warm:S1', { at: START }], ['deadline:S1', START + 5 * HOUR]])
+    const w = world(on, [], { store, live: { tokens: 200000 }, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'warm:S1') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const resuming = $.classic.SessionStart(cold)
+    await entered.wait
+    await $.command.run(run('keepwarm', 'off'))
+    release.open()
+    await resuming
+    expect(w.status.at(-1)).toBe(NOTICE)
+  })
+
+  const switched = (to_model: string, estimated_cache_write_usd: number, pricing: 'catalog' | 'default' = 'catalog') => ({
+    from_model: 'claude-fable-5-1', to_model, requested_model: to_model, source: 'command' as const, context_tokens: 200000,
+    prompt_cache_warm: false, cache_ttl: '1h' as const, estimated_cache_write_usd, pricing,
+  })
+
+  test('a model switch brings the new model\'s price, or none for a model Claude Code only guessed at', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    let model = 'claude-fable-5-1'
+    on('classic.PostModelSwitch', () => ({}))
+    const w = world(on, [], { model: () => model, live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.PostModelSwitch(switched('claude-sonnet-5-6', 0.8))
+    expect(w.status.filter(Boolean)).toEqual([])
+    await $.classic.SessionStart(cold)
+    model = 'claude-opus-9'
+    await $.classic.PostModelSwitch(switched(model, 2, 'default'))
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, price n/a · /clear starts without them')
+    model = 'claude-sonnet-5-6'
+    await $.classic.PostModelSwitch(switched(model, 0.8))
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $0.80 · /clear starts without them')
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/= \$0\.80/)
+  })
+
+  test('a switch to a model the Prices option sets is quoted at that row', { options: { prices: '{"sonnet-5-6": [0.1, 2, 10]}' } }, async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    on('classic.PostModelSwitch', () => ({}))
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    await $.classic.PostModelSwitch(switched('claude-sonnet-5-6', 0.8))
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $0.40 · /clear starts without them')
+  })
+
+  test('a compaction while a resend clears its stored refusal prints no price for it', async ($, on) => {
+    mock.clock(on, { now: 10 * HOUR })
+    const entered = latch(), release = latch()
+    const w = world(on, [], { store: new Map<string, unknown>([['acked:S1', 8 * HOUR]]), live: { tokens: 200000 }, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'acked:S1') { entered.open(); await release.wait }
+    } })
+    await $.session.start({ ...session, isInteractive: false })
+    await $.classic.SessionStart(cold)
+    const send = $.prompt.submit(prompt('hi'))
+    await entered.wait
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    release.open()
+    expect((await send).drop).toBe(undefined)
+    expect(w.logs).toEqual([])
+  })
 
   test('nothing is shown for a small context, a warm resume or a fresh start', async ($, on) => {
     mock.clock(on, { now: START + 3 * HOUR })
