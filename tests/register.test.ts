@@ -9569,36 +9569,41 @@ describe('keepwarm until a time', () => {
     expect(store.get('deadline:S1')).toBe(at(22, 20))
   })
 
-  // The hours this machine's time zone skips and repeats in 2027. A zone without daylight saving has neither, and these
-  // then check nothing: run them under one that does, such as TZ=America/New_York.
-  const shifts = Array.from({ length: 365 * 24 }, (_, h) => new Date(2027, 0, 1).getTime() + h * HOUR)
-    .map(t => ({ t, by: new Date(t - HOUR).getTimezoneOffset() - new Date(t).getTimezoneOffset() }))
-  const forward = shifts.find(shift => shift.by === 60)?.t
+  // The times this machine's time zone skips and repeats in 2027. A zone without daylight saving has neither, and these
+  // then check nothing. `claude plugin test` keeps the machine's own zone whatever TZ says, so to run them under another
+  // zone, change the machine's. Steps of 15 minutes, since not every zone changes its clocks on a whole hour of UTC.
+  const STEP = 15 * MIN
+  const shifts = Array.from({ length: 365 * 24 * 4 }, (_, i) => new Date(2027, 0, 1).getTime() + i * STEP)
+    .map(t => ({ t, by: new Date(t - STEP).getTimezoneOffset() - new Date(t).getTimezoneOffset() }))
+  const forward = shifts.find(shift => shift.by > 0)
   const back = shifts.find(shift => shift.by < 0)
-  // Half past the hour before the clocks go forward from it: 02:30 in New York and Amsterdam.
-  const skippedOn = (change: number) => {
-    const d = new Date(change)
-    return { day: [d.getFullYear(), d.getMonth() + 1, d.getDate()] as [number, number, number], hour: d.getHours() - 1, minute: 30 }
+  // Halfway through what is skipped: 02:30 in New York and Amsterdam, 02:15 on Lord Howe Island. Counted back from what
+  // the clocks show right after the change, in UTC fields, since the time itself does not exist here.
+  const skippedOn = ({ t, by }: { t: number; by: number }) => {
+    const d = new Date(t)
+    const wall = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes()) - by / 2 * MIN)
+    return { day: [wall.getUTCFullYear(), wall.getUTCMonth() + 1, wall.getUTCDate()] as [number, number, number], hour: wall.getUTCHours(), minute: wall.getUTCMinutes() }
   }
 
   test('a time the clocks skip is no time at all, and once past it the bare time is tomorrow\'s', () => {
     if (forward === undefined) return
     const time = skippedOn(forward)
-    expect(clockTimeAt(time, forward - 5 * HOUR)).toBe(null)
-    expect(clockTimeAt({ ...time, day: null }, forward - HOUR)).toBe(null)
-    expect(clockTimeAt({ ...time, day: null }, forward + 10 * MIN)).toBe(new Date(time.day[0], time.day[1] - 1, time.day[2] + 1, time.hour, 30).getTime())
+    expect(clockTimeAt(time, forward.t - 5 * HOUR)).toBe(null)
+    expect(clockTimeAt({ ...time, day: null }, forward.t - HOUR)).toBe(null)
+    expect(clockTimeAt({ ...time, day: null }, forward.t + 10 * MIN)).toBe(new Date(time.day[0], time.day[1] - 1, time.day[2] + 1, time.hour, time.minute).getTime())
   })
 
   test('/keepwarm refuses a time the clocks skip and leaves the window alone', async ($, on) => {
     if (forward === undefined) return
-    const typed = `${String(skippedOn(forward).hour).padStart(2, '0')}:30`
-    mock.clock(on, { now: forward - HOUR })
+    const { hour, minute } = skippedOn(forward)
+    const typed = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
+    mock.clock(on, { now: forward.t - HOUR })
     const store = new Map<string, unknown>()
     world(on, [], { store })
     await $.session.start(session)
     await $.command.run(run('keepwarm', '2h30m'))
     expect((await $.command.run(run('keepwarm', typed))).text).toBe(`the clocks skip ${typed} when they go forward; keepwarm is unchanged`)
-    expect(store.get('deadline:S1')).toBe(forward + 90 * MIN)
+    expect(store.get('deadline:S1')).toBe(forward.t + 90 * MIN)
   })
 
   test('a time the clocks repeat is taken at its next pass, whether they go back an hour or 30 minutes', () => {
