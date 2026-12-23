@@ -196,8 +196,11 @@ export type State = {
   prefixReady: boolean
   preCompactCtx: number
   resumedAt: number
-  /** The price of a cold resume, shown until a main request starts. Kept off the transcript, where every launch would add it again. */
-  coldResume: string
+  /**
+   * What a cold resume will re-write, shown until a main request starts. Kept off the transcript, where every launch
+   * would add it again. Only the display reads it: the guard decides on its own figures.
+   */
+  coldResume: { tokens: number; usd: number | null } | null
   transcript: number
   guard: GuardMode
   limits: Limits | null
@@ -382,8 +385,8 @@ function writeRate(price: Price, ttlMs: number): number {
   return ttlMs === SHORT_TTL_MS ? price[1] * SHORT_WRITE_SHARE : price[1]
 }
 
-function coldUsd(s: State): number | null {
-  const price = priceOf(s.lastModel, s.ctx)
+function coldUsd(s: State, model = s.lastModel): number | null {
+  const price = priceOf(model, s.ctx)
   return price ? s.ctx * writeRate(price, ttlOf(s)) / 1e6 : null
 }
 
@@ -823,7 +826,7 @@ export function resetForClear(s: State) {
   s.prefixReady = false
   s.preCompactCtx = 0
   s.resumedAt = 0
-  s.coldResume = ''
+  s.coldResume = null
   s.transcript = 0
   s.ackedAt = 0
   // The plan figures are the account's, not the conversation's, so they stay; a step of the old conversation does not
@@ -857,12 +860,6 @@ function resumedCache(s: State, e: ResumeFields, now: number): CacheReport | nul
   return { ttlMs: SHORT_TTL_MS, expiresAt: Math.min(now, s.lastRequestAt + SHORT_TTL_MS), asOf: s.lastRequestAt }
 }
 
-/** Claude Code's own estimate, at its list price or a managed one. A model the Prices option sets is quoted at that row, as on the card and in the guard's question. */
-function resumePrice(s: State, estimate: number | undefined): string {
-  const usd = typeof estimate === 'number' && !userPriced(s.lastModel) ? estimate : coldUsd(s)
-  return usd == null ? 'price n/a' : `about ${fmtUsd(usd)}`
-}
-
 /** Applies a resumed session's fields to the state, with the price to show when it is cold. */
 export function seedFromResume(s: State, e: ResumeFields, now: number) {
   if (e.source !== 'resume' && e.source !== 'fork') return
@@ -878,7 +875,11 @@ export function seedFromResume(s: State, e: ResumeFields, now: number) {
   s.compacted = false
   s.prefixReady = false
   s.preCompactCtx = 0
-  s.coldResume = e.prompt_cache_likely_expired === true && s.ctx >= BIG_TOKENS ? resumePrice(s, e.estimated_cache_write_usd) : ''
+  // Claude Code's own estimate is at its list price. A model the Prices option sets is quoted at that row here too,
+  // as on the card and in the guard's question.
+  const estimate = e.estimated_cache_write_usd
+  s.coldResume = e.prompt_cache_likely_expired === true && s.ctx >= BIG_TOKENS
+    ? { tokens: s.ctx, usd: typeof estimate === 'number' && !userPriced(s.lastModel) ? estimate : coldUsd(s) } : null
 }
 
 /** A transcript resumed without the time of its last response: that response came after its first launch, so an hour after that launch the cache may be cold. */
@@ -961,18 +962,25 @@ function cacheState(s: State, now: number) {
 function displayText(s: State, now: number): string | undefined {
   const window = statusText(s, now)
   // The resume's own price stands here, so the row never quotes a second one beside it.
-  if (s.coldResume) return `${window ? `${window} · ` : ''}the next message re-writes ${fmtTok(s.ctx)} tokens, ${s.coldResume} · /clear starts without them`
+  if (s.coldResume) {
+    const { tokens, usd } = s.coldResume
+    return `${window ? `${window} · ` : ''}the next message re-writes ${fmtTok(tokens)} tokens, ${usd == null ? 'price n/a' : `about ${fmtUsd(usd)}`} · /clear starts without them`
+  }
   if (!window || s.deadline <= now || s.ctx <= 0 || awaitingPrefix(s)) return window
   const cost = coldUsd(s)
   return `${window} · ${fmtTok(s.ctx)} tokens` + (cost == null ? '' : ` · ${ttlLabel(s)} rewrite up to ${fmtUsd(cost)}`)
 }
 
-function updateStatus($: EngineInterface, s: State, now: number) {
+function paint($: EngineInterface, s: State, now: number) {
   if (s.hasBand) $.ui.invalidate('ui.render')
   else {
     const text = displayText(s, now)
     $.ui.status(text && s.display === 'status' ? `cache-tax · ${cacheState(s, now)} · ${text}` : text)
   }
+}
+
+function updateStatus($: EngineInterface, s: State, now: number) {
+  paint($, s, now)
   if (s.deadline > now && !s.statusRefresh) {
     // Repaint the countdown independently of the model-request and retry timers.
     const refresh = $.clock.every(STATUS_REFRESH_MS, () => {
@@ -990,7 +998,7 @@ function updateStatus($: EngineInterface, s: State, now: number) {
 /** A main request started, so the price of the cold resume no longer holds. */
 function dropColdResume($: EngineInterface, s: State, now: number) {
   if (!s.coldResume) return
-  s.coldResume = ''
+  s.coldResume = null
   updateStatus($, s, now)
 }
 
@@ -1260,7 +1268,7 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
   // end cut short by its budget leaves no timer and no old id behind, only the keys below.
   const keys = [deadlineKey(s), everyKey(s), ackedKey(s)]
   const ending = s.sid
-  const shown = s.coldResume !== ''
+  const shown = s.coldResume !== null
   s.commandGen++
   s.windowGen++
   resetForClear(s)
@@ -1278,7 +1286,7 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
     ...keys.map(key => persist($, s, key)),
     forgetWarmPing($, s, ending),
     // The next conversation may raise nothing for a while and the store can be slow, so the old price waits for neither.
-    shown ? $.clock.now().then(now => updateStatus($, s, now)) : undefined,
+    shown ? $.clock.now().then(now => paint($, s, now)) : undefined,
   ])
   if (reason === 'clear') updateStatus($, s, await $.clock.now())
 }
@@ -1634,7 +1642,7 @@ export function freshState(): State {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
-    resumedAt: 0, coldResume: '', transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
+    resumedAt: 0, coldResume: null, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
 }
@@ -1825,7 +1833,7 @@ export const register: Register = (on, options) => {
           if (at) {
             s.lastRequestAt = at
             s.restoredPingAt = at
-            s.coldResume = ''
+            s.coldResume = null
             s.waitForTurn = true
             // The receipt names its lifetime where the resume fields named none: the ping held the cache that long.
             // A lifetime only a ping timer had named stays marked, so the restart does not turn it into a confirmed one.
@@ -1841,13 +1849,12 @@ export const register: Register = (on, options) => {
     return r
   })
 
-  // Another model has another price, and the row must not show the old one beside the guard's question.
+  // After a /model switch the row quotes what the guard would ask about: the new model at the lifetime in force. The
+  // guard reads the model for itself at the send, so nothing else is written here.
   on('classic.PostModelSwitch', async ($, e, next) => {
-    if (s.coldResume && !e.agent_id) {
-      setModel(s, e.to_model)
-      // Claude Code guesses a tier for a model it does not know; the mod says n/a.
-      s.coldResume = resumePrice(s, e.pricing === 'default' ? undefined : e.estimated_cache_write_usd)
-      updateStatus($, s, await $.clock.now())
+    if (s.coldResume && !e.agent_id && (e.session_id === undefined || e.session_id === s.sid)) {
+      s.coldResume = { tokens: s.ctx, usd: coldUsd(s, e.to_model) }
+      paint($, s, await $.clock.now())
     }
     return next(e)
   })
@@ -2329,8 +2336,8 @@ export const register: Register = (on, options) => {
       markCompacted($, s)
       // Between turns nothing is left to score, and the next turn's summary write is not a cold write.
       s.ctx = 0
-      const shown = s.coldResume !== ''
-      s.coldResume = ''
+      const shown = s.coldResume !== null
+      s.coldResume = null
       disarm(s)
       await arm($, s)
       if (shown) updateStatus($, s, await $.clock.now())

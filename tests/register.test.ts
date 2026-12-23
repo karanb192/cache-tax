@@ -1726,13 +1726,13 @@ describe('guard', () => {
     const s = freshState()
     const now = START
     seedFromResume(s, { source: 'resume', model: 'claude-fable-5-1', context_tokens: 396113, seconds_since_last_response: 3 * 3600, prompt_cache_likely_expired: true, estimated_cache_write_usd: 7.92 }, now)
-    expect(s.coldResume).toBe('about $7.92')
+    expect(s.coldResume).toEqual({ tokens: 396113, usd: 7.92 })
     expect(s.ctx).toBe(396113)
     expect(s.lastRequestAt).toBe(now - 3 * HOUR)
     for (const fields of [{ source: 'startup' }, { source: 'resume', context_tokens: 20000, prompt_cache_likely_expired: true }] as const) {
       const other = freshState()
       seedFromResume(other, fields, now)
-      expect(other.coldResume).toBe('')
+      expect(other.coldResume).toBe(null)
     }
   })
 
@@ -9451,12 +9451,12 @@ describe('a cold session opened again', () => {
     expect(w.status.at(-1)).toBe(NOTICE)
   })
 
-  const switched = (to_model: string, estimated_cache_write_usd: number, pricing: 'catalog' | 'default' = 'catalog') => ({
-    from_model: 'claude-fable-5-1', to_model, requested_model: to_model, source: 'command' as const, context_tokens: 200000,
-    prompt_cache_warm: false, cache_ttl: '1h' as const, estimated_cache_write_usd, pricing,
+  const switched = (to_model: string, estimated_cache_write_usd: number, session_id = 'S1') => ({
+    session_id, from_model: 'claude-fable-5-1', to_model, requested_model: to_model, source: 'command' as const, context_tokens: 200000,
+    prompt_cache_warm: false, cache_ttl: '5m' as const, estimated_cache_write_usd, pricing: 'catalog' as const,
   })
 
-  test('a model switch brings the new model\'s price, or none for a model Claude Code only guessed at', async ($, on) => {
+  test('a model switch brings the price the guard then asks about, and n/a for a model with no row', async ($, on) => {
     mock.clock(on, { now: START + 3 * HOUR })
     let model = 'claude-fable-5-1'
     on('classic.PostModelSwitch', () => ({}))
@@ -9466,10 +9466,13 @@ describe('a cold session opened again', () => {
     expect(w.status.filter(Boolean)).toEqual([])
     await $.classic.SessionStart(cold)
     model = 'claude-opus-9'
-    await $.classic.PostModelSwitch(switched(model, 2, 'default'))
+    await $.classic.PostModelSwitch(switched(model, 2))
     expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, price n/a · /clear starts without them')
+    await $.classic.PostModelSwitch(switched('claude-haiku-5-5', 0.1, 'S9'))
+    expect(w.status.at(-1)).toContain('price n/a')
     model = 'claude-sonnet-5-6'
-    await $.classic.PostModelSwitch(switched(model, 0.8))
+    // Claude Code's figure is for five minutes here; the clock in force, and so the question, says an hour.
+    await $.classic.PostModelSwitch(switched(model, 0.5))
     expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $0.80 · /clear starts without them')
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/= \$0\.80/)
   })
@@ -9482,6 +9485,58 @@ describe('a cold session opened again', () => {
     await $.classic.SessionStart(cold)
     await $.classic.PostModelSwitch(switched('claude-sonnet-5-6', 0.8))
     expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $0.40 · /clear starts without them')
+  })
+
+  test('a model switch while the saved ping is read cannot let the send pass as warm', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    on('classic.PostModelSwitch', () => ({}))
+    const entered = latch(), release = latch()
+    let model = 'claude-fable-5-1', gated = false
+    const receipt = { at: START + 50 * MIN, responseAt: START, model, build: '1.2.3@test' }
+    const w = world(on, [], { version: { version: '1.2.3', builtAt: 'test' }, model: () => model, live: { tokens: 200000 },
+      store: new Map<string, unknown>([['warm:S1', receipt], ['deadline:S1', START + 5 * HOUR]]),
+      storeGate: async (op, key) => { if (gated && op === 'get' && key === 'deadline:S1') { entered.open(); await release.wait } } })
+    await $.session.start(session)
+    gated = true
+    const resuming = $.classic.SessionStart({ ...cold, seconds_since_last_response: 62 * 60 })
+    await entered.wait
+    // The old model's name is back by now; only the deadline is still being read.
+    await settle()
+    model = 'claude-sonnet-5-6'
+    await $.classic.PostModelSwitch(switched(model, 0.8))
+    release.open()
+    await resuming
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('the tokens and the price stay a pair when the session start reads another count', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 100000 } })
+    await $.classic.SessionStart(cold)
+    await $.session.start(session)
+    expect(w.status.at(-1)).toBe(NOTICE)
+  })
+
+  test('ending a conversation with a window open leaves no display timer running', async ($, on) => {
+    const clock = mock.clock(on, { now: START + 3 * HOUR })
+    const entered = latch(), release = latch()
+    let gated = false
+    const w = world(on, [], { store: new Map<string, unknown>([['deadline:S1', START + 5 * HOUR]]), live: { tokens: 200000 }, storeGate: async op => {
+      if (gated && op === 'delete') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    gated = true
+    const ending = $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    await entered.wait
+    await settle()
+    expect(w.status.at(-1)).not.toContain('re-writes')
+    const painted = w.status.length
+    await clock.advance(5 * MIN)
+    expect(w.status.length).toBe(painted)
+    release.open()
+    await ending
   })
 
   test('a compaction while a resend clears its stored refusal prints no price for it', async ($, on) => {
