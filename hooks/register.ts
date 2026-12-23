@@ -1961,9 +1961,11 @@ export const register: Register = (on, options) => {
     const conversation = s.sessionUsage
     let until: number | undefined
     if (time) {
+      // A time typed while a /clear is still under way finds no id yet, and the conversation it was typed in may be
+      // given one during this read: that is not another conversation.
       const sid = s.sid
       const asked = await $.clock.now()
-      if (accepted > order || s.sid !== sid || s.sessionUsage !== conversation) return { text: superseded }
+      if (accepted > order || (sid && s.sid !== sid) || s.sessionUsage !== conversation) return { text: superseded }
       const at = clockTimeAt(time, asked)
       if (at === null) return { text: `the clocks skip ${mode} when they go forward; keepwarm is unchanged` }
       const refusal = clockTimeRefusal(at, asked)

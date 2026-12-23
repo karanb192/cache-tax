@@ -9397,6 +9397,41 @@ describe('keepwarm until a time', () => {
     })
   }
 
+  for (const [what, seat] of [
+    ['a /keepwarm status', ($: Engine) => $.command.run(run('keepwarm', 'status'))],
+    ['the session start', ($: Engine) => $.classic.SessionStart({ source: 'clear', session_id: 'S2' })],
+  ] as const) {
+    test(`a time typed while a /clear is under way is armed when ${what} names the session during its clock read`, async ($, on) => {
+      let hold = false
+      let release = () => {}
+      let reading = () => {}
+      const holding = new Promise<void>(done => { reading = done })
+      on('clock.now', async () => {
+        if (hold) {
+          hold = false
+          await new Promise<void>(done => { release = done; reading() })
+        }
+        return { value: NOW }
+      })
+      on('clock.after', () => new Promise<{ value: void }>(() => {}))
+      on('clock.every', () => new Promise<{ value: void }>(() => {}))
+      const store = new Map<string, unknown>()
+      let sid = 'S1'
+      world(on, [], { store, sid: () => sid })
+      await $.session.start(session)
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      sid = 'S2'
+      hold = true
+      const first = $.command.run(run('keepwarm', '19:00'))
+      await holding
+      await seat($)
+      release()
+      expect((await first).text).toMatch(/^keepwarm on until 19:00 \(5h12m\)/)
+      expect(store.get('deadline:S2')).toBe(at(22, 19))
+      expect(store.has('deadline:S1')).toBe(false)
+    })
+  }
+
   test('a /clear and a resume of the same session while a time reads the clock leave it unarmed', async ($, on) => {
     let hold = false
     let release = () => {}
