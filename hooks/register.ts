@@ -1926,8 +1926,8 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // The order /keepwarm commands were typed in, and the latest one accepted: a time is checked against the clock before
-  // it is accepted, and a command typed after it may be accepted during that read.
+  // The order /keepwarm commands were typed in, and the latest one accepted: a time is accepted only once its last check
+  // against the clock has passed, and a command typed after it may be accepted during those reads.
   let typed = 0
   let accepted = 0
 
@@ -1957,11 +1957,11 @@ export const register: Register = (on, options) => {
       }
     }
     const superseded = 'keepwarm was superseded by a newer command or conversation'
+    // New for each conversation: it also tells one left by a /clear and come back to from the one this was typed in.
+    const conversation = s.sessionUsage
     let until: number | undefined
     if (time) {
       const sid = s.sid
-      // New for each conversation: it also tells one left by a /clear and come back to from the one this was typed in.
-      const conversation = s.sessionUsage
       const asked = await $.clock.now()
       if (accepted > order || s.sid !== sid || s.sessionUsage !== conversation) return { text: superseded }
       const at = clockTimeAt(time, asked)
@@ -1970,11 +1970,15 @@ export const register: Register = (on, options) => {
       if (refusal) return { text: refusal }
       until = at
     }
-    if (mode !== 'status') accepted = order
-    const command = mode === 'status' ? s.commandGen : ++s.commandGen
+    const accept = () => {
+      accepted = order
+      return ++s.commandGen
+    }
+    // A time can still be refused below, and a refused one must not have overtaken anything: it is accepted there.
+    const command = mode === 'status' || time ? null : accept()
     await reseat($, s)
     let now = await $.clock.now()
-    if (command !== s.commandGen && mode !== 'status') return { text: superseded }
+    if (command !== null && command !== s.commandGen) return { text: superseded }
     if (words[0] === 'off') {
       const wasAlways = s.always
       await stop($, s, null, true)
@@ -2002,12 +2006,14 @@ export const register: Register = (on, options) => {
     if (words[0] !== 'status') {
       if (until === undefined) await startWindow($, s, window, every)
       else {
-        // The clock may have moved on since the time was accepted, as when a laptop wakes: it is checked once more, right
-        // before anything changes, and stored as itself, never as a length added to a later reading.
+        // The clock may have moved on since the time was first checked, as when a laptop wakes: it is checked once more,
+        // and stored as itself, never as a length added to a later reading. Nothing awaits between this read and the
+        // write. The seat may have named the conversation meanwhile, so its id is not compared again.
         now = await $.clock.now()
-        if (command !== s.commandGen) return { text: superseded }
+        if (accepted > order || s.sessionUsage !== conversation) return { text: superseded }
         const refusal = clockTimeRefusal(until, now)
         if (refusal) return { text: refusal }
+        accept()
         window = until - now
         await openWindow($, s, until, every)
       }

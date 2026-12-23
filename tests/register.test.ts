@@ -9474,6 +9474,101 @@ describe('keepwarm until a time', () => {
     }
   }
 
+  // A time refused at its last check has overtaken nothing. The clock crosses the one-minute line after the first read
+  // of the command, while something older is held open.
+  const crossing = (on: On) => {
+    const state = { now: at(22, 18, 59) - 100, reads: null as number | null, hold: false, release: () => {} }
+    let reading = () => {}
+    const holding = new Promise<void>(done => { reading = done })
+    const wait = async () => {
+      if (!state.hold) return
+      state.hold = false
+      await new Promise<void>(done => { state.release = done; reading() })
+    }
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const read = () => {
+      const value = state.now
+      if (state.reads !== null && ++state.reads === 1) state.now += 200
+      return { value }
+    }
+    return { state, holding, wait, read }
+  }
+  const TOO_CLOSE = '19:00 is less than a minute away; keepwarm is unchanged'
+
+  test('an off waiting on the clock is not superseded by a time refused at its last check', async ($, on) => {
+    const { state, holding, wait, read } = crossing(on)
+    on('clock.now', async () => { await wait(); return read() })
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', 'always'))
+    expect(store.has('deadline:S1')).toBe(true)
+    state.hold = true
+    const off = $.command.run(run('keepwarm', 'off'))
+    await holding
+    state.reads = 0
+    expect((await $.command.run(run('keepwarm', '19:00'))).text).toBe(TOO_CLOSE)
+    expect(state.reads).toBeGreaterThan(1)
+    state.release()
+    expect((await off).text).toBe('keepwarm is off, and always is off for every session from its next turn')
+    expect(store.has('always')).toBe(false)
+    expect(store.has('deadline:S1')).toBe(false)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+  })
+
+  test('a paid cold write waiting on its usage read still opens its window after a time refused at its last check', async ($, on) => {
+    const { state, holding, wait, read } = crossing(on)
+    on('clock.now', read)
+    const store = new Map<string, unknown>()
+    const w = world(on, [], { store, usageGate: wait })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    state.hold = true
+    const paid = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await holding
+    state.reads = 0
+    expect((await $.command.run(run('keepwarm', '19:00'))).text).toBe(TOO_CLOSE)
+    expect(state.reads).toBeGreaterThan(1)
+    expect(store.has('deadline:S1')).toBe(false)
+    state.release()
+    await paid
+    expect(w.logs.at(-1)).toMatch(/^cold write of 200k tokens paid .* Keepwarm armed for up to 3h00m/)
+    expect(store.get('deadline:S1')).toBe(state.now + 3 * HOUR)
+  })
+
+  test('an older time accepted while a newer one reads the clock does not supersede it', async ($, on) => {
+    // The older time waits at its first read and the newer one at its second, so the older is accepted in between.
+    const gates: Array<() => void> = []
+    let held: number[] = []
+    let reads = 0
+    let waiting = () => {}
+    on('clock.now', async () => {
+      if (held.includes(++reads)) await new Promise<void>(done => { gates.push(done); waiting() })
+      return { value: NOW }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    reads = 0
+    held = [1, 3]
+    const atGate = () => new Promise<void>(done => { waiting = done })
+    let gate = atGate()
+    const older = $.command.run(run('keepwarm', '19:00'))
+    await gate
+    gate = atGate()
+    const newer = $.command.run(run('keepwarm', '20:00'))
+    await gate
+    gates[0]!()
+    expect((await older).text).toMatch(/^keepwarm on until 19:00/)
+    expect(store.get('deadline:S1')).toBe(at(22, 19))
+    gates[1]!()
+    expect((await newer).text).toMatch(/^keepwarm on until 20:00/)
+    expect(store.get('deadline:S1')).toBe(at(22, 20))
+  })
+
   // The hours this machine's time zone skips and repeats in 2027. A zone without daylight saving has neither, and these
   // then check nothing: run them under one that does, such as TZ=America/New_York.
   const shifts = Array.from({ length: 365 * 24 }, (_, h) => new Date(2027, 0, 1).getTime() + h * HOUR)
