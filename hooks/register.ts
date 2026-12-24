@@ -1388,11 +1388,14 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
 /** Seats the state in the conversation that followed a /clear or a resume, once, and arms what always or a window opened meanwhile asks for. */
 async function reseat($: EngineInterface, s: State) {
   if (s.sid) return
+  const commands = s.commandGen
   const id = await $.session.id()
   // The host still answers with the conversation being ended: the next one is not there to seat yet, so nothing is
   // seated under the old id, and a window opened meanwhile waits in memory for the id it belongs to.
   if (id === s.endingSid) return
   const now = await seat($, s, id)
+  // A /keepwarm typed while the seat was read is newer than what the seat would arm: its window, or its off, stands.
+  if (s.commandGen !== commands) return
   // Always is a floor here too: a longer window carried through a resume keeps its own end. A /clear left none.
   if (s.always) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS)
   // A window carried over, or armed while the conversation was ending, is written under this id.
@@ -2383,7 +2386,8 @@ export const register: Register = (on, options) => {
         if (shared) s.alwaysMs = shared
       }
       // A turn whose read was not the latest leaves the renewal to the turn whose read was.
-      if (latest && s.always) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS, offs, gen)
+      // Nor does it renew over a /keepwarm typed after it ended: that window is the next turn's to renew.
+      if (latest && s.always && s.commandGen === commands) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS, offs, gen)
       if (s.sid !== sid) return r
     }
     const u = e.usage
