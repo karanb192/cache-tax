@@ -281,7 +281,7 @@ function latch() {
 }
 
 const SUPERSEDED = 'keepwarm was superseded by a newer command or conversation'
-const RAN_OUT = 'keepwarm is off: a window ran out while this command ran, so none is open; type it again to open one'
+const RAN_OUT = 'keepwarm is off: a window ran out while this command ran, so none is open'
 
 describe('overlapping keepwarm settings', () => {
   test('a turn finishing while off is being saved cannot re-enable always', async ($, on) => {

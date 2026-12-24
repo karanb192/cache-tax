@@ -1996,7 +1996,7 @@ export const register: Register = (on, options) => {
     // something else while the command ran: the reply says so and leaves the figures to status.
     const armed = (opened: boolean, rolling: boolean) => {
       if (command !== s.commandGen) return { text: superseded }
-      if (!s.deadline) return { text: s.stopped ? `keepwarm stopped: ${s.stopped}` : 'keepwarm is off: a window ran out while this command ran, so none is open; type it again to open one' }
+      if (!s.deadline) return { text: s.stopped ? `keepwarm stopped: ${s.stopped}` : 'keepwarm is off: a window ran out while this command ran, so none is open' }
       if (!opened) return { text: 'keepwarm is on, but not as typed: a different window was opened while this command ran; /keepwarm status shows it' }
       const rolls = rolling && s.always && (window < s.alwaysMs || every !== PING_AFTER_MS)
       return { text: armedText(s, now, window, until) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') }
