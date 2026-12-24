@@ -375,14 +375,18 @@ describe('overlapping keepwarm settings', () => {
       test(`an off during clock read ${read} of /keepwarm ${args || 'on its own'} leaves it off, and the first command says it was overtaken`, async ($, on) => {
         const { holdAt } = heldClock(on)
         const store = new Map<string, unknown>()
-        world(on, [], { store })
+        let deletes = 0
+        world(on, [], { store, storeGate: async op => { if (op === 'delete') deletes++ } })
         await $.session.start(session)
         const hold = holdAt(read)
         const first = $.command.run(run('keepwarm', args))
         await hold.held
         expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off')
+        // The off cleared the window. The command it overtook does not clear it a second time.
+        const cleared = deletes
         hold.release()
         expect((await first).text).toBe(SUPERSEDED)
+        expect(deletes).toBe(cleared)
         expect([...store.keys()]).toEqual([])
         expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
       })
@@ -510,13 +514,18 @@ describe('overlapping keepwarm settings', () => {
     world(on, [], { store })
     await $.session.start(session)
     await $.command.run(run('keepwarm', '1h'))
+    // The window's timer fires and its setup waits on the clock. A new window is typed and waits on the clock too.
+    const setup = holdAt(1)
+    clock.fire()
+    await setup.held
     const pending = holdAt(2)
     const second = $.command.run(run('keepwarm', '2h'))
     await pending.held
-    // The turn's end sets the open window's timer again: the window to come has none yet.
+    // The setup comes back first: the window to come has no timer yet, so the open one gets its own again.
     const timers = clock.timers.length
-    await $.turn.complete(turn())
-    expect(clock.timers.length).toBeGreaterThan(timers)
+    setup.release()
+    await $.command.run(run('keepwarm', 'status'))
+    expect(clock.timers.length).toBe(timers + 1)
     pending.release()
     expect((await second).text).toMatch(/^keepwarm on for 2h00m/)
     expect(store.get('deadline:S1')).toBe(START + 2 * HOUR)
