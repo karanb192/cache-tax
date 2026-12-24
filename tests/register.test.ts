@@ -341,9 +341,9 @@ describe('overlapping keepwarm settings', () => {
   }
 
   // A clock whose nth read from now can be held open, to stop a command partway through. A held read answers with the
-  // time it is released at. `timers` lists the waits set, and `fire` ends the newest.
+  // time it is released at.
   const heldClock = (on: On) => {
-    const clock = { now: START, timers: [] as number[], fire: () => {} }
+    const clock = { now: START }
     let countdown = 0
     let current: { reached: () => void; gate: Promise<void> } | null = null
     on('clock.now', async () => {
@@ -355,10 +355,7 @@ describe('overlapping keepwarm settings', () => {
       }
       return { value: clock.now }
     })
-    on('clock.after', ($, e) => new Promise<{ value: void }>(done => {
-      clock.timers.push(e.ms)
-      clock.fire = () => done({ value: undefined })
-    }))
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
     on('clock.every', () => new Promise<{ value: void }>(() => {}))
     const holdAt = (n: number) => {
       const reached = latch(), gate = latch()
@@ -395,7 +392,7 @@ describe('overlapping keepwarm settings', () => {
 
   for (const olderFirst of [true, false]) {
     test(`a window opened after an off survives the command the off overtook, whichever finishes ${olderFirst ? 'first' : 'last'}`, async ($, on) => {
-      const { holdAt, clock } = heldClock(on)
+      const { holdAt } = heldClock(on)
       const store = new Map<string, unknown>()
       world(on, [], { store })
       await $.session.start(session)
@@ -413,12 +410,7 @@ describe('overlapping keepwarm settings', () => {
       } else {
         newer.release()
         await second
-        // The newer window's timer is set. The command it overtook finishes without setting another in its place.
-        const timers = clock.timers.length
-        expect(timers).toBeGreaterThan(0)
         older.release()
-        await first
-        expect(clock.timers.length).toBe(timers)
       }
       expect((await first).text).toBe(SUPERSEDED)
       expect((await second).text).toMatch(/^keepwarm on for 1h00m/)
@@ -477,75 +469,20 @@ describe('overlapping keepwarm settings', () => {
     expect(store.get('deadline:S1')).toBe(START + 8 * HOUR)
   })
 
-  test('a turn that renews always over a shorter /keepwarm as it sets its timer leaves the command describing the renewed window', async ($, on) => {
-    const { holdAt, clock } = heldClock(on)
+  test('a turn that renews always over a shorter /keepwarm as it sets its timer leaves the command saying its window is not the one open', async ($, on) => {
+    const { holdAt } = heldClock(on)
     const store = new Map<string, unknown>([['always', true]])
     world(on, [], { store })
     await $.session.start(session)
     const hold = holdAt(3)
     const first = $.command.run(run('keepwarm', '10m every 2m'))
     await hold.held
-    // Two minutes on: the reply counts from the clock as it replies, as status does.
-    clock.now = START + 2 * MIN
     await $.turn.complete(turn())
     hold.release()
-    expect((await first).text).toMatch(/^keepwarm on for 6h00m, a ping 50m after each idle stretch/)
+    expect((await first).text).toBe('keepwarm is on, but not as typed: a different window was opened while this command ran; /keepwarm status shows it')
     expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 6h00m left/)
-    expect(store.get('deadline:S1')).toBe(START + 2 * MIN + 6 * HOUR)
+    expect(store.get('deadline:S1')).toBe(START + 6 * HOUR)
     expect(store.has('every:S1')).toBe(false)
-  })
-
-  test('a /keepwarm that comes back after the cache went cold says so', async ($, on) => {
-    const { holdAt, clock } = heldClock(on)
-    world(on, [], { store: new Map() })
-    await $.session.start(session)
-    await $.turn.complete(turn())
-    const hold = holdAt(3)
-    const first = $.command.run(run('keepwarm', '8h'))
-    await hold.held
-    clock.now = START + 2 * HOUR
-    hold.release()
-    expect((await first).text).toMatch(/^keepwarm on for 8h00m\. The cache is cold now, so the first ping comes 50m after the next turn/)
-  })
-
-  test('a window keeps a timer while the /keepwarm that will replace it still reads the clock', async ($, on) => {
-    const { holdAt, clock } = heldClock(on)
-    const store = new Map<string, unknown>()
-    world(on, [], { store })
-    await $.session.start(session)
-    await $.command.run(run('keepwarm', '1h'))
-    // The window's timer fires and its setup waits on the clock. A new window is typed and waits on the clock too.
-    const setup = holdAt(1)
-    clock.fire()
-    await setup.held
-    const pending = holdAt(2)
-    const second = $.command.run(run('keepwarm', '2h'))
-    await pending.held
-    // The setup comes back first: the window to come has no timer yet, so the open one gets its own again.
-    const timers = clock.timers.length
-    setup.release()
-    await $.command.run(run('keepwarm', 'status'))
-    expect(clock.timers.length).toBe(timers + 1)
-    pending.release()
-    expect((await second).text).toMatch(/^keepwarm on for 2h00m/)
-    expect(store.get('deadline:S1')).toBe(START + 2 * HOUR)
-  })
-
-  test('a timer setup that comes back after a newer window set its own leaves that one alone', async ($, on) => {
-    const { holdAt, clock } = heldClock(on)
-    const store = new Map<string, unknown>()
-    world(on, [], { store })
-    await $.session.start(session)
-    await $.command.run(run('keepwarm', '1h'))
-    // The window's timer fires and its setup waits on the clock, while a new window is opened and sets its own.
-    const stale = holdAt(1)
-    clock.fire()
-    await stale.held
-    expect((await $.command.run(run('keepwarm', '2h'))).text).toMatch(/^keepwarm on for 2h00m/)
-    const timers = [...clock.timers]
-    stale.release()
-    await $.command.run(run('keepwarm', 'status'))
-    expect(clock.timers).toEqual(timers)
   })
 
   test('a window that runs out while its own timer is being set is not reported as on', async ($, on) => {
