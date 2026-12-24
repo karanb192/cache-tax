@@ -39,7 +39,7 @@ type PromptCacheFixture = { isWarm?: boolean; expiresAt?: unknown; ttl?: string;
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; keysGate?: () => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); sidGate?: () => Promise<void>; model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; keysGate?: () => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
@@ -82,7 +82,10 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('session.attach', async ($, e) => { calls.attach++; roster.set(e.clientId, e.surface); await opts.rosterGate?.('attach', e.clientId); return { clientId: e.clientId } })
   on('session.detach', async ($, e) => { calls.detach++; roster.delete(e.clientId); await opts.rosterGate?.('detach', e.clientId); return { clientId: e.clientId } })
-  on('session.id', () => ({ value: typeof opts.sid === 'function' ? opts.sid() : opts.sid ?? 'S1' }))
+  const sessionId = () => ({ value: typeof opts.sid === 'function' ? opts.sid() : opts.sid ?? 'S1' })
+  // A gated read answers with the id as it is when the gate lets it go.
+  const sidGate = opts.sidGate
+  on('session.id', sidGate ? async () => { await sidGate(); return sessionId() } : sessionId)
   on('session.version', () => ({ value: opts.version ?? { version: '1.2.3', builtAt: 'test-build' } }))
   on('session.model', async () => { await opts.modelGate?.(); return { value: (typeof opts.model === 'function' ? opts.model() : opts.model) ?? 'claude-fable-5-1' } })
   on('session.usage', async () => {
@@ -559,6 +562,37 @@ describe('overlapping keepwarm settings', () => {
       expect(store.get('deadline:S2')).toBe(START + 10 * MIN)
       expect(store.get('every:S2')).toBe(2 * MIN)
       expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 10m left/)
+    })
+  }
+
+  for (const end of ['clear', 'resume'] as const) {
+    test(`a window typed before the next id is known is written under it when a seat read from before comes back, after a ${end}`, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>()
+      const entered = latch(), answer = latch()
+      let hold = false
+      let sid = 'S1'
+      world(on, [], { store, sid: () => sid, sidGate: async () => {
+        if (hold) {
+          hold = false
+          entered.open()
+          await answer.wait
+        }
+      } })
+      await $.session.start(session)
+      await $.session.end({ reason: end, sessionId: 'S1', resume: { id: end === 'clear' ? 'S1' : 'S2' } })
+      // The session start asks for the id first and is answered last, with the new one. The command asks after it and
+      // is still answered with the old one, so its window waits in memory.
+      hold = true
+      const start = $.classic.SessionStart({ source: end, session_id: 'S2' })
+      await entered.wait
+      expect((await $.command.run(run('keepwarm', '10m every 2m'))).text).toMatch(/^keepwarm on for 10m/)
+      expect([...store.keys()]).toEqual([])
+      sid = 'S2'
+      answer.open()
+      await start
+      expect(store.get('deadline:S2')).toBe(START + 10 * MIN)
+      expect(store.get('every:S2')).toBe(2 * MIN)
     })
   }
 
