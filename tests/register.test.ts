@@ -565,6 +565,40 @@ describe('overlapping keepwarm settings', () => {
     })
   }
 
+  // The same at a turn's end for the other two ways to type a window: on its own, and until a time.
+  for (const [what, always, typed, left] of [
+    ['a /keepwarm on its own under a longer always', 24 * HOUR, () => '', 6 * HOUR],
+    ['a /keepwarm until a time', true, (at: number) => {
+      const d = new Date(at)
+      const two = (n: number) => String(n).padStart(2, '0')
+      return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`
+    }, 0],
+  ] as const) {
+    test(`with always on, ${what} typed after a turn ended is not replaced by that turn's renewal`, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>([['always', always]])
+      const entered = latch(), release = latch()
+      let hold = false
+      world(on, [], { store, storeGate: async (op, key) => {
+        if (hold && op === 'get' && key === 'always') {
+          hold = false
+          entered.open()
+          await release.wait
+        }
+      } })
+      await $.session.start(session)
+      hold = true
+      const ended = $.turn.complete(turn())
+      await entered.wait
+      // The time typed is the first whole minute at least ten minutes away.
+      const minute = Math.ceil((START + 10 * MIN) / MIN) * MIN
+      expect((await $.command.run(run('keepwarm', typed(minute)))).text).toMatch(/^keepwarm on /)
+      release.open()
+      await ended
+      expect(store.get('deadline:S1')).toBe(left ? START + left : minute)
+    })
+  }
+
   for (const end of ['clear', 'resume'] as const) {
     test(`a window typed before the next id is known is written under it when a seat read from before comes back, after a ${end}`, async ($, on) => {
       mock.clock(on, { now: START })

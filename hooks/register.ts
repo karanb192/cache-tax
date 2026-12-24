@@ -130,7 +130,7 @@ export type State = {
   alwaysGen: number
   commandGen: number
   windowGen: number
-  /** Counts the window changes a /keepwarm command made: each window it opened, and each off. A renewal that waited reads here whether one landed meanwhile; a command that was only typed, and opened nothing, does not count. */
+  /** Counts the windows a /keepwarm with a length or a time opened. A renewal that waited reads here whether one was opened meanwhile; a command that was only typed, and opened nothing, does not count. */
   typedGen: number
   storeWrites: Map<string, Promise<void>>
   lastRequestAt: number
@@ -1311,7 +1311,6 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
   if (forgetAlways) {
     s.always = false
     s.offs++
-    s.typedGen++
   }
   s.deadline = 0
   s.every = PING_AFTER_MS
@@ -1397,8 +1396,8 @@ async function reseat($: EngineInterface, s: State) {
   // seated under the old id, and a window opened meanwhile waits in memory for the id it belongs to.
   if (id === s.endingSid) return
   const now = await seat($, s, id)
-  // A window a /keepwarm opened while the seat was read, or its off, is newer than what the seat would arm, and
-  // stands as it is. It may have been opened before this id was known, with nowhere to be written: it is written here.
+  // A window a /keepwarm opened while the seat was read is newer than what the seat would arm, and stands as it is.
+  // It may have been opened before this id was known, with nowhere to be written: it is written here.
   if (s.typedGen !== typed) {
     if (s.sid && s.deadline) await Promise.all([
       persist($, s, everyKey(s), s.every === PING_AFTER_MS ? undefined : s.every),
@@ -2031,7 +2030,7 @@ export const register: Register = (on, options) => {
       // The default window is still stored as true, which every version reads.
       await Promise.all([
         persist($, s, KEY_ALWAYS, windowMs === DEFAULT_WINDOW_MS ? true : windowMs),
-        startWindow($, s, windowMs, PING_AFTER_MS, s.offs, s.alwaysGen, s.sid, true),
+        startWindow($, s, windowMs, PING_AFTER_MS),
       ])
       if (!s.always || s.alwaysGen !== alwaysGen) return { text: superseded }
       // A window typed since is that command's, with its own period: the reply then names the setting alone.
