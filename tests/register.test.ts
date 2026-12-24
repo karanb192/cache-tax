@@ -565,7 +565,7 @@ describe('overlapping keepwarm settings', () => {
     })
   }
 
-  // The same at a turn's end for the other two ways to type a window: on its own, and until a time.
+  // The same for the other two ways to type a window: on its own, and until a time.
   for (const [what, always, typed, left] of [
     ['a /keepwarm on its own under a longer always', 24 * HOUR, () => '', 6 * HOUR],
     ['a /keepwarm until a time', true, (at: number) => {
@@ -574,28 +574,31 @@ describe('overlapping keepwarm settings', () => {
       return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`
     }, 0],
   ] as const) {
-    test(`with always on, ${what} typed after a turn ended is not replaced by that turn's renewal`, async ($, on) => {
+    test(`with always on, ${what} typed while the session start reads the seat after a /clear is not replaced by always's`, async ($, on) => {
       mock.clock(on, { now: START })
       const store = new Map<string, unknown>([['always', always]])
       const entered = latch(), release = latch()
       let hold = false
-      world(on, [], { store, storeGate: async (op, key) => {
-        if (hold && op === 'get' && key === 'always') {
+      let sid = 'S1'
+      world(on, [], { store, sid: () => sid, usageGate: async () => {
+        if (hold) {
           hold = false
           entered.open()
           await release.wait
         }
       } })
       await $.session.start(session)
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      sid = 'S2'
       hold = true
-      const ended = $.turn.complete(turn())
+      const start = $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
       await entered.wait
       // The time typed is the first whole minute at least ten minutes away.
       const minute = Math.ceil((START + 10 * MIN) / MIN) * MIN
       expect((await $.command.run(run('keepwarm', typed(minute)))).text).toMatch(/^keepwarm on /)
       release.open()
-      await ended
-      expect(store.get('deadline:S1')).toBe(left ? START + left : minute)
+      await start
+      expect(store.get('deadline:S2')).toBe(left ? START + left : minute)
     })
   }
 
@@ -629,29 +632,6 @@ describe('overlapping keepwarm settings', () => {
       expect(store.get('every:S2')).toBe(2 * MIN)
     })
   }
-
-  test('with always on, a turn still renews when the window that ran out cancels a /keepwarm typed after the turn ended', async ($, on) => {
-    const { holdAt, clock } = heldClock(on)
-    const store = new Map<string, unknown>([['always', true]])
-    world(on, [], { store })
-    await $.session.start(session)
-    expect(store.get('deadline:S1')).toBe(START + 6 * HOUR)
-    clock.now = START + 7 * HOUR
-    // The turn's end waits on its clock read, the command is typed and waits as its window opens, then the turn clears
-    // the window that ran out, which cancels the one being opened.
-    const ending = holdAt(1)
-    const ended = $.turn.complete(turn())
-    await ending.held
-    const pending = holdAt(2)
-    const typed = $.command.run(run('keepwarm', '2h'))
-    await pending.held
-    ending.release()
-    await ended
-    expect(store.get('deadline:S1')).toBe(START + 13 * HOUR)
-    pending.release()
-    expect((await typed).text).toBe('keepwarm is on, but not as typed: a different window was opened while this command ran; /keepwarm status shows it')
-    expect(store.get('deadline:S1')).toBe(START + 13 * HOUR)
-  })
 
   test('with always on, a /keepwarm that fails on its clock read does not keep the seat from arming always', async ($, on) => {
     let fail = false
@@ -689,6 +669,47 @@ describe('overlapping keepwarm settings', () => {
     expect(store.get('deadline:S2')).toBe(START + 6 * HOUR)
   })
 
+  test('a window whose store write fails while the seat is read is written and given its timer when the seat comes back', async ($, on) => {
+    const timers: number[] = []
+    on('clock.now', () => ({ value: START }))
+    on('clock.after', ($, e) => new Promise<{ value: void }>(() => { timers.push(e.ms) }))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>([['always', true]])
+    const entered = latch(), release = latch()
+    let hold = false
+    let fail = false
+    let sid = 'S1'
+    world(on, [], { store, sid: () => sid, usageGate: async () => {
+      if (hold) {
+        hold = false
+        entered.open()
+        await release.wait
+      }
+    }, storeGate: async (op, key) => {
+      if (fail && op === 'set' && key === 'deadline:S2') {
+        fail = false
+        throw new Error('store full')
+      }
+    } })
+    await $.session.start(session)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    hold = true
+    const start = $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
+    await entered.wait
+    fail = true
+    await $.command.run(run('keepwarm', '10m every 2m')).catch(() => {})
+    expect(fail).toBe(false)
+    expect(store.has('deadline:S2')).toBe(false)
+    const before = timers.length
+    release.open()
+    await start
+    expect(store.get('deadline:S2')).toBe(START + 10 * MIN)
+    expect(store.get('every:S2')).toBe(2 * MIN)
+    expect(timers.length).toBeGreaterThan(before)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 10m left/)
+  })
+
   test('with always on, a seat read with nothing typed meanwhile still arms always after a /clear', async ($, on) => {
     mock.clock(on, { now: START })
     const store = new Map<string, unknown>([['always', true]])
@@ -713,33 +734,6 @@ describe('overlapping keepwarm settings', () => {
     await start
     expect(store.get('deadline:S2')).toBe(START + 6 * HOUR)
     expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 6h00m left/)
-  })
-
-  test('with always on, a window typed after a turn ended is not replaced by that turn\'s renewal', async ($, on) => {
-    mock.clock(on, { now: START })
-    const store = new Map<string, unknown>([['always', true]])
-    const entered = latch(), release = latch()
-    let hold = false
-    world(on, [], { store, storeGate: async (op, key) => {
-      if (hold && op === 'get' && key === 'always') {
-        hold = false
-        entered.open()
-        await release.wait
-      }
-    } })
-    await $.session.start(session)
-    hold = true
-    const ended = $.turn.complete(turn())
-    await entered.wait
-    expect((await $.command.run(run('keepwarm', '10m every 2m'))).text).toMatch(/^keepwarm on for 10m, a ping 2m after each idle stretch/)
-    release.open()
-    await ended
-    expect(store.get('deadline:S1')).toBe(START + 10 * MIN)
-    expect(store.get('every:S1')).toBe(2 * MIN)
-    // The next turn is the one that renews it.
-    await $.turn.complete(turn())
-    expect(store.get('deadline:S1')).toBe(START + 6 * HOUR)
-    expect(store.has('every:S1')).toBe(false)
   })
 
   test('an off overtaken by a new window says so, and that always is off', async ($, on) => {

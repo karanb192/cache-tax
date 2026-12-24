@@ -130,7 +130,7 @@ export type State = {
   alwaysGen: number
   commandGen: number
   windowGen: number
-  /** Counts the windows a /keepwarm with a length or a time opened. A renewal that waited reads here whether one was opened meanwhile; a command that was only typed, and opened nothing, does not count. */
+  /** Counts the windows a /keepwarm with a length or a time opened. The seat of a new conversation reads here whether one was opened while it waited; a command that was only typed, and opened nothing, does not count. */
   typedGen: number
   storeWrites: Map<string, Promise<void>>
   lastRequestAt: number
@@ -1396,13 +1396,11 @@ async function reseat($: EngineInterface, s: State) {
   // seated under the old id, and a window opened meanwhile waits in memory for the id it belongs to.
   if (id === s.endingSid) return
   const now = await seat($, s, id)
-  // A window a /keepwarm opened while the seat was read is newer than what the seat would arm, and stands as it is.
-  // It may have been opened before this id was known, with nowhere to be written: it is written here.
+  // A window a /keepwarm opened while the seat was read is newer than what the seat would arm: it keeps its end and
+  // its period. It is opened again as it is, since it may have been opened before this id was known, with nowhere
+  // to be written, or have failed before its timer was set.
   if (s.typedGen !== typed) {
-    if (s.sid && s.deadline) await Promise.all([
-      persist($, s, everyKey(s), s.every === PING_AFTER_MS ? undefined : s.every),
-      persist($, s, deadlineKey(s), s.deadline),
-    ])
+    if (s.deadline) await openWindow($, s, s.deadline, s.every)
     return
   }
   // Always is a floor here too: a longer window carried through a resume keeps its own end. A /clear left none.
@@ -2340,7 +2338,6 @@ export const register: Register = (on, options) => {
     const endTtl = ttlOf(s)
     // A /keepwarm typed after this turn ended is newer than anything the turn decides: its window is not replaced.
     const commands = s.commandGen
-    const typed = s.typedGen
     const r = await next(e)
     if (e.agentId || s.sid !== sid || s.sessionUsage !== sessionUsage) return r
     if (e.usage) {
@@ -2397,8 +2394,7 @@ export const register: Register = (on, options) => {
         if (shared) s.alwaysMs = shared
       }
       // A turn whose read was not the latest leaves the renewal to the turn whose read was.
-      // Nor does it renew over a window a /keepwarm opened after it ended: that window is the next turn's to renew.
-      if (latest && s.always && s.typedGen === typed) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS, offs, gen)
+      if (latest && s.always) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS, offs, gen)
       if (s.sid !== sid) return r
     }
     const u = e.usage
