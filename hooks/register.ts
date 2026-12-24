@@ -130,6 +130,8 @@ export type State = {
   alwaysGen: number
   commandGen: number
   windowGen: number
+  /** Counts the window changes a /keepwarm command made: each window it opened, and each off. A renewal that waited reads here whether one landed meanwhile; a command that was only typed, and opened nothing, does not count. */
+  typedGen: number
   storeWrites: Map<string, Promise<void>>
   lastRequestAt: number
   /**
@@ -1309,6 +1311,7 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
   if (forgetAlways) {
     s.always = false
     s.offs++
+    s.typedGen++
   }
   s.deadline = 0
   s.every = PING_AFTER_MS
@@ -1388,14 +1391,21 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
 /** Seats the state in the conversation that followed a /clear or a resume, once, and arms what always or a window opened meanwhile asks for. */
 async function reseat($: EngineInterface, s: State) {
   if (s.sid) return
-  const commands = s.commandGen
+  const typed = s.typedGen
   const id = await $.session.id()
   // The host still answers with the conversation being ended: the next one is not there to seat yet, so nothing is
   // seated under the old id, and a window opened meanwhile waits in memory for the id it belongs to.
   if (id === s.endingSid) return
   const now = await seat($, s, id)
-  // A /keepwarm typed while the seat was read is newer than what the seat would arm: its window, or its off, stands.
-  if (s.commandGen !== commands) return
+  // A window a /keepwarm opened while the seat was read, or its off, is newer than what the seat would arm, and
+  // stands as it is. It may have been opened before this id was known, with nowhere to be written: it is written here.
+  if (s.typedGen !== typed) {
+    if (s.sid && s.deadline) await Promise.all([
+      persist($, s, everyKey(s), s.every === PING_AFTER_MS ? undefined : s.every),
+      persist($, s, deadlineKey(s), s.deadline),
+    ])
+    return
+  }
   // Always is a floor here too: a longer window carried through a resume keeps its own end. A /clear left none.
   if (s.always) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS)
   // A window carried over, or armed while the conversation was ending, is written under this id.
@@ -1640,19 +1650,20 @@ function armedText(s: State, now: number, windowMs: number, until?: number): str
 // open as the call returns: an off, another window, the conversation's end or the window running out during any of its
 // waits makes that false, a renewal that keeps its end does not. What the caller says next must follow the answer, and
 // is said before any further wait.
-async function startWindow($: EngineInterface, s: State, windowMs: number, every: number, offs = s.offs, gen = s.alwaysGen, expectedSid = s.sid): Promise<boolean> {
+async function startWindow($: EngineInterface, s: State, windowMs: number, every: number, offs = s.offs, gen = s.alwaysGen, expectedSid = s.sid, typed = false): Promise<boolean> {
   if (s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return false
   const windowGen = ++s.windowGen
   const now = await $.clock.now()
   if (s.windowGen !== windowGen || s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return false
-  return openWindow($, s, now + windowMs, every, windowGen)
+  return openWindow($, s, now + windowMs, every, windowGen, typed)
 }
 
 /** Opens a window that ends at that moment, and answers as startWindow does. Nothing awaits before the state is written, so a check made just before the call still holds. */
-async function openWindow($: EngineInterface, s: State, deadline: number, every: number, windowGen = ++s.windowGen): Promise<boolean> {
+async function openWindow($: EngineInterface, s: State, deadline: number, every: number, windowGen = ++s.windowGen, typed = false): Promise<boolean> {
   s.every = every
   s.deadline = deadline
   s.stopped = null
+  if (typed) s.typedGen++
   // Unseated, between a conversation's end and the host reporting the next, the window has no id to be written under; the seat writes it.
   if (s.sid) {
     await Promise.all([
@@ -1717,7 +1728,7 @@ function card(s: State, now: number): string {
 
 export function freshState(): State {
   return {
-    commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
+    commandGen: 0, windowGen: 0, typedGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, coldResume: null, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
@@ -2020,7 +2031,7 @@ export const register: Register = (on, options) => {
       // The default window is still stored as true, which every version reads.
       await Promise.all([
         persist($, s, KEY_ALWAYS, windowMs === DEFAULT_WINDOW_MS ? true : windowMs),
-        startWindow($, s, windowMs, PING_AFTER_MS),
+        startWindow($, s, windowMs, PING_AFTER_MS, s.offs, s.alwaysGen, s.sid, true),
       ])
       if (!s.always || s.alwaysGen !== alwaysGen) return { text: superseded }
       // A window typed since is that command's, with its own period: the reply then names the setting alone.
@@ -2029,10 +2040,10 @@ export const register: Register = (on, options) => {
         : isCold(s, now) ? `. The cache is cold now, so the first ping comes ${fmtDuration(s.every)} after the next turn` : ''
       return { text: `keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '') }
     }
-    if (!words.length) return armed(await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS), false)
+    if (!words.length) return armed(await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS, s.offs, s.alwaysGen, s.sid, true), false)
     if (words[0] !== 'status') {
       let opened: boolean
-      if (until === undefined) opened = await startWindow($, s, window, every)
+      if (until === undefined) opened = await startWindow($, s, window, every, s.offs, s.alwaysGen, s.sid, true)
       else {
         // The clock may have moved on since the time was first checked, as when a laptop wakes: it is checked once more,
         // and stored as itself, never as a length added to a later reading. Nothing awaits between this read and the
@@ -2043,7 +2054,7 @@ export const register: Register = (on, options) => {
         if (refusal) return { text: refusal }
         command = accept()
         window = until - now
-        opened = await openWindow($, s, until, every)
+        opened = await openWindow($, s, until, every, undefined, true)
       }
       return armed(opened, true)
     }
@@ -2330,6 +2341,7 @@ export const register: Register = (on, options) => {
     const endTtl = ttlOf(s)
     // A /keepwarm typed after this turn ended is newer than anything the turn decides: its window is not replaced.
     const commands = s.commandGen
+    const typed = s.typedGen
     const r = await next(e)
     if (e.agentId || s.sid !== sid || s.sessionUsage !== sessionUsage) return r
     if (e.usage) {
@@ -2386,8 +2398,8 @@ export const register: Register = (on, options) => {
         if (shared) s.alwaysMs = shared
       }
       // A turn whose read was not the latest leaves the renewal to the turn whose read was.
-      // Nor does it renew over a /keepwarm typed after it ended: that window is the next turn's to renew.
-      if (latest && s.always && s.commandGen === commands) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS, offs, gen)
+      // Nor does it renew over a window a /keepwarm opened after it ended: that window is the next turn's to renew.
+      if (latest && s.always && s.typedGen === typed) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS, offs, gen)
       if (s.sid !== sid) return r
     }
     const u = e.usage

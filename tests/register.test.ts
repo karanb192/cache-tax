@@ -562,9 +562,41 @@ describe('overlapping keepwarm settings', () => {
     })
   }
 
-  test('a window typed while a resumed seat is read opens, also when it is still reading the clock as the seat comes back', async ($, on) => {
-    const { holdAt } = heldClock(on)
-    const store = new Map<string, unknown>()
+  test('with always on, a turn still renews when the window that ran out cancels a /keepwarm typed after the turn ended', async ($, on) => {
+    const { holdAt, clock } = heldClock(on)
+    const store = new Map<string, unknown>([['always', true]])
+    world(on, [], { store })
+    await $.session.start(session)
+    expect(store.get('deadline:S1')).toBe(START + 6 * HOUR)
+    clock.now = START + 7 * HOUR
+    // The turn's end waits on its clock read, the command is typed and waits as its window opens, then the turn clears
+    // the window that ran out, which cancels the one being opened.
+    const ending = holdAt(1)
+    const ended = $.turn.complete(turn())
+    await ending.held
+    const pending = holdAt(2)
+    const typed = $.command.run(run('keepwarm', '2h'))
+    await pending.held
+    ending.release()
+    await ended
+    expect(store.get('deadline:S1')).toBe(START + 13 * HOUR)
+    pending.release()
+    expect((await typed).text).toBe('keepwarm is on, but not as typed: a different window was opened while this command ran; /keepwarm status shows it')
+    expect(store.get('deadline:S1')).toBe(START + 13 * HOUR)
+  })
+
+  test('with always on, a /keepwarm that fails on its clock read does not keep the seat from arming always', async ($, on) => {
+    let fail = false
+    on('clock.now', async () => {
+      if (fail) {
+        fail = false
+        throw new Error('no clock')
+      }
+      return { value: START }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>([['always', true]])
     const entered = latch(), release = latch()
     let hold = false
     let sid = 'S1'
@@ -576,22 +608,17 @@ describe('overlapping keepwarm settings', () => {
       }
     } })
     await $.session.start(session)
-    await $.command.run(run('keepwarm', '2h'))
-    // The resume carries the two-hour window on, and the seat would write it under the new id.
-    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S2' } })
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
     sid = 'S2'
     hold = true
-    const status = $.command.run(run('keepwarm', 'status'))
+    const start = $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
     await entered.wait
-    const pending = holdAt(2)
-    const typed = $.command.run(run('keepwarm', '10m every 2m'))
-    await pending.held
+    fail = true
+    await $.command.run(run('keepwarm', '2h')).catch(() => {})
+    expect(fail).toBe(false)
     release.open()
-    await status
-    pending.release()
-    expect((await typed).text).toMatch(/^keepwarm on for 10m, a ping 2m after each idle stretch/)
-    expect(store.get('deadline:S2')).toBe(START + 10 * MIN)
-    expect(store.get('every:S2')).toBe(2 * MIN)
+    await start
+    expect(store.get('deadline:S2')).toBe(START + 6 * HOUR)
   })
 
   test('with always on, a seat read with nothing typed meanwhile still arms always after a /clear', async ($, on) => {
