@@ -39,7 +39,7 @@ type PromptCacheFixture = { isWarm?: boolean; expiresAt?: unknown; ttl?: string;
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; keysGate?: () => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); sidGate?: () => Promise<void>; model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; keysGate?: () => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
@@ -82,7 +82,10 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('session.attach', async ($, e) => { calls.attach++; roster.set(e.clientId, e.surface); await opts.rosterGate?.('attach', e.clientId); return { clientId: e.clientId } })
   on('session.detach', async ($, e) => { calls.detach++; roster.delete(e.clientId); await opts.rosterGate?.('detach', e.clientId); return { clientId: e.clientId } })
-  on('session.id', () => ({ value: typeof opts.sid === 'function' ? opts.sid() : opts.sid ?? 'S1' }))
+  const sessionId = () => ({ value: typeof opts.sid === 'function' ? opts.sid() : opts.sid ?? 'S1' })
+  // A gated read answers with the id as it is when the gate lets it go.
+  const sidGate = opts.sidGate
+  on('session.id', sidGate ? async () => { await sidGate(); return sessionId() } : sessionId)
   on('session.version', () => ({ value: opts.version ?? { version: '1.2.3', builtAt: 'test-build' } }))
   on('session.model', async () => { await opts.modelGate?.(); return { value: (typeof opts.model === 'function' ? opts.model() : opts.model) ?? 'claude-fable-5-1' } })
   on('session.usage', async () => {
@@ -523,6 +526,264 @@ describe('overlapping keepwarm settings', () => {
     release.open()
     expect((await always).text).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good; pings may stop sooner at the idle spending limit')
     expect(store.get('every:S1')).toBe(2 * MIN)
+  })
+
+  // A /keepwarm typed while a renewal waits is newer than the renewal: after a /clear or a resume with always on,
+  // whoever reads the seat first (a command, or the session's own start) holds its usage read while the window is typed.
+  for (const [what, end, begin] of [
+    ['/keepwarm 2h after a /clear', 'clear', ($: Engine) => $.command.run(run('keepwarm', '2h'))],
+    ['/keepwarm status after a /clear', 'clear', ($: Engine) => $.command.run(run('keepwarm', 'status'))],
+    ['the session start after a /clear', 'clear', ($: Engine) => $.classic.SessionStart({ source: 'clear', session_id: 'S2' })],
+    ['the session start after a resume', 'resume', ($: Engine) => $.classic.SessionStart({ source: 'resume', session_id: 'S2' })],
+  ] as const) {
+    test(`with always on, a window typed while ${what} reads the seat is not replaced by always's`, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>([['always', true]])
+      const entered = latch(), release = latch()
+      let hold = false
+      let sid = 'S1'
+      world(on, [], { store, sid: () => sid, usageGate: async () => {
+        if (hold) {
+          hold = false
+          entered.open()
+          await release.wait
+        }
+      } })
+      await $.session.start(session)
+      await $.session.end({ reason: end, sessionId: 'S1', resume: { id: end === 'clear' ? 'S1' : 'S2' } })
+      sid = 'S2'
+      hold = true
+      const first = begin($)
+      await entered.wait
+      expect((await $.command.run(run('keepwarm', '10m every 2m'))).text).toMatch(/^keepwarm on for 10m, a ping 2m after each idle stretch/)
+      release.open()
+      const reply = await first
+      if (what.startsWith('/keepwarm 2h')) expect((reply as { text: string }).text).toBe(SUPERSEDED)
+      expect(store.get('deadline:S2')).toBe(START + 10 * MIN)
+      expect(store.get('every:S2')).toBe(2 * MIN)
+      expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 10m left/)
+    })
+  }
+
+  // The same for the other two ways to type a window: on its own, and until a time.
+  for (const [what, always, typed, left] of [
+    ['a /keepwarm on its own under a longer always', 24 * HOUR, () => '', 6 * HOUR],
+    ['a /keepwarm until a time', true, (at: number) => {
+      const d = new Date(at)
+      const two = (n: number) => String(n).padStart(2, '0')
+      return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`
+    }, 0],
+  ] as const) {
+    test(`with always on, ${what} typed while the session start reads the seat after a /clear is not replaced by always's`, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>([['always', always]])
+      const entered = latch(), release = latch()
+      let hold = false
+      let sid = 'S1'
+      world(on, [], { store, sid: () => sid, usageGate: async () => {
+        if (hold) {
+          hold = false
+          entered.open()
+          await release.wait
+        }
+      } })
+      await $.session.start(session)
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      sid = 'S2'
+      hold = true
+      const start = $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
+      await entered.wait
+      // The time typed is the first whole minute at least ten minutes away.
+      const minute = Math.ceil((START + 10 * MIN) / MIN) * MIN
+      expect((await $.command.run(run('keepwarm', typed(minute)))).text).toMatch(/^keepwarm on /)
+      release.open()
+      await start
+      expect(store.get('deadline:S2')).toBe(left ? START + left : minute)
+    })
+  }
+
+  for (const end of ['clear', 'resume'] as const) {
+    test(`a window typed before the next id is known is written under it when a seat read from before comes back, after a ${end}`, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = new Map<string, unknown>()
+      const entered = latch(), answer = latch()
+      let hold = false
+      let sid = 'S1'
+      world(on, [], { store, sid: () => sid, sidGate: async () => {
+        if (hold) {
+          hold = false
+          entered.open()
+          await answer.wait
+        }
+      } })
+      await $.session.start(session)
+      await $.session.end({ reason: end, sessionId: 'S1', resume: { id: end === 'clear' ? 'S1' : 'S2' } })
+      // The session start asks for the id first and is answered last, with the new one. The command asks after it and
+      // is still answered with the old one, so its window waits in memory.
+      hold = true
+      const start = $.classic.SessionStart({ source: end, session_id: 'S2' })
+      await entered.wait
+      expect((await $.command.run(run('keepwarm', '10m every 2m'))).text).toMatch(/^keepwarm on for 10m/)
+      expect([...store.keys()]).toEqual([])
+      sid = 'S2'
+      answer.open()
+      await start
+      expect(store.get('deadline:S2')).toBe(START + 10 * MIN)
+      expect(store.get('every:S2')).toBe(2 * MIN)
+    })
+  }
+
+  test('with always on, a /keepwarm that fails on its clock read does not keep the seat from arming always', async ($, on) => {
+    let fail = false
+    on('clock.now', async () => {
+      if (fail) {
+        fail = false
+        throw new Error('no clock')
+      }
+      return { value: START }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>([['always', true]])
+    const entered = latch(), release = latch()
+    let hold = false
+    let sid = 'S1'
+    world(on, [], { store, sid: () => sid, usageGate: async () => {
+      if (hold) {
+        hold = false
+        entered.open()
+        await release.wait
+      }
+    } })
+    await $.session.start(session)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    hold = true
+    const start = $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
+    await entered.wait
+    fail = true
+    await $.command.run(run('keepwarm', '2h')).catch(() => {})
+    expect(fail).toBe(false)
+    release.open()
+    await start
+    expect(store.get('deadline:S2')).toBe(START + 6 * HOUR)
+  })
+
+  test('a /keepwarm always that reads the clock as the seat comes back still opens its window over the one typed before it', async ($, on) => {
+    const { holdAt } = heldClock(on)
+    const store = new Map<string, unknown>([['always', true]])
+    const entered = latch(), release = latch()
+    let hold = false
+    let sid = 'S1'
+    world(on, [], { store, sid: () => sid, usageGate: async () => {
+      if (hold) {
+        hold = false
+        entered.open()
+        await release.wait
+      }
+    } })
+    await $.session.start(session)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    hold = true
+    const start = $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
+    await entered.wait
+    expect((await $.command.run(run('keepwarm', '10m every 2m'))).text).toMatch(/^keepwarm on for 10m/)
+    // Read 2 of the always command is taken as its window opens.
+    const pending = holdAt(2)
+    const always = $.command.run(run('keepwarm', 'always 24h'))
+    await pending.held
+    release.open()
+    await start
+    expect(store.get('deadline:S2')).toBe(START + 10 * MIN)
+    pending.release()
+    expect((await always).text).toMatch(/^keepwarm always on: every session is armed for up to 24h00m/)
+    expect(store.get('deadline:S2')).toBe(START + 24 * HOUR)
+    expect(store.has('every:S2')).toBe(false)
+  })
+
+  test('with always on, a window whose store write fails while the seat is read gives way to the always window when the seat comes back', async ($, on) => {
+    const timers: number[] = []
+    on('clock.now', () => ({ value: START }))
+    on('clock.after', ($, e) => new Promise<{ value: void }>(() => { timers.push(e.ms) }))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>([['always', true]])
+    const entered = latch(), release = latch()
+    let hold = false
+    let fail = false
+    let sid = 'S1'
+    world(on, [], { store, sid: () => sid, usageGate: async () => {
+      if (hold) {
+        hold = false
+        entered.open()
+        await release.wait
+      }
+    }, storeGate: async (op, key) => {
+      if (fail && op === 'set' && key === 'deadline:S2') {
+        fail = false
+        throw new Error('store full')
+      }
+    } })
+    await $.session.start(session)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    hold = true
+    const start = $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
+    await entered.wait
+    fail = true
+    await $.command.run(run('keepwarm', '10m every 2m')).catch(() => {})
+    expect(fail).toBe(false)
+    expect(store.has('deadline:S2')).toBe(false)
+    const before = timers.length
+    release.open()
+    await start
+    // That window never finished opening, so the seat arms always as it would have without it.
+    expect(store.get('deadline:S2')).toBe(START + 6 * HOUR)
+    expect(store.has('every:S2')).toBe(false)
+    expect(timers.length).toBeGreaterThan(before)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 6h00m left/)
+  })
+
+  test('with always on, a window typed before the seat was read is still raised to the always window, as before', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['always', true]])
+    let sid = 'S1'
+    world(on, [], { store, sid: () => sid })
+    await $.session.start(session)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    // The host still answers the old id, so the window waits in memory with its timer set.
+    expect((await $.command.run(run('keepwarm', '10m every 2m'))).text).toMatch(/^keepwarm on for 10m/)
+    expect([...store.keys()]).toEqual(['always'])
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
+    expect(store.get('deadline:S2')).toBe(START + 6 * HOUR)
+    expect(store.has('every:S2')).toBe(false)
+  })
+
+  test('with always on, a seat read with nothing typed meanwhile still arms always after a /clear', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['always', true]])
+    const entered = latch(), release = latch()
+    let hold = false
+    let sid = 'S1'
+    world(on, [], { store, sid: () => sid, usageGate: async () => {
+      if (hold) {
+        hold = false
+        entered.open()
+        await release.wait
+      }
+    } })
+    await $.session.start(session)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    hold = true
+    const start = $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
+    await entered.wait
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+    release.open()
+    await start
+    expect(store.get('deadline:S2')).toBe(START + 6 * HOUR)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 6h00m left/)
   })
 
   test('an off overtaken by a new window says so, and that always is off', async ($, on) => {
