@@ -470,6 +470,21 @@ describe('overlapping keepwarm settings', () => {
     expect(store.get('deadline:S1')).toBe(START + 8 * HOUR)
   })
 
+  test('a turn that renews always over a shorter /keepwarm as it sets its timer leaves the command describing the renewed window', async ($, on) => {
+    const { holdAt } = heldClock(on)
+    const store = new Map<string, unknown>([['always', true]])
+    world(on, [], { store })
+    await $.session.start(session)
+    const hold = holdAt(3)
+    const first = $.command.run(run('keepwarm', '10m every 2m'))
+    await hold.held
+    await $.turn.complete(turn())
+    hold.release()
+    expect((await first).text).toMatch(/^keepwarm on for 6h00m, a ping 50m after each idle stretch/)
+    expect(store.get('deadline:S1')).toBe(START + 6 * HOUR)
+    expect(store.has('every:S1')).toBe(false)
+  })
+
   test('a window that runs out while its own timer is being set is not reported as on', async ($, on) => {
     const { holdAt, clock } = heldClock(on)
     const store = new Map<string, unknown>()
@@ -9661,6 +9676,30 @@ describe('keepwarm until a time', () => {
       expect(store.has('deadline:S1')).toBe(false)
     })
   }
+
+  test('a turn that renews always while a later time sets its timer leaves the time named in the reply', async ($, on) => {
+    // Read 4 is taken as the timer is set. 22:00 is past always's six hours, so the turn keeps that end.
+    let reads = 0
+    let release = () => {}
+    let reading = () => {}
+    const holding = new Promise<void>(done => { reading = done })
+    on('clock.now', async () => {
+      if (++reads === 4) await new Promise<void>(done => { release = done; reading() })
+      return { value: NOW }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>([['always', true]])
+    world(on, [], { store })
+    await $.session.start(session)
+    reads = 0
+    const first = $.command.run(run('keepwarm', '22:00'))
+    await holding
+    await $.turn.complete(turn())
+    release()
+    expect((await first).text).toMatch(/^keepwarm on until 22:00 \(8h12m\)/)
+    expect(store.get('deadline:S1')).toBe(at(22, 22))
+  })
 
   test('an off while a time sets its timer leaves it off, and the time says it was overtaken', async ($, on) => {
     // Reads 1 to 3 check the time; read 4 is taken as the timer is set, after the window is stored.
