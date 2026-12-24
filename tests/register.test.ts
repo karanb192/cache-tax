@@ -280,6 +280,8 @@ function latch() {
   return { wait, open }
 }
 
+const SUPERSEDED = 'keepwarm was superseded by a newer command or conversation'
+
 describe('overlapping keepwarm settings', () => {
   test('a turn finishing while off is being saved cannot re-enable always', async ($, on) => {
     mock.clock(on, { now: START })
@@ -326,13 +328,143 @@ describe('overlapping keepwarm settings', () => {
         : $.command.run(run('keepwarm', scenario === 'off then arm' ? '2h every 3m' : 'off'))
       await competing.wait
       release.open()
-      await Promise.all([first, second])
+      const [overtaken, newer] = await Promise.all([first, second])
+      // The command that was overtaken says so, and no longer that it is on or off.
+      expect(overtaken.text).toBe(SUPERSEDED)
       if (scenario === 'off then arm') {
         expect(store.get('deadline:S1')).toBe(START + 2 * HOUR)
         expect(store.get('every:S1')).toBe(3 * MIN)
+        expect((newer as { text: string }).text).toMatch(/^keepwarm on for 2h00m, a ping 3m after each idle stretch/)
       } else expect([...store.keys()]).toEqual([])
+      if (scenario === 'always then off') expect((newer as { text: string }).text).toBe('keepwarm is off, and always is off for every session from its next turn')
     })
   }
+
+  // A clock whose nth read from now can be held open, to stop a command partway through.
+  const heldClock = (on: On) => {
+    let countdown = 0
+    let current: { reached: () => void; gate: Promise<void> } | null = null
+    on('clock.now', async () => {
+      if (current && --countdown === 0) {
+        const held = current
+        current = null
+        held.reached()
+        await held.gate
+      }
+      return { value: START }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    return (n: number) => {
+      const reached = latch(), gate = latch()
+      countdown = n
+      current = { reached: reached.open, gate: gate.wait }
+      return { held: reached.wait, release: gate.open }
+    }
+  }
+
+  for (const args of ['2h', '']) {
+    // Read 2 is taken as the window opens, read 3 as its timer is set.
+    for (const read of [2, 3]) {
+      test(`an off during clock read ${read} of /keepwarm ${args || 'on its own'} leaves it off, and the first command says it was overtaken`, async ($, on) => {
+        const holdAt = heldClock(on)
+        const store = new Map<string, unknown>()
+        world(on, [], { store })
+        await $.session.start(session)
+        const hold = holdAt(read)
+        const first = $.command.run(run('keepwarm', args))
+        await hold.held
+        expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off')
+        hold.release()
+        expect((await first).text).toBe(SUPERSEDED)
+        expect([...store.keys()]).toEqual([])
+        expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+      })
+    }
+  }
+
+  for (const olderFirst of [true, false]) {
+    test(`a window opened after an off survives the command the off overtook, whichever finishes ${olderFirst ? 'first' : 'last'}`, async ($, on) => {
+      const holdAt = heldClock(on)
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      const older = holdAt(3)
+      const first = $.command.run(run('keepwarm', '2h'))
+      await older.held
+      expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off')
+      const newer = holdAt(2)
+      const second = $.command.run(run('keepwarm', '1h'))
+      await newer.held
+      if (olderFirst) {
+        older.release()
+        await first
+        newer.release()
+      } else {
+        newer.release()
+        await second
+        older.release()
+      }
+      expect((await first).text).toBe(SUPERSEDED)
+      expect((await second).text).toMatch(/^keepwarm on for 1h00m/)
+      expect(store.get('deadline:S1')).toBe(START + HOUR)
+      expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 1h00m left/)
+    })
+  }
+
+  test('an off overtaken by a new window says so, and that always is off', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['always', true]])
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (hold && op === 'delete' && key === 'always') {
+        hold = false
+        entered.open()
+        await release.wait
+      }
+    } })
+    await $.session.start(session)
+    hold = true
+    const off = $.command.run(run('keepwarm', 'off'))
+    await entered.wait
+    expect((await $.command.run(run('keepwarm', '2h'))).text).toMatch(/^keepwarm on for 2h00m/)
+    release.open()
+    expect((await off).text).toBe(`${SUPERSEDED}; always is off for every session from its next turn`)
+    expect(store.get('deadline:S1')).toBe(START + 2 * HOUR)
+    expect(store.has('always')).toBe(false)
+  })
+
+  test('a cold write whose window an off cancels as it opens does not say keepwarm was armed', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const entered = latch(), release = latch(), stopping = latch()
+    let hold = false
+    const w = world(on, [], { store, storeGate: async (op, key) => {
+      if (hold && op === 'set' && key === 'deadline:S1') {
+        hold = false
+        entered.open()
+        await release.wait
+      }
+      // The off's own delete of the deadline queues behind the held write; this one does not.
+      if (op === 'delete' && key === 'always') stopping.open()
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(2 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    await $.prompt.submit(prompt('hi'))
+    hold = true
+    const paid = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await entered.wait
+    const off = $.command.run(run('keepwarm', 'off'))
+    await stopping.wait
+    release.open()
+    await paid
+    expect((await off).text).toBe('keepwarm is off')
+    expect(w.logs.at(-1)).toBe('cold write of 200k tokens paid ($4.00).')
+    expect(store.has('deadline:S1')).toBe(false)
+  })
 })
 
 for (const [read, label] of [[999499, '999k'], [999500, '1.0M'], [1000000, '1.0M']] as const) {
@@ -9431,6 +9563,32 @@ describe('keepwarm until a time', () => {
       expect(store.has('deadline:S1')).toBe(false)
     })
   }
+
+  test('an off while a time sets its timer leaves it off, and the time says it was overtaken', async ($, on) => {
+    // Reads 1 to 3 check the time; read 4 is taken as the timer is set, after the window is stored.
+    let reads = 0
+    let release = () => {}
+    let reading = () => {}
+    const holding = new Promise<void>(done => { reading = done })
+    on('clock.now', async () => {
+      if (++reads === 4) await new Promise<void>(done => { release = done; reading() })
+      return { value: NOW }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    reads = 0
+    const first = $.command.run(run('keepwarm', '19:00'))
+    await holding
+    expect(store.get('deadline:S1')).toBe(at(22, 19))
+    expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off')
+    release()
+    expect((await first).text).toBe('keepwarm was superseded by a newer command or conversation')
+    expect(store.has('deadline:S1')).toBe(false)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+  })
 
   test('a /clear and a resume of the same session while a time reads the clock leave it unarmed', async ($, on) => {
     let hold = false
