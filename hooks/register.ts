@@ -1304,8 +1304,7 @@ async function pruneEnded($: EngineInterface, s: State, now: number): Promise<st
 }
 
 async function stop($: EngineInterface, s: State, why: string | null, forgetAlways = false) {
-  // A window that only ran out says nothing about the next one: one being opened at the same moment still opens.
-  if (why !== null || forgetAlways) s.windowGen++
+  s.windowGen++
   // Set before any await, so a window being opened at the same moment sees the off and does not write itself back.
   if (forgetAlways) {
     s.always = false
@@ -1991,12 +1990,13 @@ export const register: Register = (on, options) => {
     let now = await $.clock.now()
     if (command !== null && command !== s.commandGen) return { text: superseded }
     // Each reply below is written after the command's last wait, with nothing awaited in between, and says what holds
-    // then. A command typed since, or the conversation's end, makes it superseded. A window that is not open with
-    // nothing typed since ran out or was stopped as it was armed. A window that is open but is not the one typed was
-    // opened by something else while the command ran: the reply says so and leaves the figures to status.
+    // then. A command typed since, or the conversation's end, makes it superseded. With nothing typed since and no
+    // window open, one ran out or was stopped while the command ran: its own as it was armed, or the one before it,
+    // whose clearing also cancels a window being opened. A window that is open but is not the one typed was opened by
+    // something else while the command ran: the reply says so and leaves the figures to status.
     const armed = (opened: boolean, rolling: boolean) => {
       if (command !== s.commandGen) return { text: superseded }
-      if (!s.deadline) return { text: s.stopped ? `keepwarm stopped: ${s.stopped}` : 'the window ran out before it could be armed; keepwarm is off' }
+      if (!s.deadline) return { text: s.stopped ? `keepwarm stopped: ${s.stopped}` : 'keepwarm is off: a window ran out while this command ran, so none is open; type it again to open one' }
       if (!opened) return { text: 'keepwarm is on, but not as typed: a different window was opened while this command ran; /keepwarm status shows it' }
       const rolls = rolling && s.always && (window < s.alwaysMs || every !== PING_AFTER_MS)
       return { text: armedText(s, now, window, until) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') }

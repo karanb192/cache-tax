@@ -281,6 +281,7 @@ function latch() {
 }
 
 const SUPERSEDED = 'keepwarm was superseded by a newer command or conversation'
+const RAN_OUT = 'keepwarm is off: a window ran out while this command ran, so none is open; type it again to open one'
 
 describe('overlapping keepwarm settings', () => {
   test('a turn finishing while off is being saved cannot re-enable always', async ($, on) => {
@@ -419,7 +420,7 @@ describe('overlapping keepwarm settings', () => {
     })
   }
 
-  test('a window that runs out while a new /keepwarm reads the clock does not take the new one with it', async ($, on) => {
+  test('a /keepwarm cancelled by the old window running out says no window is open', async ($, on) => {
     let now = START
     let hold: { reached: () => void; gate: Promise<void> } | null = null
     let reads = 0
@@ -445,13 +446,12 @@ describe('overlapping keepwarm settings', () => {
     hold = { reached: reached.open, gate: gate.wait }
     const first = $.command.run(run('keepwarm', '2h'))
     await reached.wait
-    // The turn's end finds the one-minute window over and clears it.
+    // The turn's end finds the one-minute window over and clears it, which also cancels the window being opened.
     await $.turn.complete(turn())
-    expect(store.has('deadline:S1')).toBe(false)
     gate.open()
-    expect((await first).text).toMatch(/^keepwarm on for 2h00m/)
-    expect(store.get('deadline:S1')).toBe(START + 2 * MIN + 2 * HOUR)
-    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 2h00m left/)
+    expect((await first).text).toBe(RAN_OUT)
+    expect(store.has('deadline:S1')).toBe(false)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
   })
 
   test('a turn that renews always while /keepwarm 8h sets its timer leaves the command saying what is open', async ($, on) => {
@@ -496,7 +496,7 @@ describe('overlapping keepwarm settings', () => {
     // The machine slept through the minute: the read that was out comes back after the window's end.
     clock.now = START + 2 * MIN
     hold.release()
-    expect((await first).text).toBe('the window ran out before it could be armed; keepwarm is off')
+    expect((await first).text).toBe(RAN_OUT)
     expect([...store.keys()]).toEqual([])
     expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
   })
