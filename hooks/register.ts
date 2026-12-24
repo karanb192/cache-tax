@@ -130,6 +130,8 @@ export type State = {
   alwaysGen: number
   commandGen: number
   windowGen: number
+  /** Counts the times the window's timer was decided: set by arm, or cancelled by a stop. An arm that finds it moved during its clock read was overtaken by one of those. */
+  armSeq: number
   storeWrites: Map<string, Promise<void>>
   lastRequestAt: number
   /**
@@ -1319,6 +1321,7 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
   s.skipSaid = false
   outdate(s)
   disarm(s)
+  s.armSeq++
   const deletes = s.sid ? [persist($, s, deadlineKey(s)), persist($, s, everyKey(s)), forgetWarmPing($, s, s.sid)] : []
   if (forgetAlways) deletes.push(persist($, s, KEY_ALWAYS))
   await Promise.all(deletes)
@@ -1405,16 +1408,18 @@ async function arm($: EngineInterface, s: State) {
   disarm(s)
   s.retries = 0
   if (!s.deadline) return
-  const windowGen = s.windowGen
+  const armSeq = s.armSeq
   const now = await $.clock.now()
-  // A window opened or turned off while the clock was read is armed, or not, by whoever did that: this call, from
-  // before it, leaves that timer alone. Above all it does not stop a window that is already off: that stop would count
-  // as newer than a window being opened meanwhile, and that one would never open.
-  if (s.windowGen !== windowGen) return
+  // A timer set, or a window turned off, while the clock was read was decided from what was true later than this
+  // call began: it is left alone. Above all a window already off is not stopped again, since that stop would count
+  // as newer than a window being opened meanwhile, and that one would never open. A window that is only about to
+  // be replaced has no newer timer yet, so this call still sets one.
+  if (s.armSeq !== armSeq) return
   // A timer set while the clock was read, such as a retry, is replaced here, never left running beside this one;
   // from this line to the assignment below nothing awaits.
   disarm(s)
   s.retries = 0
+  s.armSeq++
   if (now >= s.deadline) return stop($, s, null)
   // A cold window still needs expiry cleanup, but must not send a model request.
   if (s.lastRequestAt && !awaitingPrefix(s) && !isCold(s, now)) {
@@ -1636,19 +1641,20 @@ function armedText(s: State, now: number, windowMs: number, until?: number): str
 
 // A /keepwarm off after `offs` was read wins: the window it cancelled is not written back. A caller that awaited
 // before deciding to open a window passes the count it read first. An always renewal also passes the always
-// generation it read, so a /keepwarm always meanwhile wins the same way. Answers whether the window it asked for is
-// open as the call returns: an off, another window, the conversation's end or the window running out during any of its
-// waits makes that false, a renewal that keeps its end does not, and what the caller says next must follow it.
-async function startWindow($: EngineInterface, s: State, windowMs: number, every: number, offs = s.offs, gen = s.alwaysGen, expectedSid = s.sid): Promise<boolean> {
-  if (s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return false
+// generation it read, so a /keepwarm always meanwhile wins the same way. Answers with the end of the window it opened,
+// or 0 when it opened none or that window is no longer the one open as the call returns: an off, another window, the
+// conversation's end or the window running out during any of its waits. A renewal that keeps its end leaves it open.
+// What the caller says next must follow the answer, compared again with `s.deadline` after any wait of its own.
+async function startWindow($: EngineInterface, s: State, windowMs: number, every: number, offs = s.offs, gen = s.alwaysGen, expectedSid = s.sid): Promise<number> {
+  if (s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return 0
   const windowGen = ++s.windowGen
   const now = await $.clock.now()
-  if (s.windowGen !== windowGen || s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return false
+  if (s.windowGen !== windowGen || s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return 0
   return openWindow($, s, now + windowMs, every, windowGen)
 }
 
 /** Opens a window that ends at that moment, and answers as startWindow does. Nothing awaits before the state is written, so a check made just before the call still holds. */
-async function openWindow($: EngineInterface, s: State, deadline: number, every: number, windowGen = ++s.windowGen): Promise<boolean> {
+async function openWindow($: EngineInterface, s: State, deadline: number, every: number, windowGen = ++s.windowGen): Promise<number> {
   s.every = every
   s.deadline = deadline
   s.stopped = null
@@ -1660,7 +1666,7 @@ async function openWindow($: EngineInterface, s: State, deadline: number, every:
     ])
   }
   if (s.windowGen === windowGen) await arm($, s)
-  return s.deadline === deadline
+  return s.deadline === deadline ? deadline : 0
 }
 
 function card(s: State, now: number): string {
@@ -1716,7 +1722,7 @@ function card(s: State, now: number): string {
 
 export function freshState(): State {
   return {
-    commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
+    commandGen: 0, windowGen: 0, armSeq: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
     display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, coldResume: null, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
@@ -1994,9 +2000,12 @@ export const register: Register = (on, options) => {
     // Each reply below is written after the command's last wait and says what holds then. A command typed since, or
     // the conversation's end, makes it superseded. A window that is not open with nothing typed since ran out or was
     // stopped as it was armed. A window that is open is described as it is, also when a turn renewed it meanwhile.
-    const armed = (opened: boolean, rolling: boolean) => {
+    // The clock is read once more for it, and that read is the last wait: nothing awaits between it and the reply.
+    const armed = async (mine: number, rolling: boolean) => {
+      now = await $.clock.now()
       if (command !== s.commandGen) return { text: superseded }
-      if (!s.deadline) return { text: s.stopped ? `keepwarm stopped: ${s.stopped}` : 'the window ran out before it could be armed; keepwarm is off' }
+      if (s.deadline <= now) return { text: s.stopped ? `keepwarm stopped: ${s.stopped}` : 'the window ran out before it could be armed; keepwarm is off' }
+      const opened = s.deadline === mine
       const left = opened ? window : s.deadline - now
       const rolls = rolling && s.always && (left < s.alwaysMs || s.every !== PING_AFTER_MS)
       return { text: armedText(s, now, left, opened ? until : undefined) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') }
@@ -2019,6 +2028,7 @@ export const register: Register = (on, options) => {
         persist($, s, KEY_ALWAYS, windowMs === DEFAULT_WINDOW_MS ? true : windowMs),
         startWindow($, s, windowMs, PING_AFTER_MS),
       ])
+      now = await $.clock.now()
       if (!s.always || s.alwaysGen !== alwaysGen) return { text: superseded }
       // A window typed since is that command's, with its own period: the reply then names the setting alone.
       const cold = command !== s.commandGen ? ''
@@ -2444,7 +2454,7 @@ export const register: Register = (on, options) => {
         const wanted = latestTurn && autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs && s.commandGen === commands
         // An overtaken turn read a later turn's report, so the lifetime known when it ended must hold a ping too.
         const extend = wanted && pingsHold(s) && (!overtaken || s.every < endTtl)
-        const armed = extend && await startWindow($, s, AUTO_WARM_MS, s.every, offs, s.alwaysGen, sid)
+        const armed = extend && (await startWindow($, s, AUTO_WARM_MS, s.every, offs, s.alwaysGen, sid)) !== 0
         if (s.sid !== sid) return r
         const cause = causeText(causes)
         $.ui.log(`cold write of ${fmtTok(write)} tokens paid (${fmtUsd(usd)}).` + (cause ? ` ${cause}.` : '') +

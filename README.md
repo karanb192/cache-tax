@@ -351,7 +351,7 @@ claude plugin validate .claude-plugin/plugin.json
 claude plugin test .
 ```
 
-The [787 tests](tests/register.test.ts) use a mock clock and engine. They cover:
+The [790 tests](tests/register.test.ts) use a mock clock and engine. They cover:
 
 - **Prices option:** a row replaces a listed model's price in the card and the guard and adds an unlisted model with no missing-row notice, a model it does not name keeps its built-in row, a row stands at every prompt length, a five-minute rewrite takes 0.625 of it, the card marks a price that is yours without printing it and names your models from a list-price one, a paid cold write stays marked after a model switch, a rate that is no exact binary number still meets a floor or a ceiling set at the price on screen, a floor typed to the estimate's last digit is met with nothing rounded first, the idle budget is met at the figure on screen (five pings of $0.09 against $0.45), a rewrite whose turn ends after a later turn on another model is priced at its own model's row, a model with no row of either kind says so, a resumed session is quoted at your row, and a value that does not parse, a negative, zero, missing, extra or quoted number, a row that is no array, a value that is no object, a model named under two spellings, a line break, a tab or any other character outside plain ASCII inside a model name and one bad row beside a good one each leave every built-in price standing with one line saying why.
 
