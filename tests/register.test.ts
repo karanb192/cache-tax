@@ -744,6 +744,22 @@ describe('overlapping keepwarm settings', () => {
     expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 6h00m left/)
   })
 
+  test('with always on, a window typed before the seat was read is still raised to the always window, as before', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['always', true]])
+    let sid = 'S1'
+    world(on, [], { store, sid: () => sid })
+    await $.session.start(session)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    // The host still answers the old id, so the window waits in memory with its timer set.
+    expect((await $.command.run(run('keepwarm', '10m every 2m'))).text).toMatch(/^keepwarm on for 10m/)
+    expect([...store.keys()]).toEqual(['always'])
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
+    expect(store.get('deadline:S2')).toBe(START + 6 * HOUR)
+    expect(store.has('every:S2')).toBe(false)
+  })
+
   test('with always on, a seat read with nothing typed meanwhile still arms always after a /clear', async ($, on) => {
     mock.clock(on, { now: START })
     const store = new Map<string, unknown>([['always', true]])
