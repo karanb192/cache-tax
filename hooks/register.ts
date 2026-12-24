@@ -1304,7 +1304,8 @@ async function pruneEnded($: EngineInterface, s: State, now: number): Promise<st
 }
 
 async function stop($: EngineInterface, s: State, why: string | null, forgetAlways = false) {
-  s.windowGen++
+  // A window that only ran out says nothing about the next one: one being opened at the same moment still opens.
+  if (why !== null || forgetAlways) s.windowGen++
   // Set before any await, so a window being opened at the same moment sees the off and does not write itself back.
   if (forgetAlways) {
     s.always = false

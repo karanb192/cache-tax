@@ -412,6 +412,41 @@ describe('overlapping keepwarm settings', () => {
     })
   }
 
+  test('a window that runs out while a new /keepwarm reads the clock does not take the new one with it', async ($, on) => {
+    let now = START
+    let hold: { reached: () => void; gate: Promise<void> } | null = null
+    let reads = 0
+    on('clock.now', async () => {
+      const value = now
+      // Read 2 of the command is taken as its window opens.
+      if (hold && ++reads === 2) {
+        const held = hold
+        hold = null
+        held.reached()
+        await held.gate
+      }
+      return { value }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '1m'))
+    now = START + 2 * MIN
+    const reached = latch(), gate = latch()
+    hold = { reached: reached.open, gate: gate.wait }
+    const first = $.command.run(run('keepwarm', '2h'))
+    await reached.wait
+    // The turn's end finds the one-minute window over and clears it.
+    await $.turn.complete(turn())
+    expect(store.has('deadline:S1')).toBe(false)
+    gate.open()
+    expect((await first).text).toMatch(/^keepwarm on for 2h00m/)
+    expect(store.get('deadline:S1')).toBe(START + 2 * MIN + 2 * HOUR)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 2h00m left/)
+  })
+
   test('an off overtaken by a new window says so, and that always is off', async ($, on) => {
     mock.clock(on, { now: START })
     const store = new Map<string, unknown>([['always', true]])
