@@ -1405,6 +1405,9 @@ async function arm($: EngineInterface, s: State) {
   s.retries = 0
   if (!s.deadline) return
   const now = await $.clock.now()
+  // A window turned off while the clock was read has nothing left to arm, and its stop is done: it is not stopped
+  // a second time, which would clear what the first stop said and count as newer than a window being opened meanwhile.
+  if (!s.deadline) return
   // A timer set while the clock was read, such as a retry, is replaced here, never left running beside this one;
   // from this line to the assignment below nothing awaits.
   disarm(s)
@@ -1630,27 +1633,32 @@ function armedText(s: State, now: number, windowMs: number, until?: number): str
 
 // A /keepwarm off after `offs` was read wins: the window it cancelled is not written back. A caller that awaited
 // before deciding to open a window passes the count it read first. An always renewal also passes the always
-// generation it read, so a /keepwarm always meanwhile wins the same way.
-async function startWindow($: EngineInterface, s: State, windowMs: number, every: number, offs = s.offs, gen = s.alwaysGen, expectedSid = s.sid) {
-  if (s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return
+// generation it read, so a /keepwarm always meanwhile wins the same way. Answers whether the window it asked for is
+// open as the call returns: an off, another window, the conversation's end or the window running out during any of its
+// waits makes that false, a renewal that keeps its end does not. What the caller says next must follow the answer, and
+// is said before any further wait.
+async function startWindow($: EngineInterface, s: State, windowMs: number, every: number, offs = s.offs, gen = s.alwaysGen, expectedSid = s.sid): Promise<boolean> {
+  if (s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return false
   const windowGen = ++s.windowGen
   const now = await $.clock.now()
-  if (s.windowGen !== windowGen || s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return
-  await openWindow($, s, now + windowMs, every, windowGen)
+  if (s.windowGen !== windowGen || s.sid !== expectedSid || s.offs !== offs || s.alwaysGen !== gen) return false
+  return openWindow($, s, now + windowMs, every, windowGen)
 }
 
-/** Opens a window that ends at that moment. Nothing awaits before the state is written, so a check made just before the call still holds. */
-async function openWindow($: EngineInterface, s: State, deadline: number, every: number, windowGen = ++s.windowGen) {
+/** Opens a window that ends at that moment, and answers as startWindow does. Nothing awaits before the state is written, so a check made just before the call still holds. */
+async function openWindow($: EngineInterface, s: State, deadline: number, every: number, windowGen = ++s.windowGen): Promise<boolean> {
   s.every = every
   s.deadline = deadline
   s.stopped = null
   // Unseated, between a conversation's end and the host reporting the next, the window has no id to be written under; the seat writes it.
-  if (!s.sid) return arm($, s)
-  await Promise.all([
-    persist($, s, everyKey(s), every === PING_AFTER_MS ? undefined : every),
-    persist($, s, deadlineKey(s), deadline),
-  ])
+  if (s.sid) {
+    await Promise.all([
+      persist($, s, everyKey(s), every === PING_AFTER_MS ? undefined : every),
+      persist($, s, deadlineKey(s), deadline),
+    ])
+  }
   if (s.windowGen === windowGen) await arm($, s)
+  return s.deadline === deadline
 }
 
 function card(s: State, now: number): string {
@@ -1977,13 +1985,27 @@ export const register: Register = (on, options) => {
       return ++s.commandGen
     }
     // A time can still be refused below, and a refused one must not have overtaken anything: it is accepted there.
-    const command = mode === 'status' || time ? null : accept()
+    let command = mode === 'status' || time ? null : accept()
     await reseat($, s)
     let now = await $.clock.now()
     if (command !== null && command !== s.commandGen) return { text: superseded }
+    // Each reply below is written after the command's last wait, with nothing awaited in between, and says what holds
+    // then. A command typed since, or the conversation's end, makes it superseded. With nothing typed since and no
+    // window open, one ran out or was stopped while the command ran: its own as it was armed, or the one before it,
+    // whose clearing also cancels a window being opened. A window that is open but is not the one typed was opened by
+    // something else while the command ran: the reply says so and leaves the figures to status.
+    const armed = (opened: boolean, rolling: boolean) => {
+      if (command !== s.commandGen) return { text: superseded }
+      if (!s.deadline) return { text: s.stopped ? `keepwarm stopped: ${s.stopped}` : 'keepwarm is off: a window ran out while this command ran, so none is open' }
+      if (!opened) return { text: 'keepwarm is on, but not as typed: a different window was opened while this command ran; /keepwarm status shows it' }
+      const rolls = rolling && s.always && (window < s.alwaysMs || every !== PING_AFTER_MS)
+      return { text: armedText(s, now, window, until) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') }
+    }
     if (words[0] === 'off') {
       const wasAlways = s.always
       await stop($, s, null, true)
+      // A command typed since opened a window or turned always on again: only what this one did to always still holds.
+      if (s.deadline || s.always) return { text: superseded + (wasAlways && !s.always ? '; always is off for every session from its next turn' : '') }
       return { text: wasAlways ? 'keepwarm is off, and always is off for every session from its next turn' : 'keepwarm is off' }
     }
     if (words[0] === 'always') {
@@ -1991,22 +2013,23 @@ export const register: Register = (on, options) => {
       s.always = true
       s.alwaysMs = windowMs
       // Before any await: a turn finishing meanwhile may have read the old setting, and must renew with this one instead.
-      s.alwaysGen++
+      const alwaysGen = ++s.alwaysGen
       // The default window is still stored as true, which every version reads.
       await Promise.all([
         persist($, s, KEY_ALWAYS, windowMs === DEFAULT_WINDOW_MS ? true : windowMs),
         startWindow($, s, windowMs, PING_AFTER_MS),
       ])
-      const cold = !pingsHold(s, PING_AFTER_MS) ? `. No ping goes out here: ${shortLifeText(s, PING_AFTER_MS)}`
+      if (!s.always || s.alwaysGen !== alwaysGen) return { text: superseded }
+      // A window typed since is that command's, with its own period: the reply then names the setting alone.
+      const cold = command !== s.commandGen ? ''
+        : !pingsHold(s, PING_AFTER_MS) ? `. No ping goes out here: ${shortLifeText(s, PING_AFTER_MS)}`
         : isCold(s, now) ? `. The cache is cold now, so the first ping comes ${fmtDuration(s.every)} after the next turn` : ''
       return { text: `keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '') }
     }
-    if (!words.length) {
-      await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS)
-      return { text: armedText(s, now, DEFAULT_WINDOW_MS) }
-    }
+    if (!words.length) return armed(await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS), false)
     if (words[0] !== 'status') {
-      if (until === undefined) await startWindow($, s, window, every)
+      let opened: boolean
+      if (until === undefined) opened = await startWindow($, s, window, every)
       else {
         // The clock may have moved on since the time was first checked, as when a laptop wakes: it is checked once more,
         // and stored as itself, never as a length added to a later reading. Nothing awaits between this read and the
@@ -2015,12 +2038,11 @@ export const register: Register = (on, options) => {
         if (accepted > order || s.sessionUsage !== conversation) return { text: superseded }
         const refusal = clockTimeRefusal(until, now)
         if (refusal) return { text: refusal }
-        accept()
+        command = accept()
         window = until - now
-        await openWindow($, s, until, every)
+        opened = await openWindow($, s, until, every)
       }
-      const rolls = s.always && (window < s.alwaysMs || every !== PING_AFTER_MS)
-      return { text: armedText(s, now, window, until) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') }
+      return armed(opened, true)
     }
     return { text: statusText(s, now) ?? 'keepwarm is off' }
   })
@@ -2426,12 +2448,12 @@ export const register: Register = (on, options) => {
         const wanted = latestTurn && autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs && s.commandGen === commands
         // An overtaken turn read a later turn's report, so the lifetime known when it ended must hold a ping too.
         const extend = wanted && pingsHold(s) && (!overtaken || s.every < endTtl)
-        if (extend) await startWindow($, s, AUTO_WARM_MS, s.every, offs, s.alwaysGen, sid)
+        const armed = extend && await startWindow($, s, AUTO_WARM_MS, s.every, offs, s.alwaysGen, sid)
         if (s.sid !== sid) return r
         const cause = causeText(causes)
         $.ui.log(`cold write of ${fmtTok(write)} tokens paid (${fmtUsd(usd)}).` + (cause ? ` ${cause}.` : '') +
           (wanted && !pingsHold(s) ? ` Keepwarm was not armed: ${shortLifeText(s)}.` : '') +
-          (extend ? pingFloor > 0 ? ` Keepwarm armed for up to ${fmtDuration(AUTO_WARM_MS)}` + (coldUsd(s) == null ? '' : '; pings may stop sooner at the idle spending limit') + '. /keepwarm off to stop.' : ` Keeping the cache warm for ${fmtDuration(AUTO_WARM_MS)} so it is not paid again today; /keepwarm off to stop.` : ''))
+          (armed ? pingFloor > 0 ? ` Keepwarm armed for up to ${fmtDuration(AUTO_WARM_MS)}` + (coldUsd(s) == null ? '' : '; pings may stop sooner at the idle spending limit') + '. /keepwarm off to stop.' : ` Keeping the cache warm for ${fmtDuration(AUTO_WARM_MS)} so it is not paid again today; /keepwarm off to stop.` : ''))
       } else if (sentCold && write === 0) $.ui.log(noRewriteText(s, now))
     }
     await arm($, s)
