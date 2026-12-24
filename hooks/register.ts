@@ -1396,12 +1396,15 @@ async function reseat($: EngineInterface, s: State) {
   // seated under the old id, and a window opened meanwhile waits in memory for the id it belongs to.
   if (id === s.endingSid) return
   const now = await seat($, s, id)
-  // A window a /keepwarm opened while the seat was read is newer than what the seat would arm: it keeps its end and
-  // its period. It is opened again as it is, since it may have been opened before this id was known, with nowhere
-  // to be written, or have failed before its timer was set. That is no new decision about the window, so it takes
-  // the count as it stands: a renewal already reading the clock still goes ahead.
-  if (s.typedGen !== typed) {
-    if (s.deadline) await openWindow($, s, s.deadline, s.every, s.windowGen)
+  // A window a /keepwarm opened while the seat was read is newer than what the seat would arm, and keeps its end and
+  // its period. All the seat does for it is write it under this id, which it may have been opened too early to have.
+  // Nothing here reads the clock, sets a timer or counts as a decision about the window, so nothing newer is disturbed.
+  // A window with no timer did not finish opening, and is left to what follows, as before.
+  if (s.typedGen !== typed && s.sid === id && s.deadline && s.pending) {
+    await Promise.all([
+      persist($, s, everyKey(s), s.every === PING_AFTER_MS ? undefined : s.every),
+      persist($, s, deadlineKey(s), s.deadline),
+    ])
     return
   }
   // Always is a floor here too: a longer window carried through a resume keeps its own end. A /clear left none.

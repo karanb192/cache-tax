@@ -702,7 +702,7 @@ describe('overlapping keepwarm settings', () => {
     expect(store.has('every:S2')).toBe(false)
   })
 
-  test('a window whose store write fails while the seat is read is written and given its timer when the seat comes back', async ($, on) => {
+  test('with always on, a window whose store write fails while the seat is read gives way to the always window when the seat comes back', async ($, on) => {
     const timers: number[] = []
     on('clock.now', () => ({ value: START }))
     on('clock.after', ($, e) => new Promise<{ value: void }>(() => { timers.push(e.ms) }))
@@ -737,10 +737,11 @@ describe('overlapping keepwarm settings', () => {
     const before = timers.length
     release.open()
     await start
-    expect(store.get('deadline:S2')).toBe(START + 10 * MIN)
-    expect(store.get('every:S2')).toBe(2 * MIN)
+    // That window never finished opening, so the seat arms always as it would have without it.
+    expect(store.get('deadline:S2')).toBe(START + 6 * HOUR)
+    expect(store.has('every:S2')).toBe(false)
     expect(timers.length).toBeGreaterThan(before)
-    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 10m left/)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 6h00m left/)
   })
 
   test('with always on, a seat read with nothing typed meanwhile still arms always after a /clear', async ($, on) => {
