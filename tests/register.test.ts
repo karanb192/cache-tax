@@ -3,7 +3,7 @@ import type { Engine, Plugin, TestBody } from 'claude-code/testing'
 import type { CommandRunInput, ConfigSetInput, ModelForkResult, On, PromptSubmitInput, RenderPropsOf, SessionRateLimit, SessionStartInput, TurnCompleteInput, TurnUsage } from 'claude-code'
 
 import { statusIcons } from '../hooks/status-icons'
-import { autoWarmFrom, fmtDuration, freshState, parseDuration, pingFloorFrom, pricesFrom, readSurfaces, resetForClear, seedFromResume } from '../hooks/register'
+import { autoWarmFrom, clockTimeAt, fmtClockTime, fmtDuration, freshState, parseClockTime, parseDuration, pingFloorFrom, pricesFrom, readSurfaces, resetForClear, seedFromResume } from '../hooks/register'
 
 tier('user')
 
@@ -2492,7 +2492,7 @@ describe('keepwarm input', () => {
       const reply = await $.command.run(run('keepwarm', args))
       expect(reply.text).toBe(args.startsWith('off ') ? 'off takes no other words; keepwarm is unchanged'
         : args.startsWith('status ') ? 'status takes no other words; keepwarm is unchanged'
-        : 'keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, or status; keepwarm is unchanged')
+        : 'keepwarm takes a window from 1m to 168h, such as 6h, 90m or 2h30m, a time such as 19:00 or 2026-12-23 08:30, or always, off, or status; keepwarm is unchanged')
       expect([...store]).toEqual(before)
       expect(writes).toEqual([])
       expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/24h00m left · ping in 50m/)
@@ -2570,7 +2570,7 @@ describe('keepwarm input', () => {
       world(on, [])
       await $.session.start(session)
       const r = await $.command.run(run('keepwarm', args))
-      expect(r.text).toBe('keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, or status; keepwarm is unchanged')
+      expect(r.text).toBe('keepwarm takes a window from 1m to 168h, such as 6h, 90m or 2h30m, a time such as 19:00 or 2026-12-23 08:30, or always, off, or status; keepwarm is unchanged')
     })
   }
 
@@ -9292,6 +9292,363 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
     expect(w.entered).toEqual(['hi'])
     expect(asked.length).toBe(3)
+  })
+})
+
+describe('keepwarm until a time', () => {
+  // Local time, as a person types it, so these hold in any time zone.
+  const at = (day: number, hour: number, minute = 0) => new Date(2026, 11, day, hour, minute).getTime()
+  const NOW = at(22, 13, 48)
+
+  test('parses a time, and a date with a time, and nothing else', () => {
+    expect(parseClockTime('19:00')).toEqual({ day: null, hour: 19, minute: 0 })
+    expect(parseClockTime('7:05')).toEqual({ day: null, hour: 7, minute: 5 })
+    expect(parseClockTime('2026-12-23 08:30')).toEqual({ day: [2026, 12, 23], hour: 8, minute: 30 })
+    expect(parseClockTime('2026-12-23T08:30')).toEqual({ day: [2026, 12, 23], hour: 8, minute: 30 })
+    for (const text of ['24:00', '19:60', '19', '19:0', '2026-02-30 10:00', '2026-13-01 10:00', '2026-12-23', '23-12-2026 08:30', '6h']) expect(parseClockTime(text)).toBe(null)
+  })
+
+  test('a bare time is its next occurrence, over a month end too', () => {
+    const time = parseClockTime('09:00')!
+    expect(clockTimeAt(time, at(22, 8, 59))).toBe(at(22, 9))
+    expect(clockTimeAt(time, at(22, 9))).toBe(at(23, 9))
+    expect(clockTimeAt(time, at(31, 10))).toBe(new Date(2027, 0, 1, 9).getTime())
+    expect(fmtClockTime(at(22, 19), NOW)).toBe('19:00')
+    expect(fmtClockTime(at(23, 9), NOW)).toBe('2026-12-23 09:00')
+  })
+
+  for (const [args, deadline, reply] of [
+    ['19:00', at(22, 19), /^keepwarm on until 19:00 \(5h12m\), a ping 50m after/],
+    ['09:15', at(23, 9, 15), /^keepwarm on until 2026-12-23 09:15 \(19h27m\), a ping 50m after/],
+    ['2026-12-24 08:30', at(24, 8, 30), /^keepwarm on until 2026-12-24 08:30 \(42h42m\), a ping 50m after/],
+    ['2026-12-22T19:00 every 10m', at(22, 19), /^keepwarm on until 19:00 \(5h12m\), a ping 10m after/],
+  ] as const) {
+    test(`/keepwarm ${args} arms at once until that moment`, async ($, on) => {
+      mock.clock(on, { now: NOW })
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      expect((await $.command.run(run('keepwarm', args))).text).toMatch(reply)
+      expect(store.get('deadline:S1')).toBe(deadline)
+      expect(store.get('every:S1')).toBe(args.endsWith('every 10m') ? 10 * MIN : undefined)
+    })
+  }
+
+  for (const [args, reply] of [
+    ['2026-12-22 13:00', '13:00 has already passed; keepwarm is unchanged'],
+    ['2026-12-21 13:00', '2026-12-21 13:00 has already passed; keepwarm is unchanged'],
+    ['2027-01-20 08:00', '2027-01-20 08:00 is 28d 18h away, and keepwarm takes at most 168h; keepwarm is unchanged'],
+    ['19:00 off', 'keepwarm takes a window from 1m to 168h, such as 6h, 90m or 2h30m, a time such as 19:00 or 2026-12-23 08:30, or always, off, or status; keepwarm is unchanged'],
+    ['always 19:00', 'always takes one window from 1h to 168h, such as always 24h'],
+  ] as const) {
+    test(`/keepwarm ${args} is refused and leaves the window alone`, async ($, on) => {
+      mock.clock(on, { now: NOW })
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      await $.command.run(run('keepwarm', '2h30m'))
+      expect((await $.command.run(run('keepwarm', args))).text).toBe(reply)
+      expect(store.get('deadline:S1')).toBe(NOW + 150 * MIN)
+    })
+  }
+
+  test('a time less than a minute away is refused, not taken as tomorrow', async ($, on) => {
+    mock.clock(on, { now: at(22, 19) - 20 * 1000 })
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    expect((await $.command.run(run('keepwarm', '19:00'))).text).toBe('19:00 is less than a minute away; keepwarm is unchanged')
+    expect(store.has('deadline:S1')).toBe(false)
+  })
+
+  // The clock read that checks a time is held open while another command runs.
+  for (const [later, held, deadline] of [
+    ['off', 'keepwarm was superseded by a newer command or conversation', undefined],
+    ['20:00', 'keepwarm was superseded by a newer command or conversation', at(22, 20)],
+    ['2026-12-21 10:00', /^keepwarm on until 19:00/, at(22, 19)],
+  ] as const) {
+    test(`/keepwarm ${later} typed while 19:00 reads the clock`, async ($, on) => {
+      let hold = false
+      let release = () => {}
+      let reading = () => {}
+      const holding = new Promise<void>(done => { reading = done })
+      on('clock.now', async () => {
+        if (hold) {
+          hold = false
+          await new Promise<void>(done => { release = done; reading() })
+        }
+        return { value: NOW }
+      })
+      on('clock.after', () => new Promise<{ value: void }>(() => {}))
+      on('clock.every', () => new Promise<{ value: void }>(() => {}))
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      hold = true
+      const first = $.command.run(run('keepwarm', '19:00'))
+      await holding
+      await $.command.run(run('keepwarm', later))
+      release()
+      const text = (await first).text
+      if (typeof held === 'string') expect(text).toBe(held)
+      else expect(text).toMatch(held)
+      expect(store.get('deadline:S1')).toBe(deadline)
+    })
+  }
+
+  for (const [what, seat] of [
+    ['a /keepwarm status', ($: Engine) => $.command.run(run('keepwarm', 'status'))],
+    ['the session start', ($: Engine) => $.classic.SessionStart({ source: 'clear', session_id: 'S2' })],
+  ] as const) {
+    test(`a time typed while a /clear is under way is armed when ${what} names the session during its clock read`, async ($, on) => {
+      let hold = false
+      let release = () => {}
+      let reading = () => {}
+      const holding = new Promise<void>(done => { reading = done })
+      on('clock.now', async () => {
+        if (hold) {
+          hold = false
+          await new Promise<void>(done => { release = done; reading() })
+        }
+        return { value: NOW }
+      })
+      on('clock.after', () => new Promise<{ value: void }>(() => {}))
+      on('clock.every', () => new Promise<{ value: void }>(() => {}))
+      const store = new Map<string, unknown>()
+      let sid = 'S1'
+      world(on, [], { store, sid: () => sid })
+      await $.session.start(session)
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      sid = 'S2'
+      hold = true
+      const first = $.command.run(run('keepwarm', '19:00'))
+      await holding
+      await seat($)
+      release()
+      expect((await first).text).toMatch(/^keepwarm on until 19:00 \(5h12m\)/)
+      expect(store.get('deadline:S2')).toBe(at(22, 19))
+      expect(store.has('deadline:S1')).toBe(false)
+    })
+  }
+
+  test('a /clear and a resume of the same session while a time reads the clock leave it unarmed', async ($, on) => {
+    let hold = false
+    let release = () => {}
+    let reading = () => {}
+    const holding = new Promise<void>(done => { reading = done })
+    on('clock.now', async () => {
+      if (hold) {
+        hold = false
+        await new Promise<void>(done => { release = done; reading() })
+      }
+      return { value: NOW }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>()
+    let sid = 'S1'
+    world(on, [], { store, sid: () => sid })
+    await $.session.start(session)
+    hold = true
+    const first = $.command.run(run('keepwarm', '19:00'))
+    await holding
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
+    await $.session.end({ reason: 'resume', sessionId: 'S2', resume: { id: 'S2' } })
+    sid = 'S1'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S1' })
+    release()
+    expect((await first).text).toBe('keepwarm was superseded by a newer command or conversation')
+    expect(store.has('deadline:S1')).toBe(false)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+  })
+
+  // The clock moves on between two of the command's own reads, as when a laptop wakes.
+  for (const read of [1, 2]) {
+    const jumping = (on: On, from: number, to: number) => {
+      let now = from
+      let reads: number | null = null
+      on('clock.now', () => {
+        const value = now
+        if (reads !== null && ++reads === read) now = to
+        return { value }
+      })
+      on('clock.after', () => new Promise<{ value: void }>(() => {}))
+      on('clock.every', () => new Promise<{ value: void }>(() => {}))
+      return () => { reads = 0 }
+    }
+
+    test(`a clock that jumps a minute after read ${read} of the command still stores the time typed`, async ($, on) => {
+      const start = jumping(on, NOW, NOW + MIN)
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      start()
+      expect((await $.command.run(run('keepwarm', '19:00'))).text).toMatch(/^keepwarm on until 19:00 \(5h11m\)/)
+      expect(store.get('deadline:S1')).toBe(at(22, 19))
+    })
+
+    for (const [what, to, reply] of [
+      ['past the time', at(22, 19) + 5000, '19:00 has already passed; keepwarm is unchanged'],
+      ['to under a minute before it', at(22, 19) - 5000, '19:00 is less than a minute away; keepwarm is unchanged'],
+    ] as const) {
+      test(`a clock that jumps ${what} after read ${read} of the command leaves the open window alone`, async ($, on) => {
+        const start = jumping(on, at(22, 18), to)
+        const store = new Map<string, unknown>()
+        world(on, [], { store })
+        await $.session.start(session)
+        await $.command.run(run('keepwarm', '2h30m every 10m'))
+        start()
+        expect((await $.command.run(run('keepwarm', '19:00'))).text).toBe(reply)
+        expect(store.get('deadline:S1')).toBe(at(22, 20, 30))
+        expect(store.get('every:S1')).toBe(10 * MIN)
+        expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/1h(29|30)m left/)
+      })
+    }
+  }
+
+  // A time refused at its last check has overtaken nothing. The clock crosses the one-minute line after the first read
+  // of the command, while something older is held open.
+  const crossing = (on: On) => {
+    const state = { now: at(22, 18, 59) - 100, reads: null as number | null, hold: false, release: () => {} }
+    let reading = () => {}
+    const holding = new Promise<void>(done => { reading = done })
+    const wait = async () => {
+      if (!state.hold) return
+      state.hold = false
+      await new Promise<void>(done => { state.release = done; reading() })
+    }
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const read = () => {
+      const value = state.now
+      if (state.reads !== null && ++state.reads === 1) state.now += 200
+      return { value }
+    }
+    return { state, holding, wait, read }
+  }
+  const TOO_CLOSE = '19:00 is less than a minute away; keepwarm is unchanged'
+
+  test('an off waiting on the clock is not superseded by a time refused at its last check', async ($, on) => {
+    const { state, holding, wait, read } = crossing(on)
+    on('clock.now', async () => { await wait(); return read() })
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', 'always'))
+    expect(store.has('deadline:S1')).toBe(true)
+    state.hold = true
+    const off = $.command.run(run('keepwarm', 'off'))
+    await holding
+    state.reads = 0
+    expect((await $.command.run(run('keepwarm', '19:00'))).text).toBe(TOO_CLOSE)
+    expect(state.reads).toBeGreaterThan(1)
+    state.release()
+    expect((await off).text).toBe('keepwarm is off, and always is off for every session from its next turn')
+    expect(store.has('always')).toBe(false)
+    expect(store.has('deadline:S1')).toBe(false)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+  })
+
+  test('a paid cold write waiting on its usage read still opens its window after a time refused at its last check', async ($, on) => {
+    const { state, holding, wait, read } = crossing(on)
+    on('clock.now', read)
+    const store = new Map<string, unknown>()
+    const w = world(on, [], { store, usageGate: wait })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    state.hold = true
+    const paid = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await holding
+    state.reads = 0
+    expect((await $.command.run(run('keepwarm', '19:00'))).text).toBe(TOO_CLOSE)
+    expect(state.reads).toBeGreaterThan(1)
+    expect(store.has('deadline:S1')).toBe(false)
+    state.release()
+    await paid
+    expect(w.logs.at(-1)).toMatch(/^cold write of 200k tokens paid .* Keepwarm armed for up to 3h00m/)
+    expect(store.get('deadline:S1')).toBe(state.now + 3 * HOUR)
+  })
+
+  test('an older time accepted while a newer one reads the clock does not supersede it', async ($, on) => {
+    // The older time waits at its first read and the newer one at its second, so the older is accepted in between.
+    const gates: Array<() => void> = []
+    let held: number[] = []
+    let reads = 0
+    let waiting = () => {}
+    on('clock.now', async () => {
+      if (held.includes(++reads)) await new Promise<void>(done => { gates.push(done); waiting() })
+      return { value: NOW }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    reads = 0
+    held = [1, 3]
+    const atGate = () => new Promise<void>(done => { waiting = done })
+    let gate = atGate()
+    const older = $.command.run(run('keepwarm', '19:00'))
+    await gate
+    gate = atGate()
+    const newer = $.command.run(run('keepwarm', '20:00'))
+    await gate
+    gates[0]!()
+    expect((await older).text).toMatch(/^keepwarm on until 19:00/)
+    expect(store.get('deadline:S1')).toBe(at(22, 19))
+    gates[1]!()
+    expect((await newer).text).toMatch(/^keepwarm on until 20:00/)
+    expect(store.get('deadline:S1')).toBe(at(22, 20))
+  })
+
+  // The times this machine's time zone skips and repeats in 2027. A zone without daylight saving has neither, and these
+  // then check nothing. `claude plugin test` keeps the machine's own zone whatever TZ says, so to run them under another
+  // zone, change the machine's. Steps of 15 minutes, since not every zone changes its clocks on a whole hour of UTC.
+  const STEP = 15 * MIN
+  const shifts = Array.from({ length: 365 * 24 * 4 }, (_, i) => new Date(2027, 0, 1).getTime() + i * STEP)
+    .map(t => ({ t, by: new Date(t - STEP).getTimezoneOffset() - new Date(t).getTimezoneOffset() }))
+  const forward = shifts.find(shift => shift.by > 0)
+  const back = shifts.find(shift => shift.by < 0)
+  // Halfway through what is skipped: 02:30 in New York and Amsterdam, 02:15 on Lord Howe Island. Counted back from what
+  // the clocks show right after the change, in UTC fields, since the time itself does not exist here.
+  const skippedOn = ({ t, by }: { t: number; by: number }) => {
+    const d = new Date(t)
+    const wall = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes()) - by / 2 * MIN)
+    return { day: [wall.getUTCFullYear(), wall.getUTCMonth() + 1, wall.getUTCDate()] as [number, number, number], hour: wall.getUTCHours(), minute: wall.getUTCMinutes() }
+  }
+
+  test('a time the clocks skip is no time at all, and once past it the bare time is tomorrow\'s', () => {
+    if (forward === undefined) return
+    const time = skippedOn(forward)
+    expect(clockTimeAt(time, forward.t - 5 * HOUR)).toBe(null)
+    expect(clockTimeAt({ ...time, day: null }, forward.t - HOUR)).toBe(null)
+    expect(clockTimeAt({ ...time, day: null }, forward.t + 10 * MIN)).toBe(new Date(time.day[0], time.day[1] - 1, time.day[2] + 1, time.hour, time.minute).getTime())
+  })
+
+  test('/keepwarm refuses a time the clocks skip and leaves the window alone', async ($, on) => {
+    if (forward === undefined) return
+    const { hour, minute } = skippedOn(forward)
+    const typed = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
+    mock.clock(on, { now: forward.t - HOUR })
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '2h30m'))
+    expect((await $.command.run(run('keepwarm', typed))).text).toBe(`the clocks skip ${typed} when they go forward; keepwarm is unchanged`)
+    expect(store.get('deadline:S1')).toBe(forward.t + 90 * MIN)
+  })
+
+  test('a time the clocks repeat is taken at its next pass, whether they go back an hour or 30 minutes', () => {
+    if (back === undefined) return
+    // Halfway through what is repeated: 01:30 in New York, 01:45 on Lord Howe Island.
+    const half = -back.by / 2 * MIN
+    const middle = new Date(back.t + half)
+    const time = { day: null, hour: middle.getHours(), minute: middle.getMinutes() }
+    expect(clockTimeAt(time, back.t - HOUR)).toBe(back.t - half)
+    expect(clockTimeAt(time, back.t)).toBe(back.t + half)
   })
 })
 
