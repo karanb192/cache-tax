@@ -669,6 +669,39 @@ describe('overlapping keepwarm settings', () => {
     expect(store.get('deadline:S2')).toBe(START + 6 * HOUR)
   })
 
+  test('a /keepwarm always that reads the clock as the seat comes back still opens its window over the one typed before it', async ($, on) => {
+    const { holdAt } = heldClock(on)
+    const store = new Map<string, unknown>([['always', true]])
+    const entered = latch(), release = latch()
+    let hold = false
+    let sid = 'S1'
+    world(on, [], { store, sid: () => sid, usageGate: async () => {
+      if (hold) {
+        hold = false
+        entered.open()
+        await release.wait
+      }
+    } })
+    await $.session.start(session)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    hold = true
+    const start = $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
+    await entered.wait
+    expect((await $.command.run(run('keepwarm', '10m every 2m'))).text).toMatch(/^keepwarm on for 10m/)
+    // Read 2 of the always command is taken as its window opens.
+    const pending = holdAt(2)
+    const always = $.command.run(run('keepwarm', 'always 24h'))
+    await pending.held
+    release.open()
+    await start
+    expect(store.get('deadline:S2')).toBe(START + 10 * MIN)
+    pending.release()
+    expect((await always).text).toMatch(/^keepwarm always on: every session is armed for up to 24h00m/)
+    expect(store.get('deadline:S2')).toBe(START + 24 * HOUR)
+    expect(store.has('every:S2')).toBe(false)
+  })
+
   test('a window whose store write fails while the seat is read is written and given its timer when the seat comes back', async ($, on) => {
     const timers: number[] = []
     on('clock.now', () => ({ value: START }))
