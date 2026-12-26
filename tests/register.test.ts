@@ -2417,6 +2417,9 @@ describe('prices', () => {
     ['claude-opus-5-5[1m]', '1.60', '0.04', 40],
     ['us.anthropic.claude-opus-5-5', '1.60', '0.04', 40],
     ['global.anthropic.claude-sonnet-4-6-v1:0', '1.20', '0.06', 20],
+    ['us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0', '1.20', '0.06', 20],
+    ['jp.anthropic.claude-opus-5-5', '1.60', '0.04', 40],
+    ['au.anthropic.claude-haiku-4-5-20251001-v1:0', '0.40', '0.02', 20],
     ['Claude Fable 5.2', '3.20', '0.04', 80],
   ] as const) {
     test(`${model} at 200k tokens is priced from its own row`, async ($, on) => {
