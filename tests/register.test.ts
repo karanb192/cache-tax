@@ -2408,15 +2408,24 @@ describe('prices', () => {
     ['claude-opus-4-1', '6.00', '0.30', 20],
     ['claude-opus-4-5-20251101', '2.00', '0.10', 20],
     ['claude-opus-4-5@20251101', '2.00', '0.10', 20],
-    ['anthropic.claude-opus-4-5-20251101-v1:0', '2.00', '0.10', 20],
+    ['anthropic.claude-opus-4-5-20251101-v1:0', '2.20', '0.11', 20],
     ['claude-opus-4-8', '2.00', '0.10', 20],
     ['claude-3-5-haiku-20241022', '0.32', '0.02', 20],
     ['claude-sonnet-4-6', '1.20', '0.06', 20],
     ['claude-sonnet-4-5@20250929', '1.20', '0.06', 20],
     ['claude-haiku-4-5-20251001', '0.40', '0.02', 20],
     ['claude-opus-5-5[1m]', '1.60', '0.04', 40],
-    ['us.anthropic.claude-opus-5-5', '1.60', '0.04', 40],
+    // Bedrock: a global profile at list price, a regional one 10% over it from the 4.5 models on, GovCloud 20% over it.
     ['global.anthropic.claude-sonnet-4-6-v1:0', '1.20', '0.06', 20],
+    ['global.anthropic.claude-opus-5-5', '1.60', '0.04', 40],
+    ['us.anthropic.claude-opus-5-5', '1.76', '0.04', 40],
+    ['eu.anthropic.claude-sonnet-4-6-v1:0', '1.32', '0.07', 20],
+    ['apac.anthropic.claude-haiku-5-5', '0.22', '0.01', 20],
+    ['jp.anthropic.claude-opus-5-5', '1.76', '0.04', 40],
+    ['au.anthropic.claude-haiku-4-5-20251001-v1:0', '0.44', '0.02', 20],
+    ['us.anthropic.claude-opus-4-1-20250805-v1:0', '6.00', '0.30', 20],
+    ['us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0', '1.44', '0.07', 20],
+    ['us-gov.anthropic.claude-opus-5-6', '1.92', '0.05', 40],
     ['Claude Fable 5.2', '3.20', '0.04', 80],
   ] as const) {
     test(`${model} at 200k tokens is priced from its own row`, async ($, on) => {
@@ -2431,7 +2440,7 @@ describe('prices', () => {
   }
 
   for (const model of ['claude-fable-5-3', 'claude-opus-5-7', 'claude-opus-4-9', 'claude-sonnet-6', 'claude-sonnet-4-7', 'claude-haiku-6',
-    'claude-haiku-5-5-extra', 'claude-opus-5-5-extra', 'not-claude-opus-5-5', 'claude-3-haiku-20240307', 'anthropic.claude-opus-5-5-v1-extra']) {
+    'claude-haiku-5-5-extra', 'claude-opus-5-5-extra', 'not-claude-opus-5-5', 'claude-3-haiku-20240307', 'anthropic.claude-opus-5-5-v1-extra', 'proxy.anthropic.claude-opus-5-5', 'us-govx.anthropic.claude-opus-5-5']) {
     test(`${model}, a version the table does not list, borrows no other row`, async ($, on) => {
       mock.clock(on, { now: START })
       const w = world(on, [], { live: { tokens: 200000 } })
@@ -2440,10 +2449,59 @@ describe('prices', () => {
       await $.turn.complete(turn({ usage: usage({ model }) }))
       const card = await $.command.run(run('cache-tax', ''))
       expect(card.text).toMatch('Cold cost: n/a to re-write it (warm turn n/a)')
-      expect(card.text).not.toMatch('break-even')
+      expect(card.text).not.toMatch('Break-even')
       expect(w.logs).toEqual([`no price row for ${model} yet, so dollar figures show n/a. Token counts are unaffected. The Prices option in /config can add a row.`])
     })
   }
+
+  for (const [model, asks] of [['eu.anthropic.claude-sonnet-4-6', true], ['global.anthropic.claude-sonnet-4-6', false]] as const) {
+    test(`a dollar floor between the list price and the regional one ${asks ? 'asks' : 'sends'} on ${model}`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, [], { live: { tokens: 200000 }, model })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 1.25'))
+      await $.turn.complete(turn({ usage: usage({ model }) }))
+      await clock.advance(3 * HOUR)
+      const sent = await $.prompt.submit(prompt('hi'))
+      // 6 at 1.1 is the $6.6 on the price list, with no floating-point tail on screen.
+      if (asks) expect(sent.drop).toMatch(/re-writes up to 200,000 tokens at \$6\.6\/MTok = \$1\.32 /)
+      else expect(w.logs.at(-1)).toMatch(/= \$1\.20.* Sending anyway, since it is under your \$1\.25 floor/)
+      expect(w.entered).toEqual(asks ? [] : ['hi'])
+    })
+  }
+
+  for (const [model, line] of [
+    ['jp.anthropic.claude-opus-5-5', 'Prices: list price plus 10% (a Bedrock regional endpoint) for this model'],
+    ['anthropic.claude-opus-4-5-20251101-v1:0', 'Prices: list price plus 10% (a Bedrock regional endpoint) for this model'],
+    ['us-gov.anthropic.claude-opus-5-6', 'Prices: list price plus 20% (Bedrock in GovCloud) for this model'],
+    ['global.anthropic.claude-opus-5-5', null],
+    ['us.anthropic.claude-opus-4-1-20250805-v1:0', null],
+    ['claude-opus-5-5', null],
+  ] as const) {
+    test(`the card on ${model} ${line ? 'says its price is above list' : 'has no Prices line'}`, async ($, on) => {
+      mock.clock(on, { now: START })
+      world(on, [], { live: { tokens: 200000 } })
+      await $.session.start(session)
+      await $.turn.complete(turn({ usage: usage({ model }) }))
+      const card = await $.command.run(run('cache-tax', ''))
+      if (line) expect((card.text ?? '').split('\n')).toContain(line)
+      else expect(card.text).not.toMatch(/^Prices:/m)
+    })
+  }
+
+  test('a session resumed on a regional Bedrock id is quoted at the regional price, not at a list-price estimate', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start(session)
+    const resumed = { session_id: 'S1', source: 'resume' as const, seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true, estimated_cache_write_usd: 1.6 }
+    await $.classic.SessionStart({ ...resumed, model: 'us.anthropic.claude-opus-5-5' })
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $1.76 · /clear starts without them')
+    // At list price Claude Code's own estimate stands, whatever the mod's row would give ($1.60 here).
+    await $.classic.SessionStart({ ...resumed, model: 'global.anthropic.claude-opus-5-5', estimated_cache_write_usd: 1.5 })
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $1.50 · /clear starts without them')
+    await $.classic.SessionStart({ ...resumed, model: 'us.anthropic.claude-opus-4-1-20250805-v1:0', estimated_cache_write_usd: 5.5 })
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $5.50 · /clear starts without them')
+  })
 
   test('a cold write on a model with no price row is counted and never totalled as $0.00', async ($, on) => {
     const clock = mock.clock(on, { now: START })
@@ -6122,7 +6180,8 @@ describe('guard limits', () => {
       current = model
       await clock.advance(70 * MIN)
       expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-      expect(w.logs.at(-1)).toMatch(/= \$3\.21 /)
+      // The Mythos id is a regional Bedrock one, 10% over the $3.21 its list row gives.
+      expect(w.logs.at(-1)).toMatch(model.startsWith('us.') ? /= \$3\.53 / : /= \$3\.21 /)
       expect(w.logs.at(-1)).toMatch(note)
       expect(w.entered).toEqual(['hi'])
     })
@@ -8579,6 +8638,10 @@ describe('the Prices option', () => {
     expect(pricesFrom({ prices: '{"fable-5-3": [0.2, 16, 40]}' })).toEqual({ prices: { 'fable-5-3': [0.2, 16, 40] }, error: null })
     expect(pricesFrom({ prices: '{"claude-fable-5-3[1m]": [0.2, 16, 40], "us.anthropic.claude-opus-5-5-v1:0": [1, 2, 3]}' }))
       .toEqual({ prices: { 'fable-5-3': [0.2, 16, 40], 'opus-5-5': [1, 2, 3] }, error: null })
+    // A row under a Bedrock region prefix is the model's own row. Under any other prefix it is another id's, and sits beside it.
+    expect(pricesFrom({ prices: '{"jp.anthropic.claude-haiku-4-5-20251001-v1:0": [1, 2, 3]}' })).toEqual({ prices: { 'haiku-4-5': [1, 2, 3] }, error: null })
+    expect(pricesFrom({ prices: '{"proxy.anthropic.claude-opus-5-5": [1, 2, 3], "claude-opus-5-5": [4, 5, 6]}' }))
+      .toEqual({ prices: { 'proxy-anthropic-claude-opus-5-5': [1, 2, 3], 'opus-5-5': [4, 5, 6] }, error: null })
     // One spelling typed twice is JSON's to settle before this mod sees it: the last one stands, as the README says.
     expect(pricesFrom({ prices: '{"fable-5-3": [0.2, -16, 40], "fable-5-3": [0.2, 16, 40]}' })).toEqual({ prices: { 'fable-5-3': [0.2, 16, 40] }, error: null })
   })
@@ -8595,6 +8658,17 @@ describe('the Prices option', () => {
     expect(text).not.toMatch(/12\.5/)
     await clock.advance(61 * MIN)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Sending this re-writes up to 200,000 tokens at \$12\.5\/MTok = \$2\.50/)
+    expect(ignored(w.logs)).toEqual([])
+  })
+
+  test('a row for a regional Bedrock id is the rate as typed, with nothing added for the endpoint', own('{"jp.anthropic.claude-opus-5-5": [0.4, 10, 20]}'), async ($, on) => {
+    mock.clock(on, { now: START })
+    const w = world(on, [], big)
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'jp.anthropic.claude-opus-5-5' }) }))
+    const text = await card($)
+    expect(text).toMatch('Cold cost: $2.00 to re-write it (warm turn $0.08)')
+    expect(text).toMatch(/^Prices: yours for this model, from the Prices option, not list price$/m)
     expect(ignored(w.logs)).toEqual([])
   })
 
