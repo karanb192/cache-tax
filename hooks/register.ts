@@ -1646,16 +1646,106 @@ function noRewriteText(s: State, now: number): string {
   return `No cold rewrite was detected in the reported usage. ${outcome}`
 }
 
-function armedText(s: State, now: number, windowMs: number, until?: number): string {
+/**
+ * What an idle window comes to if nothing else is sent in it: the pings `due`, the ones the idle spending limit lets
+ * out (`sent`), how long the cache then lasts, and the price of a ping, a warm turn and a cold write. `start` is where
+ * it counts from: now, the next turn (`turn`), or the next turn because this break's budget is used up (`spent`).
+ */
+type PingPlan = { start: 'now' | 'turn' | 'spent'; windowMs: number; due: number; sent: number; warmFor: number; aloneFor: number; each: number; warm: number; cold: number }
+
+/**
+ * Runs the schedule and the idle spending limit over a window, from what the mod already holds and with nothing sent or
+ * read. Null when there is nothing to count: no ping can go out, Claude Code reports nothing cached, or the context size
+ * or the price is not known. A ping is priced as the limit prices the next one (nextPingUsd), or at the bare cache read
+ * before there is a receipt; a later one can cost more, so this is an estimate.
+ */
+function pingPlan(s: State, now: number, windowMs: number): PingPlan | null {
+  if (!pingsHold(s) || nothingCached(s) || s.ctx <= 0 || awaitingPrefix(s)) return null
+  const cold = coldUsd(s)
+  const warm = warmUsd(s)
+  if (cold == null || warm == null) return null
+  const each = nextPingUsd(s) ?? warm
+  const from = (start: PingPlan['start']): PingPlan => {
+    const first = start === 'now' ? Math.max(1000, s.lastRequestAt + s.every - now) : s.every
+    const due = windowMs > first ? Math.ceil((windowMs - first) / s.every) : 0
+    // A turn starts a new budget. One ping with no price leaves this break's spend unknown, and the limit then stops nothing.
+    const spent = start === 'now' ? s.idleSpentUsd : 0
+    let sent = 0
+    while (sent < due) {
+      // The limit judges by a receipt, so with none yet the first ping goes out whatever it costs.
+      const judged = pingFloor > 0 && spent != null && (sent > 0 || s.warmReceipts.length > 0)
+      if (judged && reaches(spent + (sent + 1) * each, cold / pingFloor)) break
+      sent++
+    }
+    const aloneFor = start === 'now' ? expiryOf(s) - now : ttlOf(s)
+    return { start, windowMs, due, sent, warmFor: sent ? first + (sent - 1) * s.every + ttlOf(s) : aloneFor, aloneFor, each, warm, cold }
+  }
+  const waits = !s.lastRequestAt || isCold(s, now) || lapsesFirst(s) || s.waitForTurn
+  let plan = from(waits ? 'turn' : 'now')
+  // A window armed after a skipped ping, or with no room for the next one, sends nothing before the next turn.
+  if (!waits && (s.skipping || !plan.sent)) plan = from('spent')
+  return plan.due ? plan : null
+}
+
+/** How many of the pings due the idle spending limit lets out. */
+function allowsText({ due, sent }: PingPlan): string {
+  return `the idle spending limit allows ${sent < due ? `${sent} of ${due} pings` : due === 1 ? 'the one ping' : `all ${due} pings`}`
+}
+
+/**
+ * What an arming reply says of the idle spending limit beside the window: how many pings it allows, or that they may
+ * stop sooner where that cannot be worked out. Where the limit leaves the cache cold before the window ends, or sends
+ * no ping at all, estimateText says so instead.
+ */
+function limitNote(s: State, plan: PingPlan | null, where = ''): string {
+  if (pingFloor <= 0 || !pingsHold(s)) return ''
+  if (!plan) return (s.ctx <= 0 || awaitingPrefix(s) || nothingCached(s)) && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : ''
+  if (plan.start === 'spent' || !plan.sent || plan.warmFor <= plan.windowMs) return ''
+  return `; ${where}${allowsText(plan)}${plan.sent < plan.due ? ', enough to keep the cache warm until the window ends' : ''}`
+}
+
+/**
+ * What coming back at the end of the window costs with keepwarm (its pings and the send after them) against without it,
+ * to follow an arming reply; empty with nothing to count. Without keepwarm that send is warm too while the cache would
+ * still be alive by itself, so the pings are then all extra. Where the limit ends the pings early, the return is cold
+ * and the pings are spent on top.
+ */
+function estimateText(plan: PingPlan | null, now: number): string {
+  if (!plan) return ''
+  const { start, windowMs, due, sent, warmFor, each, warm, cold } = plan
+  const pings = `${sent} ping${sent === 1 ? '' : 's'}`
+  const spent = sent * each
+  // One precision for the whole estimate, finer when it comes to under a cent, and each difference is taken between the
+  // amounts as shown, so the line adds up.
+  const digits = spent + warm < 0.01 ? 4 : 2
+  const show = (usd: number) => '$' + usd.toFixed(digits)
+  const against = (usd: number) => {
+    const saved = Number((Number(cold.toFixed(digits)) - Number(usd.toFixed(digits))).toFixed(digits))
+    return saved > 0 ? `saving ${show(saved)}` : saved < 0 ? `costing ${show(-saved)} more` : 'the same'
+  }
+  if (!sent) return `.\nEvery ping would be skipped: one, estimated at ${show(each)}, already reaches the idle spending limit`
+  const back = `estimated ${show(spent + warm)} (${pings} + warm turn) instead of ${show(cold)} (cold write), ${against(spent + warm)}`
+  const early = sent < due && warmFor <= windowMs
+  const text = windowMs < plan.aloneFor ? `costs about ${show(spent)} extra (${pings}): the cache would still be warm at the end of the window without keepwarm`
+    : !early ? back
+    // From the next turn on there is no clock time to name yet.
+    : `${allowsText(plan)}, so the cache is cold ${start === 'now' ? `after ${fmtDuration(warmFor)}, at ${fmtClockTime(now + warmFor, now)}` : `${fmtDuration(warmFor)} later`}. ` +
+      `Back just before that: ${back}. At the end of the window: ${show(spent + cold)} (${pings} + cold write), ${against(spent + cold)}`
+  if (start === 'now') return `.\n${text[0]!.toUpperCase()}${text.slice(1)}`
+  if (start === 'turn') return `.\nIf you send your next turn now: ${text}`
+  return `.\nThis break has reached the idle spending limit, so no ping goes out until your next turn, which starts a new budget. If you send it now: ` +
+    (early ? text : `${allowsText(plan)}, ${text}`)
+}
+
+function armedText(s: State, now: number, windowMs: number, plan: PingPlan | null, until?: number): string {
   const on = `keepwarm on ${until === undefined ? `for ${fmtDuration(windowMs)}` : `until ${fmtClockTime(until, now)} (${fmtDuration(windowMs)})`}`
   if (!pingsHold(s)) return `${on}, but no ping will go out: ${shortLifeText(s)}. A period under ${ttlLabel(s)} does, such as /keepwarm 30m every 4m`
   const every = s.every
   const delay = s.lastRequestAt && !awaitingPrefix(s) && !isCold(s, now) ? Math.max(1000, s.lastRequestAt + s.every - now) : every
   if (windowMs <= delay) return `${on}. At the current timing, the window ends before a ping is due; use a longer window or a shorter every period`
-  if (isCold(s, now)) return `${on}. The cache is cold now, so the first ping comes ${fmtDuration(every)} after the next turn` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
-  if (s.lastRequestAt && !awaitingPrefix(s) && lapsesFirst(s)) return `${on}. The cache lapses in ${fmtDuration(expiryOf(s) - now)}, before a ping is due, so the first ping comes ${fmtDuration(every)} after the next turn` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
-  return `${on}, a ping ${fmtDuration(every)} after each idle stretch keeps the cache read, not re-written` +
-    (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
+  if (isCold(s, now)) return `${on}. The cache is cold now, so the first ping comes ${fmtDuration(every)} after the next turn` + limitNote(s, plan)
+  if (s.lastRequestAt && !awaitingPrefix(s) && lapsesFirst(s)) return `${on}. The cache lapses in ${fmtDuration(expiryOf(s) - now)}, before a ping is due, so the first ping comes ${fmtDuration(every)} after the next turn` + limitNote(s, plan)
+  return `${on}, a ping ${fmtDuration(every)} after each idle stretch keeps the cache read, not re-written` + limitNote(s, plan)
 }
 
 // A /keepwarm off after `offs` was read wins: the window it cancelled is not written back. A caller that awaited
@@ -2029,7 +2119,8 @@ export const register: Register = (on, options) => {
       if (!s.deadline) return { text: s.stopped ? `keepwarm stopped: ${s.stopped}` : 'keepwarm is off: a window ran out while this command ran, so none is open' }
       if (!opened) return { text: 'keepwarm is on, but not as typed: a different window was opened while this command ran; /keepwarm status shows it' }
       const rolls = rolling && s.always && (window < s.alwaysMs || every !== PING_AFTER_MS)
-      return { text: armedText(s, now, window, until) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') }
+      const plan = pingPlan(s, now, window)
+      return { text: armedText(s, now, window, plan, until) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') + estimateText(plan, now) }
     }
     if (words[0] === 'off') {
       const wasAlways = s.always
@@ -2045,7 +2136,7 @@ export const register: Register = (on, options) => {
       // Before any await: a turn finishing meanwhile may have read the old setting, and must renew with this one instead.
       const alwaysGen = ++s.alwaysGen
       // The default window is still stored as true, which every version reads.
-      await Promise.all([
+      const [, opened] = await Promise.all([
         persist($, s, KEY_ALWAYS, windowMs === DEFAULT_WINDOW_MS ? true : windowMs),
         startWindow($, s, windowMs, PING_AFTER_MS),
       ])
@@ -2054,7 +2145,11 @@ export const register: Register = (on, options) => {
       const cold = command !== s.commandGen ? ''
         : !pingsHold(s, PING_AFTER_MS) ? `. No ping goes out here: ${shortLifeText(s, PING_AFTER_MS)}`
         : isCold(s, now) ? `. The cache is cold now, so the first ping comes ${fmtDuration(s.every)} after the next turn` : ''
-      return { text: `keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '') }
+      // The figures are for the window this command opened; with another one open they would describe neither.
+      const own = opened && command === s.commandGen
+      const plan = own ? pingPlan(s, now, windowMs) : null
+      const limit = own ? limitNote(s, plan, 'in this session ') : pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : ''
+      return { text: `keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}${limit}${estimateText(plan, now)}` }
     }
     if (!words.length) return armed(await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS), false)
     if (words[0] !== 'status') {
