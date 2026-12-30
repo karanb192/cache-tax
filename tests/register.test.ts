@@ -2434,7 +2434,7 @@ describe('prices', () => {
   }
 
   for (const model of ['claude-fable-5-3', 'claude-opus-5-7', 'claude-opus-4-9', 'claude-sonnet-6', 'claude-sonnet-4-7', 'claude-haiku-6',
-    'claude-haiku-5-5-extra', 'claude-opus-5-5-extra', 'not-claude-opus-5-5', 'claude-3-haiku-20240307', 'anthropic.claude-opus-5-5-v1-extra']) {
+    'claude-haiku-5-5-extra', 'claude-opus-5-5-extra', 'not-claude-opus-5-5', 'claude-3-haiku-20240307', 'anthropic.claude-opus-5-5-v1-extra', 'proxy.anthropic.claude-opus-5-5']) {
     test(`${model}, a version the table does not list, borrows no other row`, async ($, on) => {
       mock.clock(on, { now: START })
       const w = world(on, [], { live: { tokens: 200000 } })
@@ -2443,7 +2443,7 @@ describe('prices', () => {
       await $.turn.complete(turn({ usage: usage({ model }) }))
       const card = await $.command.run(run('cache-tax', ''))
       expect(card.text).toMatch('Cold cost: n/a to re-write it (warm turn n/a)')
-      expect(card.text).not.toMatch('break-even')
+      expect(card.text).not.toMatch('Break-even')
       expect(w.logs).toEqual([`no price row for ${model} yet, so dollar figures show n/a. Token counts are unaffected. The Prices option in /config can add a row.`])
     })
   }
@@ -8582,6 +8582,10 @@ describe('the Prices option', () => {
     expect(pricesFrom({ prices: '{"fable-5-3": [0.2, 16, 40]}' })).toEqual({ prices: { 'fable-5-3': [0.2, 16, 40] }, error: null })
     expect(pricesFrom({ prices: '{"claude-fable-5-3[1m]": [0.2, 16, 40], "us.anthropic.claude-opus-5-5-v1:0": [1, 2, 3]}' }))
       .toEqual({ prices: { 'fable-5-3': [0.2, 16, 40], 'opus-5-5': [1, 2, 3] }, error: null })
+    // A row under a Bedrock region prefix is the model's own row. Under any other prefix it is another id's, and sits beside it.
+    expect(pricesFrom({ prices: '{"jp.anthropic.claude-haiku-4-5-20251001-v1:0": [1, 2, 3]}' })).toEqual({ prices: { 'haiku-4-5': [1, 2, 3] }, error: null })
+    expect(pricesFrom({ prices: '{"proxy.anthropic.claude-opus-5-5": [1, 2, 3], "claude-opus-5-5": [4, 5, 6]}' }))
+      .toEqual({ prices: { 'proxy-anthropic-claude-opus-5-5': [1, 2, 3], 'opus-5-5': [4, 5, 6] }, error: null })
     // One spelling typed twice is JSON's to settle before this mod sees it: the last one stands, as the README says.
     expect(pricesFrom({ prices: '{"fable-5-3": [0.2, -16, 40], "fable-5-3": [0.2, 16, 40]}' })).toEqual({ prices: { 'fable-5-3': [0.2, 16, 40] }, error: null })
   })

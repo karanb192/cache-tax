@@ -266,8 +266,8 @@ function rewrittenTokens(previous: number, read: number, written: number): numbe
  */
 function familyOf(model: string | null): string {
   let m = (model ?? '').trim().toLowerCase().replace(/\[1m\]$/, '')
-  // Any region prefix: Bedrock has us., us-gov., eu., jp., au., apac. and global., and adds to them.
-  const wrapper = /^(?:[a-z-]+\.)?anthropic\./
+  // Bedrock's region prefixes by name: any other prefix is an id the table does not know, which gets no price.
+  const wrapper = /^(?:(?:us|us-gov|eu|jp|au|apac|global)\.)?anthropic\./
   if (wrapper.test(m)) m = m.replace(wrapper, '').replace(/-v\d+(?::\d+)?$/, '')
   return m.replace(/[\s.]+/g, '-').replace(/^claude-/, '').replace(/[-@]20\d{6}$/, '')
 }
