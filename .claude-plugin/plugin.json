@@ -53,6 +53,13 @@
       ],
       "default": "band"
     },
+    "rowWhenOff": {
+      "type": "string",
+      "title": "Row with keepwarm off",
+      "description": "off (default): the row above the prompt shows only while there is a keepwarm window, or something to say about one. on: it stays while keepwarm is off and says whether the cache is warm or cold. It sends no request. Needs Display band; warm and cold need Claude Code 2.1.337+.",
+      "default": "off",
+      "options": ["off", "on"]
+    },
     "prices": {
       "type": "string",
       "title": "Prices",

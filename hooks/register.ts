@@ -126,8 +126,13 @@ export type Display = 'band' | 'status'
 export const displayOf = (options: Readonly<Record<string, unknown>>): Display =>
   options.display === 'status' ? 'status' : 'band'
 
+/** Reads the "rowWhenOff" option: only "on" keeps the row while keepwarm is off. */
+export const rowWhenOffFrom = (options: Readonly<Record<string, unknown>> | undefined): boolean => options?.rowWhenOff === 'on'
+
 export type State = {
   display: Display
+  /** The "Row with keepwarm off" option: the row stays with no window open and says whether the cache is warm. */
+  rowWhenOff: boolean
   hasBand: boolean
   sid: string
   deadline: number
@@ -228,6 +233,8 @@ export type State = {
   sessionUsage: ReturnType<typeof emptySessionUsage>
   pending: { cancel: () => void } | null
   statusRefresh: { cancel: () => void } | null
+  /** Redraws the row shown with keepwarm off when the cache it calls warm lapses: no ping or display timer runs then. */
+  lapse: { at: number; cancel: () => void } | null
   last: PingRecord | null
   warmReceipts: PingRecord[]
   idleSpentUsd: number | null
@@ -995,6 +1002,9 @@ function markCompacted($: EngineInterface, s: State) {
   s.ackedAt = 0
   s.restoredPingAt = 0
   outdate(s)
+  // The lapse waited for was the old prefix's.
+  dropLapse(s)
+  redrawOffRow($, s)
   if (s.sid) void forgetWarmPing($, s, s.sid)
 }
 
@@ -1048,6 +1058,42 @@ function cacheState(s: State, now: number) {
   return s.stopped ? 'stopped' : !s.lastRequestAt || awaitingPrefix(s) ? 'unknown' : isCold(s, now) ? 'cold' : 'warm'
 }
 
+/**
+ * What the row says of the cache while keepwarm is off: nothing before Claude Code has reported on this conversation's
+ * cache, where the clock would only assume an hour, or while a compacted prefix waits for its first response.
+ */
+function offRowState(s: State, now: number): 'warm' | 'cold' | null {
+  return !s.cache || !s.lastRequestAt || awaitingPrefix(s) ? null : isCold(s, now) ? 'cold' : 'warm'
+}
+
+/** Redraws the row shown with keepwarm off. An open window paints for itself (updateStatus). */
+function redrawOffRow($: EngineInterface, s: State) {
+  if (s.rowWhenOff && s.hasBand && !s.deadline) $.ui.invalidate('ui.render')
+}
+
+function dropLapse(s: State) {
+  if (s.lapse) s.lapse.cancel()
+  s.lapse = null
+}
+
+/**
+ * Has the row redrawn when the cache it was just drawn warm for lapses. Set by the draw itself, so it covers every way
+ * a window can end or never open. A request since then moved the lapse: the redraw says warm again and waits for the
+ * new one. It only redraws, and is dropped with the other timers (disarm) or at a compaction.
+ */
+function markLapse($: EngineInterface, s: State, now: number) {
+  const at = expiryOf(s)
+  if (s.lapse?.at === at) return
+  dropLapse(s)
+  const timer = $.clock.after(Math.max(1, at - now), () => {
+    if (s.lapse !== mark) return
+    s.lapse = null
+    redrawOffRow($, s)
+  })
+  const mark = { at, cancel: () => timer.cancel() }
+  s.lapse = mark
+}
+
 function displayText(s: State, now: number): string | undefined {
   const window = statusText(s, now)
   // The resume's own price stands here, so the row never quotes a second one beside it.
@@ -1091,12 +1137,13 @@ function dropColdResume($: EngineInterface, s: State, now: number) {
   updateStatus($, s, now)
 }
 
-/** Cancels the ping and display timers. Every new ping timer is set right after this, so the tick also says the schedule changed. */
+/** Cancels the ping and display timers, the lapse redraw included. Every new ping timer is set right after this, so the tick also says the schedule changed. */
 function disarm(s: State) {
   if (s.pending) s.pending.cancel()
   s.pending = null
   if (s.statusRefresh) s.statusRefresh.cancel()
   s.statusRefresh = null
+  dropLapse(s)
   s.tick++
 }
 
@@ -1371,6 +1418,7 @@ async function endConversation($: EngineInterface, s: State, reason: 'clear' | '
     s.stopped = null
     s.retries = 0
   }
+  redrawOffRow($, s)
   await Promise.all([
     ...keys.map(key => persist($, s, key)),
     forgetWarmPing($, s, ending),
@@ -1430,7 +1478,8 @@ async function reseat($: EngineInterface, s: State) {
 async function arm($: EngineInterface, s: State) {
   disarm(s)
   s.retries = 0
-  if (!s.deadline) return
+  // With no window there is nothing to arm, but what called this, such as a turn's end, may have changed the row.
+  if (!s.deadline) return redrawOffRow($, s)
   const now = await $.clock.now()
   // A window turned off while the clock was read has nothing left to arm, and its stop is done: it is not stopped
   // a second time, which would clear what the first stop said and count as newer than a window being opened meanwhile.
@@ -1746,8 +1795,8 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
-    resumedAt: 0, coldResume: null, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
+    display: 'band', rowWhenOff: false, hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    resumedAt: 0, coldResume: null, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, lapse: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
 }
@@ -1760,6 +1809,7 @@ export const register: Register = (on, options) => {
   let pricesErrorTold = false
   const s = freshState()
   s.display = displayOf(options)
+  s.rowWhenOff = rowWhenOffFrom(options)
   let headless = false
   let explicitRefuse = false
   let guardLoaded = false
@@ -1814,9 +1864,12 @@ export const register: Register = (on, options) => {
     const now = await $.clock.now()
     // The last client that draws a row can leave while the clock is read.
     if (!s.hasBand) return rest
-    const text = displayText(s, now)
-    if (!text || (s.deadline && now >= s.deadline)) return rest
-    const state = cacheState(s, now)
+    const live = s.deadline && now >= s.deadline ? undefined : displayText(s, now)
+    if (!live && !s.rowWhenOff) return rest
+    const state = live ? cacheState(s, now) : offRowState(s, now)
+    // With always on, a window that ran out comes back at the next turn's end, as the card says too.
+    const text = live ?? (s.always ? 'keepwarm off until the next turn' : 'keepwarm off')
+    if (!live && state === 'warm') markLapse($, s, now)
     const color = row.noColor ? undefined : state === 'warm' ? 'success' : state === 'cold' ? (row.light ? '#c15f3c' : '#d97757') : undefined
     const { Box, Text } = $.ui.resolve(e)
     const icon = e.surface === 'desktop' && !row.noColor
@@ -1828,8 +1881,7 @@ export const register: Register = (on, options) => {
         Box({ flexShrink: 0, children: [icon] }),
         Text({ children: [
           ' cache-tax · ',
-          Text({ color, bold: true, children: [state] }),
-          ` · ${text}`,
+          ...(state ? [Text({ color, bold: true, children: [state] }), ` · ${text}`] : [text]),
         ] }),
       ] }),
     ] })
@@ -2307,6 +2359,8 @@ export const register: Register = (on, options) => {
     if (requestAt && r.usage) s.planStepAt = requestAt
     // Each request's write is priced at its own prompt length's tier (Haiku 5.5 changes price at 100k), not the turn's sum.
     const u = r.usage
+    // A response that read or wrote the cache makes a row that said cold wrong now, not at the end of a long turn.
+    if (!e.agentId && u && u.cache_read_input_tokens + u.cache_creation_input_tokens > 0) redrawOffRow($, s)
     if (!e.agentId && u && !s.compacted) {
       const price = priceOf(u.model || e.model, u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens)
       const rewritten = rewrittenTokens(previous, u.cache_read_input_tokens, u.cache_creation_input_tokens)
