@@ -2496,8 +2496,11 @@ describe('prices', () => {
     const resumed = { session_id: 'S1', source: 'resume' as const, seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true, estimated_cache_write_usd: 1.6 }
     await $.classic.SessionStart({ ...resumed, model: 'us.anthropic.claude-opus-5-5' })
     expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $1.76 · /clear starts without them')
-    await $.classic.SessionStart({ ...resumed, model: 'global.anthropic.claude-opus-5-5' })
-    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $1.60 · /clear starts without them')
+    // At list price Claude Code's own estimate stands, whatever the mod's row would give ($1.60 here).
+    await $.classic.SessionStart({ ...resumed, model: 'global.anthropic.claude-opus-5-5', estimated_cache_write_usd: 1.5 })
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $1.50 · /clear starts without them')
+    await $.classic.SessionStart({ ...resumed, model: 'us.anthropic.claude-opus-4-1-20250805-v1:0', estimated_cache_write_usd: 5.5 })
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $5.50 · /clear starts without them')
   })
 
   test('a cold write on a model with no price row is counted and never totalled as $0.00', async ($, on) => {
