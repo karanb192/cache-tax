@@ -90,6 +90,14 @@ const LONG_PRICES: Record<string, Price> = {
   'haiku-5-5': [0.05, 1, 2.5],
 }
 
+// Bedrock bills by endpoint, and the id's prefix names it (AWS price list, December 2026): a global profile at list
+// price, a region's own endpoint or a geography's profile 10% over it from the 4.5 models on, GovCloud 20% over it.
+// Any other prefix is an id the table does not know, which gets no price.
+const BEDROCK = /^(?:(us|us-gov|eu|jp|au|apac|global)\.)?anthropic\./
+const REGIONAL_RATE = 1.1
+const GOVCLOUD_RATE = 1.2
+const NO_REGIONAL_PREMIUM = new Set(['opus-4-1', 'opus-4-0', 'opus-4', 'sonnet-4-0', 'sonnet-4', '3-5-haiku', '3-5-haiku-latest', 'haiku-3-5'])
+
 /**
  * `byTimer` marks a lifetime shorter than the last one reported that a ping timer's read alone has named
  * (keepShorterLifetime). The clock follows it; the guard does not let a send through on the lower price it brings.
@@ -261,14 +269,13 @@ function rewrittenTokens(previous: number, read: number, written: number): numbe
 }
 
 /**
- * The table key for a model id or display name: provider wrappers (anthropic., us.anthropic., -v1:0), the [1m]
- * context option, the claude- prefix and a snapshot date (-20250805, @20250514) come off; the version stays.
+ * The table key for a model id or display name: provider wrappers (anthropic., a Bedrock region prefix before it,
+ * -v1:0), the [1m] context option, the claude- prefix and a snapshot date (-20250805, @20250514) come off; the
+ * version stays.
  */
 function familyOf(model: string | null): string {
   let m = (model ?? '').trim().toLowerCase().replace(/\[1m\]$/, '')
-  // Bedrock's region prefixes by name: any other prefix is an id the table does not know, which gets no price.
-  const wrapper = /^(?:(?:us|us-gov|eu|jp|au|apac|global)\.)?anthropic\./
-  if (wrapper.test(m)) m = m.replace(wrapper, '').replace(/-v\d+(?::\d+)?$/, '')
+  if (BEDROCK.test(m)) m = m.replace(BEDROCK, '').replace(/-v\d+(?::\d+)?$/, '')
   return m.replace(/[\s.]+/g, '-').replace(/^claude-/, '').replace(/[-@]20\d{6}$/, '')
 }
 
@@ -318,11 +325,29 @@ function userPriced(model: string | null): boolean {
   return Object.hasOwn(userPrices, familyOf(model))
 }
 
+/** What a built-in row is multiplied by for the endpoint the id names: 1 everywhere but Bedrock's regional and GovCloud ones. */
+function endpointRate(model: string | null): number {
+  const bedrock = BEDROCK.exec((model ?? '').trim().toLowerCase())
+  if (!bedrock || bedrock[1] === 'global') return 1
+  if (bedrock[1] === 'us-gov') return GOVCLOUD_RATE
+  return NO_REGIONAL_PREMIUM.has(familyOf(model)) ? 1 : REGIONAL_RATE
+}
+
+/** A row of your own is the rate as you typed it: the endpoint rate is for the built-in table alone. */
 function priceOf(model: string | null, promptTokens: number): Price | null {
   const family = familyOf(model)
   if (Object.hasOwn(userPrices, family)) return userPrices[family] ?? null
-  if (promptTokens > LONG_PROMPT_TOKENS && Object.hasOwn(LONG_PRICES, family)) return LONG_PRICES[family] ?? null
-  return Object.hasOwn(PRICES, family) ? (PRICES[family] ?? null) : null
+  const list = promptTokens > LONG_PROMPT_TOKENS && Object.hasOwn(LONG_PRICES, family) ? LONG_PRICES[family] : Object.hasOwn(PRICES, family) ? PRICES[family] : undefined
+  if (!list) return null
+  const rate = endpointRate(model)
+  // To the millionth of a dollar, so 0.2 at 1.1 is the 0.22 on the price list and not 0.22000000000000003.
+  const at = (usd: number) => Math.round(usd * rate * 1e6) / 1e6
+  return rate === 1 ? list : [at(list[0]), at(list[1]), at(list[2])]
+}
+
+/** Whether the built-in row in use for this model is above list price, as a regional or GovCloud Bedrock id's is. */
+function endpointPriced(model: string | null, promptTokens: number): boolean {
+  return !userPriced(model) && endpointRate(model) !== 1 && priceOf(model, promptTokens) !== null
 }
 
 export function parseDuration(text: string): number | null {
@@ -938,11 +963,12 @@ export function seedFromResume(s: State, e: ResumeFields, now: number) {
   s.compacted = false
   s.prefixReady = false
   s.preCompactCtx = 0
-  // Claude Code's own estimate is at its list price. A model the Prices option sets is quoted at that row here too,
-  // as on the card and in the guard's question.
+  // Claude Code's own estimate is at its list price. A model the Prices option sets, or one on a Bedrock endpoint
+  // billed above list, is quoted at the mod's row here too, as on the card and in the guard's question.
   const estimate = e.estimated_cache_write_usd
+  const ownRow = userPriced(s.lastModel) || endpointPriced(s.lastModel, s.ctx)
   s.coldResume = e.prompt_cache_likely_expired === true && s.ctx >= BIG_TOKENS
-    ? { tokens: s.ctx, usd: typeof estimate === 'number' && !userPriced(s.lastModel) ? estimate : coldUsd(s) } : null
+    ? { tokens: s.ctx, usd: typeof estimate === 'number' && !ownRow ? estimate : coldUsd(s) } : null
 }
 
 /** A transcript resumed without the time of its last response: that response came after its first launch, so an hour after that launch the cache may be cold. */
@@ -1680,8 +1706,11 @@ function card(s: State, now: number): string {
   // themselves stay off it, since a negotiated rate is not for a screenshot. The session's totals price each write and
   // ping by the model that made it, so a session with any row of its own says which models those are.
   const ownRows = Object.keys(userPrices)
+  const builtIn = !priceOf(s.lastModel, s.ctx) ? 'none' : !endpointPriced(s.lastModel, s.ctx) ? 'list price'
+    : endpointRate(s.lastModel) === GOVCLOUD_RATE ? 'list price plus 20% (Bedrock in GovCloud)' : 'list price plus 10% (a Bedrock regional endpoint)'
   if (userPriced(s.lastModel)) lines.push('Prices: yours for this model, from the Prices option, not list price')
-  else if (ownRows.length) lines.push(`Prices: ${priceOf(s.lastModel, s.ctx) ? 'list price' : 'none'} for this model; the Prices option sets ${ownRows.join(', ')}, and this session's totals use it for those`)
+  else if (ownRows.length) lines.push(`Prices: ${builtIn} for this model; the Prices option sets ${ownRows.join(', ')}, and this session's totals use it for those`)
+  else if (endpointPriced(s.lastModel, s.ctx)) lines.push(`Prices: ${builtIn} for this model`)
   const always = s.always ? ' (always)' : ''
   const idle = s.always ? `off until the next turn, which arms ${fmtDuration(s.alwaysMs)} (always)` : 'off (/keepwarm to arm it for 6h00m)'
   lines.push(`Keepwarm: ${s.deadline ? (statusText(s, now) ?? '').replace(/^keepwarm /, 'on, ') + always : s.stopped ? `stopped, ${s.stopped}${always}` : idle}`)
