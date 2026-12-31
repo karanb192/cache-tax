@@ -11058,6 +11058,12 @@ describe('the estimate in the arming reply', () => {
       await clock.advance(MIN)
       expect(w.forks.length).toBe(0)
       expect(await arm($, '6h')).toBe(none)
+      // Nor by a turn that is aborted before it sends anything: it has no usage to read in.
+      await $.turn.complete(turn({ usage: undefined, reason: 'error', isAborted: true }))
+      expect(await arm($, '6h')).toBe(none)
+      await request($, 'whole')
+      await $.turn.complete(small(OPUS, 400000))
+      expect(await arm($, '6h')).toMatch(/Estimated \$1\.60 \(7 pings \+ warm turn\) instead of \$4\.00 \(cold write\)/)
     })
 
     test('a prompt on its way to one is not settled by a ping that goes out before its first request', async ($, on) => {

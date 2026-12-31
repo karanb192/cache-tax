@@ -203,9 +203,9 @@ export type State = {
    * Bumped as anything begins that changes what the ping schedule rests on (the clock, the lifetime, the context size,
    * the model, the budget): a prompt on its way to a turn, a main request, a main turn's end, a compaction, a /model
    * switch, a ping timer firing, a conversation ending or being seated, resume fields. `settled` is the value it had
-   * when the state was last whole. Only a main turn's end makes it whole, by running to its last line with nothing
-   * else begun since and nothing else under way: it brings the context size, the lifetime, the clock, the budget and
-   * the model together. A ping changes less, so it keeps a whole state whole and mends no other. One that failed part
+   * when the state was last whole. Only a main turn's end with usage makes it whole, by reading that usage in and
+   * running to its last line with nothing else begun since and nothing else under way: it brings the context size, the
+   * lifetime, the clock, the budget and the model together. A ping changes less, so it keeps a whole state whole and mends no other. One that failed part
    * way, was overtaken, or finished while another ran leaves the two apart until a turn ends clean. See settle, atRest.
    */
   epoch: number
@@ -2524,6 +2524,8 @@ export const register: Register = (on, options) => {
     // again there if nothing else began meanwhile (State.epoch).
     const epoch = e.agentId ? 0 : ++s.epoch
     if (!e.agentId) s.settling++
+    // Whether this turn's usage read came back, and whether the hook then reached its last line.
+    let read = false
     let whole = false
     try {
       const sid = s.sid
@@ -2650,6 +2652,7 @@ export const register: Register = (on, options) => {
           s.usageLanded = cacheSeq
           s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
         }
+        read = true
         // After compaction, only the preceding requests can prove a rewrite. Summed usage cannot separate the summary.
         const write = writes ? writes.tokens : compacted ? 0 : rewrittenTokens(prev, u.cache_read_input_tokens, written)
         // With no per-request receipts this is a conservative estimate: later reads can hide an earlier rewrite.
@@ -2677,12 +2680,14 @@ export const register: Register = (on, options) => {
         } else if (sentCold && write === 0) $.ui.log(noRewriteText(s, now))
       }
       await arm($, s)
-      whole = true
+      // A turn that brought no usage, an aborted one, read nothing in: it mends no state left open before it.
+      whole = read
       return r
     } finally {
       if (!e.agentId) {
         s.settling--
-        // A hook that returned early, for a conversation that changed under it, or that failed, settles nothing.
+        // A hook that returned early, for a conversation that changed under it, that failed, or that had no usage to
+        // read in settles nothing.
         if (whole) settle(s, epoch, s.cacheVoid ? null : e.usage?.model ?? null)
       }
     }
