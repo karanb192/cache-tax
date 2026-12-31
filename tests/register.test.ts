@@ -10736,6 +10736,23 @@ describe('the row with keepwarm off', () => {
       expect(await row()).toBe(COLD)
     })
 
+    test('a slow read of the ping receipt does not keep cold off the row', ON, async ($, on) => {
+      mock.clock(on, { now: START })
+      const entered = latch(), release = latch()
+      world(on, [], { store: new Map(), storeGate: async (op, key) => {
+        if (op !== 'get' || key !== 'warm:S1') return
+        entered.open()
+        await release.wait
+      } })
+      await $.session.start({ ...session, surface: 'desktop' })
+      const row = await mount($)
+      const resuming = $.classic.SessionStart({ ...resumed, seconds_since_last_response: 10 * 60, context_tokens: 30000, prompt_cache_likely_expired: true })
+      await entered.wait
+      expect(await row()).toBe(COLD)
+      release.open()
+      await resuming
+    })
+
     test('a restored five-minute ping receipt counts its five minutes', ON, async ($, on) => {
       const clock = mock.clock(on, { now: START + 5 * MIN })
       world(on, [], { store: saved() })
