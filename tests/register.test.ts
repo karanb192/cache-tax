@@ -11081,6 +11081,46 @@ describe('the estimate in the arming reply', () => {
       expect(await arm($, '6h')).toMatch(figures)
     })
 
+    test('one read in while an earlier turn\'s end is still out settles nothing, and neither does the earlier one', async ($, on) => {
+      mock.clock(on, { now: START })
+      const entered = latch(), release = latch()
+      let hold = false
+      world(on, [], { model: OPUS, usageGate: async () => {
+        if (!hold) return
+        hold = false
+        entered.open()
+        await release.wait
+      } })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      hold = true
+      const earlier = $.turn.complete(small())
+      await entered.wait
+      // The next turn runs and ends, all of it read in, while the earlier turn's usage read is still out.
+      await request($, 'later')
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toBe(none)
+      release.open()
+      await earlier
+      expect(await arm($, '6h')).toBe(none)
+      await request($, 'next')
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toMatch(figures)
+    })
+
+    test('one that ends while a ping is still out settles nothing', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      // The ping never comes back in this test.
+      const w = world(on, [read], { model: OPUS, gate: () => new Promise<void>(() => {}) })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(50 * MIN)
+      expect(w.forks.length).toBe(1)
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toBe(none)
+    })
+
     test('a prompt on its way to one gets no figure until it has ended', async ($, on) => {
       mock.clock(on, { now: START })
       world(on, [], { model: OPUS })
@@ -11101,6 +11141,19 @@ describe('the estimate in the arming reply', () => {
     expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
     await $.turn.complete(small())
     expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+    // The session is seated again: its figures are read afresh, and nothing has settled since.
+    await $.session.start(session)
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+  })
+
+  test('resume fields leave the state open', () => {
+    const s = freshState()
+    s.settled = s.epoch
+    seedFromResume(s, { source: 'resume', seconds_since_last_response: 60, context_tokens: 200000 }, START)
+    expect(s.settled).not.toBe(s.epoch)
+    s.settled = s.epoch
+    resetForClear(s)
+    expect(s.settled).not.toBe(s.epoch)
   })
 
   test('a /keepwarm always whose window a failed ping stops, while the switch is still being stored, gives no figure', async ($, on) => {

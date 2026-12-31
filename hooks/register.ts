@@ -206,7 +206,7 @@ export type State = {
    * when the state was last whole. Only a main turn's end with usage makes it whole, by reading that usage in and
    * running to its last line with nothing else begun since and nothing else under way: it brings the context size, the
    * lifetime, the clock, the budget and the model together. A ping changes less, so it keeps a whole state whole and mends no other. One that failed part
-   * way, was overtaken, or finished while another ran leaves the two apart until a turn ends clean. See settle, atRest.
+   * way, was overtaken, or finished while another ran leaves the two apart until a turn ends clean. See settle.
    */
   epoch: number
   settled: number
@@ -1713,16 +1713,11 @@ function settle(s: State, epoch: number, model: string | null) {
   if (model) s.cachedModel = model
 }
 
-/** Whether the state the ping schedule rests on is whole: nothing has begun since it last settled, and nothing is under way. */
-function atRest(s: State): boolean {
-  return s.settled === s.epoch && !s.settling && !s.inFlight
-}
-
 /**
  * Runs the schedule and the idle spending limit over a window, from what the mod already holds and with nothing sent.
  * Null when there is nothing to count: no ping can go out, or the model has no price, so the limit stops none.
  *
- * It counts from now, with the state whole (atRest), and never from a turn that has not ended. What that turn leaves is
+ * It counts from now, with the state whole (State.epoch), and never from a turn that has not ended. What that turn leaves is
  * that turn's to settle: the always switch it reads from the store every pane shares, Auto keepwarm's own window after
  * a cold write, the model it runs on and the lifetime it reports. So a cache that is cold, or gone before the next ping
  * can be sent, has no count. Nor has one where Claude Code reports nothing cached, the context size is not known, or
@@ -1736,7 +1731,8 @@ function pingPlan(s: State, now: number, windowMs: number, switched: boolean): P
   const cold = coldUsd(s)
   const warm = warmUsd(s)
   if (cold == null || warm == null) return null
-  if (nothingCached(s) || s.ctx <= 0 || awaitingPrefix(s) || switched || !atRest(s)) return { kind: 'unknown' }
+  // Whole only if nothing has begun since the state last settled: whatever is under way began by bumping the epoch.
+  if (nothingCached(s) || s.ctx <= 0 || awaitingPrefix(s) || switched || s.settled !== s.epoch) return { kind: 'unknown' }
   // As the timer decides it: a cache gone by the time the next ping can be sent, a cold one included, gets none.
   const first = Math.max(1000, s.lastRequestAt + s.every - now)
   if (!s.lastRequestAt || expiryOf(s) <= now + first || s.waitForTurn) return { kind: 'unknown' }
