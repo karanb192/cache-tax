@@ -200,17 +200,27 @@ export type State = {
   modelSeq: number
   modelLanded: number
   /**
-   * The model this conversation's cache was last read or written on: the one a main turn's end or a warm ping named.
-   * `lastModel` also follows a model that was only looked up, at a send that was then declined or as a ping timer
-   * fired, and that wrote nothing. Null until a turn of this conversation has ended in this process, and again from a
-   * /model switch until the next one: the cache of the model switched to is not this one, whatever it is priced at.
+   * Bumped as anything begins that changes what the ping schedule rests on (the clock, the lifetime, the context size,
+   * the model, the budget): a main request, a main turn's end, a compaction, a /model switch, a ping timer firing, a
+   * conversation ending or being seated, resume fields. `settled` is the value it had when a main turn's end or a
+   * ping last finished with nothing else begun since and nothing else under way (settle): only then is the state
+   * whole. One begun and not finished, or finished while another ran, leaves the two apart until the next one that
+   * ends clean. See atRest.
+   */
+  epoch: number
+  settled: number
+  /** How many main turn ends and compactions of the main conversation are running their hook. */
+  settling: number
+  /**
+   * The model this conversation's cache was last read or written on: the one named by a main turn's end or a warm ping
+   * that settled (settle). `lastModel` also follows a model that was only looked up, at a send that was then declined
+   * or as a ping timer fired, and that wrote nothing. Null until a turn of this conversation has ended in this process,
+   * and again from a /model switch until the next one: the cache of the model switched to is not this one, whatever it
+   * is priced at. `cacheVoid` holds from that switch until a main turn begins or a ping timer fires: a turn that was
+   * already running when the model was switched says nothing about the model switched to.
    */
   cachedModel: string | null
-  /**
-   * How many turn ends and compactions are being worked through: each began changing what the ping schedule rests on
-   * (the clock, the lifetime, the context size, the budget, the window) and has not finished. See atRest.
-   */
-  settling: number
+  cacheVoid: boolean
   ctx: number
   compacted: boolean
   prefixReady: boolean
@@ -925,7 +935,9 @@ export function resetForClear(s: State) {
   s.ctx = 0
   s.lastRequestAt = 0
   s.cache = null
+  s.epoch++
   s.cachedModel = null
+  s.cacheVoid = false
   s.lastResponseAt = 0
   s.restoredPingAt = 0
   s.compacted = false
@@ -969,6 +981,7 @@ function resumedCache(s: State, e: ResumeFields, now: number): CacheReport | nul
 /** Applies a resumed session's fields to the state, with the price to show when it is cold. */
 export function seedFromResume(s: State, e: ResumeFields, now: number) {
   if (e.source !== 'resume' && e.source !== 'fork') return
+  s.epoch++
   if (typeof e.context_tokens === 'number' && e.context_tokens > 0) s.ctx = e.context_tokens
   if (typeof e.seconds_since_last_response === 'number') {
     s.lastResponseAt = now - e.seconds_since_last_response * 1000
@@ -1407,6 +1420,7 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   }
   s.sid = id ?? await $.session.id()
   s.endingSid = ''
+  s.epoch++
   setModel(s, await $.session.model())
   const sid = s.sid
   const seated = s.sessionUsage
@@ -1474,9 +1488,22 @@ async function arm($: EngineInterface, s: State) {
   updateStatus($, s, now)
 }
 
+/** A ping timer fired. What it changes is whole again when it returns, however it returns (settle). */
 async function ping($: EngineInterface, s: State) {
   s.pending = null
   if (!s.deadline) return
+  const epoch = ++s.epoch
+  s.cacheVoid = false
+  const warmed: { model: string | null } = { model: null }
+  try {
+    await sendPing($, s, warmed)
+  } finally {
+    settle(s, epoch, warmed.model)
+  }
+}
+
+/** Sends the ping unless something says not to, and names in `warmed` the model a warm reply read the cache on. */
+async function sendPing($: EngineInterface, s: State, warmed: { model: string | null }) {
   const tick = s.tick
   const modelSeq = ++s.modelSeq
   const model = await $.session.model()
@@ -1576,7 +1603,7 @@ async function ping($: EngineInterface, s: State) {
   if (!warm) return stop($, s, `the ping read ${fmtTok(u.cache_read_input_tokens)} and wrote ${fmtTok(u.cache_creation_input_tokens)} tokens (${fmtUsd(usd)}), the cache was already gone`)
   s.skipSaid = false
   s.lastRequestAt = now
-  if (model) s.cachedModel = model
+  warmed.model = model
   // A receipt for the one-hour cache keeps the shape every earlier release wrote; a shorter lifetime is named, so a
   // restart does not read the ping as good for an hour.
   const record = { at: now, responseAt: s.lastResponseAt, model, build: s.build, ...(ttlOf(s) === TTL_MS ? {} : { ttlMs: ttlOf(s) }), ...(s.cache?.byTimer ? { byTimer: true } : {}) }
@@ -1678,19 +1705,26 @@ type PingPlan =
   | { kind: 'unknown' }
 
 /**
- * Whether nothing is under way that changes what the ping schedule rests on. A turn from its first request to its end
- * (`turnOffs` is held that long), a turn's end or a compaction still being worked through (`settling`) and a ping still
- * out each bring a clock, a lifetime, a context size, a budget or a window that is not in the state yet.
+ * Marks the state whole at the end of a main turn's end or a ping: only if nothing else began since it did, and no
+ * turn's end, compaction or ping is still under way (State.epoch). `model` is the one it read or wrote the cache on,
+ * if it did: evidence from one that something overtook is not kept.
  */
+function settle(s: State, epoch: number, model: string | null) {
+  if (epoch !== s.epoch || s.settling || s.inFlight) return
+  s.settled = epoch
+  if (model) s.cachedModel = model
+}
+
+/** Whether the state the ping schedule rests on is whole: nothing has begun since it last settled, and nothing is under way. */
 function atRest(s: State): boolean {
-  return s.turnOffs === null && !s.settling && !s.inFlight
+  return s.settled === s.epoch && !s.settling && !s.inFlight
 }
 
 /**
  * Runs the schedule and the idle spending limit over a window, from what the mod already holds and with nothing sent.
  * Null when there is nothing to count: no ping can go out, or the model has no price, so the limit stops none.
  *
- * It counts from now, with the mod at rest (atRest), and never from a turn that has not ended. What that turn leaves is
+ * It counts from now, with the state whole (atRest), and never from a turn that has not ended. What that turn leaves is
  * that turn's to settle: the always switch it reads from the store every pane shares, Auto keepwarm's own window after
  * a cold write, the model it runs on and the lifetime it reports. So a cache that is cold, or gone before the next ping
  * can be sent, has no count. Nor has one where Claude Code reports nothing cached, the context size is not known, or
@@ -1872,7 +1906,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, cachedModel: null, settling: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, epoch: 0, settled: -1, settling: 0, cachedModel: null, cacheVoid: false, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, coldResume: null, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -2083,7 +2117,11 @@ export const register: Register = (on, options) => {
   // After a /model switch the row quotes what the guard would ask about: the new model at the lifetime in force. The
   // guard reads the model for itself at the send, so nothing else is written here.
   on('classic.PostModelSwitch', async ($, e, next) => {
-    if (!e.agent_id && (e.session_id === undefined || e.session_id === s.sid)) s.cachedModel = null
+    if (!e.agent_id && (e.session_id === undefined || e.session_id === s.sid)) {
+      s.epoch++
+      s.cachedModel = null
+      s.cacheVoid = true
+    }
     if (s.coldResume && !e.agent_id && (e.session_id === undefined || e.session_id === s.sid)) {
       s.coldResume = { tokens: s.ctx, usd: coldUsd(s, e.to_model) }
       paint($, s, await $.clock.now())
@@ -2280,6 +2318,7 @@ export const register: Register = (on, options) => {
       const model = await $.session.model()
       if (s.sid !== sid) return { drop: MOVED_TEXT }
       if (s.lastRequestAt === restored && model !== s.lastModel) {
+        s.epoch++
         s.lastRequestAt = s.lastResponseAt
         s.restoredPingAt = 0
       }
@@ -2422,11 +2461,15 @@ export const register: Register = (on, options) => {
     let requestAt = 0
     if (!e.agentId) {
       s.mainSeq++
+      s.epoch++
       await reseat($, s)
       sid = s.sid
       gen = s.gen
       // Capture the off count before the clock read; an off during that read must still defeat automatic arming.
-      if (e.index === 0) s.turnOffs = s.offs
+      if (e.index === 0) {
+        s.turnOffs = s.offs
+        s.cacheVoid = false
+      }
       const now = await $.clock.now()
       if (s.sid !== sid) return yield* next(e)
       // A compaction leaves a summary where tens of messages were; a rewind takes a few off. A request over fewer than half the
@@ -2465,7 +2508,6 @@ export const register: Register = (on, options) => {
       s.prefixReady = true
       s.ctx = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
       setModel(s, u.model || e.model)
-      s.cachedModel = u.model || e.model
       s.waitForTurn = false
       s.skipping = false
       s.skipSaid = false
@@ -2477,9 +2519,10 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    // Under way from here to the hook's last line, however it returns (State.settling). An agent's turn end is counted
-    // for the moment it takes to hand on.
-    s.settling++
+    // A main turn's end is under way from here to the hook's last line, however it returns, and the state is whole
+    // again there if nothing else began meanwhile (State.epoch).
+    const epoch = e.agentId ? 0 : ++s.epoch
+    if (!e.agentId) s.settling++
     try {
       const sid = s.sid
       const sessionUsage = s.sessionUsage
@@ -2497,10 +2540,7 @@ export const register: Register = (on, options) => {
       if (!e.agentId) s.planStepAt = 0
       const turnSeq = e.agentId ? 0 : ++s.mainSeq
       // The model this turn ran on is a fact as the turn ends, so it is written now (State.modelSeq).
-      if (!e.agentId && e.usage?.model) {
-        setModel(s, e.usage.model)
-        s.cachedModel = e.usage.model
-      }
+      if (!e.agentId && e.usage?.model) setModel(s, e.usage.model)
       // The lifetime this turn's write is priced at if a later turn's end is read first (see `overtaken` below).
       const endTtl = ttlOf(s)
       // A /keepwarm typed after this turn ended is newer than anything the turn decides: its window is not replaced.
@@ -2637,15 +2677,21 @@ export const register: Register = (on, options) => {
       await arm($, s)
       return r
     } finally {
-      s.settling--
+      if (!e.agentId) {
+        s.settling--
+        settle(s, epoch, s.cacheVoid ? null : e.usage?.model ?? null)
+      }
     }
   })
 
   on('session.compact', async ($, e, next) => {
     const sid = s.sid
-    // A compaction of the main conversation resets the prefix as it lands, so it is counted while it runs (State.settling).
+    // A compaction of the main conversation resets the prefix as it lands: it is under way while it runs (State.epoch).
     const own = !e.agentId && e.trigger !== 'precompute'
-    if (own) s.settling++
+    if (own) {
+      s.epoch++
+      s.settling++
+    }
     try {
       const r = await next(e)
       if (own && r.skip === undefined && s.sid === sid) {

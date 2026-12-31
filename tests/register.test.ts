@@ -10879,6 +10879,7 @@ describe('the estimate in the arming reply', () => {
       prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
     })
     expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    for await (const c of $.turn.step({ turnId: 'after', index: 0, model: OPUS, messageCount: 3 })) void c
     await $.turn.complete(small())
     expect(await arm($, '6h')).toMatch(figures)
   })
@@ -10899,6 +10900,79 @@ describe('the estimate in the arming reply', () => {
     expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(1)
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
+  test('a turn already running when the model is switched is no evidence for the model switched to', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = OPUS
+    on('classic.PostModelSwitch', () => ({}))
+    world(on, [], { model: () => model, steps: [usage({ model: OPUS, input_tokens: 0, cache_read_input_tokens: 200000, cache_creation_input_tokens: 0 })] })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    for await (const c of $.turn.step({ turnId: 'running', index: 0, model: OPUS, messageCount: 3 })) void c
+    model = `${OPUS}[1m]`
+    await $.classic.PostModelSwitch({
+      session_id: 'S1', from_model: OPUS, to_model: model, requested_model: model, source: 'command', context_tokens: 200000,
+      prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    // The turn ends on the model it ran on, which shares a price row with the one now selected.
+    await $.turn.complete(small())
+    const none = 'keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit'
+    expect(await arm($, '6h')).toBe(none)
+    // A turn sent after the switch is.
+    for await (const c of $.turn.step({ turnId: 'after', index: 0, model: OPUS, messageCount: 5 })) void c
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
+  test('a ping sent before a /model switch and answered warm after it is no evidence for the model switched to', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const landed = latch()
+    let release = () => {}
+    let model = OPUS
+    on('classic.PostModelSwitch', () => ({}))
+    const w = world(on, Array(10).fill(read), {
+      model: () => model, store: new Map(),
+      gate: async () => { if (w.forks.length === 1) await new Promise<void>(resolve => { release = resolve }) },
+      storeGate: async (op, key) => { if (op === 'set' && key === 'warm:S1') landed.open() },
+    })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await arm($, '6h')
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    model = `${OPUS}[1m]`
+    await $.classic.PostModelSwitch({
+      session_id: 'S1', from_model: OPUS, to_model: model, requested_model: model, source: 'command', context_tokens: 200000,
+      prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    release()
+    await landed.wait
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+  })
+
+  test('a turn whose end finishes while a later turn is running leaves no figure until that one has ended', async ($, on) => {
+    mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { model: OPUS, steps: [usage({ model: OPUS, input_tokens: 0, cache_read_input_tokens: 200000, cache_creation_input_tokens: 0 })], usageGate: async () => {
+      if (!hold) return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    hold = true
+    const ending = $.turn.complete(small())
+    await entered.wait
+    // The next turn's first request goes out while the earlier turn's end is still being read in.
+    for await (const c of $.turn.step({ turnId: 'later', index: 0, model: OPUS, messageCount: 5 })) void c
+    release.open()
+    await ending
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(small())
     expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
   })
 
