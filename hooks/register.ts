@@ -201,6 +201,12 @@ export type State = {
   modelLanded: number
   /** Bumped by each /model switch in this session: a model read from before it is stale. */
   modelSwitches: number
+  /**
+   * The model this conversation's cache was last read or written on: the one a main turn's end or a warm ping named.
+   * `lastModel` also follows a model that was only looked up, at a send that was then declined or as a ping timer
+   * fired, and that wrote nothing. Null until a turn of this conversation has ended in this process.
+   */
+  cachedModel: string | null
   ctx: number
   compacted: boolean
   prefixReady: boolean
@@ -347,12 +353,12 @@ function priceOf(model: string | null, promptTokens: number): Price | null {
   return rate === 1 ? list : [at(list[0]), at(list[1]), at(list[2])]
 }
 
-/** Whether the built-in row in use for this model is above list price, as a regional or GovCloud Bedrock id's is. */
 /** Whether two ids are one model at one endpoint's rate: another spelling, such as a snapshot date, changes neither. */
 function samePrices(a: string | null, b: string | null): boolean {
   return familyOf(a) === familyOf(b) && endpointRate(a) === endpointRate(b)
 }
 
+/** Whether the built-in row in use for this model is above list price, as a regional or GovCloud Bedrock id's is. */
 function endpointPriced(model: string | null, promptTokens: number): boolean {
   return !userPriced(model) && endpointRate(model) !== 1 && priceOf(model, promptTokens) !== null
 }
@@ -915,6 +921,7 @@ export function resetForClear(s: State) {
   s.ctx = 0
   s.lastRequestAt = 0
   s.cache = null
+  s.cachedModel = null
   s.lastResponseAt = 0
   s.restoredPingAt = 0
   s.compacted = false
@@ -1565,6 +1572,7 @@ async function ping($: EngineInterface, s: State) {
   if (!warm) return stop($, s, `the ping read ${fmtTok(u.cache_read_input_tokens)} and wrote ${fmtTok(u.cache_creation_input_tokens)} tokens (${fmtUsd(usd)}), the cache was already gone`)
   s.skipSaid = false
   s.lastRequestAt = now
+  if (model) s.cachedModel = model
   // A receipt for the one-hour cache keeps the shape every earlier release wrote; a shorter lifetime is named, so a
   // restart does not read the ping as good for an hour.
   const record = { at: now, responseAt: s.lastResponseAt, model, build: s.build, ...(ttlOf(s) === TTL_MS ? {} : { ttlMs: ttlOf(s) }), ...(s.cache?.byTimer ? { byTimer: true } : {}) }
@@ -1852,7 +1860,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, modelSwitches: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, modelSwitches: 0, cachedModel: null, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, coldResume: null, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -2129,8 +2137,9 @@ export const register: Register = (on, options) => {
     const switches = s.modelSwitches
     const engineModel = mode === 'off' || mode === 'status' ? null : await Promise.resolve($.session.model()).catch(() => null)
     // A lookup that fails or names no model confirms nothing: a ping that reads none prices no receipt, and the limit
-    // then stops nothing. A switch after the read is told by its event.
-    const switched = () => !engineModel || s.modelSwitches !== switches || !samePrices(engineModel, s.lastModel)
+    // then stops nothing. A switch after the read is told by its event. The model held prices the figures, and it can
+    // be one that was only looked up, so the cache's own model is asked for as well.
+    const switched = () => !engineModel || s.modelSwitches !== switches || !samePrices(engineModel, s.lastModel) || !samePrices(engineModel, s.cachedModel)
     let now = await $.clock.now()
     if (command !== null && command !== s.commandGen) return { text: superseded }
     // Each reply below is written after the command's last wait, with nothing awaited in between, and says what holds
@@ -2169,8 +2178,9 @@ export const register: Register = (on, options) => {
       const cold = command !== s.commandGen ? ''
         : !pingsHold(s, PING_AFTER_MS) ? `. No ping goes out here: ${shortLifeText(s, PING_AFTER_MS)}`
         : isCold(s, now) ? `. The cache is cold now, so the first ping comes ${fmtDuration(s.every)} after the next turn` : ''
-      // The figures are for the window this command opened; with another one open they would describe neither.
-      const own = opened && command === s.commandGen
+      // The figures are for the window this command opened; with another one open they would describe neither. The
+      // store write beside it can come back last, and a ping that failed meanwhile has stopped the window.
+      const own = opened && command === s.commandGen && s.deadline > 0
       const plan = own ? pingPlan(s, now, windowMs, switched()) : null
       const limit = own ? limitNote(plan, 'in this session ') : pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : ''
       return { text: `keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}${limit}${estimateText(plan, now)}` }
@@ -2444,6 +2454,7 @@ export const register: Register = (on, options) => {
       s.prefixReady = true
       s.ctx = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
       setModel(s, u.model || e.model)
+      s.cachedModel = u.model || e.model
       s.waitForTurn = false
       s.skipping = false
       s.skipSaid = false
@@ -2471,7 +2482,10 @@ export const register: Register = (on, options) => {
     if (!e.agentId) s.planStepAt = 0
     const turnSeq = e.agentId ? 0 : ++s.mainSeq
     // The model this turn ran on is a fact as the turn ends, so it is written now (State.modelSeq).
-    if (!e.agentId && e.usage?.model) setModel(s, e.usage.model)
+    if (!e.agentId && e.usage?.model) {
+      setModel(s, e.usage.model)
+      s.cachedModel = e.usage.model
+    }
     // The lifetime this turn's write is priced at if a later turn's end is read first (see `overtaken` below).
     const endTtl = ttlOf(s)
     // A /keepwarm typed after this turn ended is newer than anything the turn decides: its window is not replaced.

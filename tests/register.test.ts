@@ -10791,6 +10791,60 @@ describe('the estimate in the arming reply', () => {
     expect(await arm($, '6h')).toBe(none)
   })
 
+  test('a model that was only looked up, at a send then declined, is not the one the cache was written on', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = OPUS
+    world(on, [], { model: () => model })
+    answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(small())
+    // Fable 5.1 is selected and looked up for the test question, and no request goes out on it.
+    model = 'claude-fable-5-1'
+    await $.command.run(run('cache-tax', 'guard test'))
+    expect((await $.prompt.submit(prompt('one'))).drop).toBe('cache-tax test: not sent.')
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    // Back on the cache's model, the figures still wait for a price that is that model's: the one held is Fable's.
+    model = OPUS
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
+  test('a session opened again gets no figure until a turn here names the model its cache is on', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { model: OPUS })
+    await $.session.start(session)
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S1', seconds_since_last_response: 60, context_tokens: 200000 })
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
+  test('a /keepwarm always whose window a failed ping stops, while the switch is still being stored, gives no figure', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const storing = latch(), stopped = latch(), release = latch()
+    let hold = false
+    const w = world(on, [{ isAnswered: false, reason: 'api-error', status: 400, error: 'invalid_request', usage: noTokens }], {
+      model: OPUS, store: new Map(),
+      storeGate: async (op, key) => {
+        if (!hold) return
+        if (op === 'set' && key === 'always') { storing.open(); await release.wait }
+        if (op === 'delete' && key === 'deadline:S1') stopped.open()
+      },
+    })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    hold = true
+    const reply = arm($, 'always')
+    await storing.wait
+    // The window is open, and its first ping fails while the switch is still being written.
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    await stopped.wait
+    release.open()
+    expect(await reply).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good; pings may stop sooner at the idle spending limit')
+  })
+
   test('a /model that lands while the window is being stored leaves no figure', async ($, on) => {
     mock.clock(on, { now: START })
     const h = heldWrite()
