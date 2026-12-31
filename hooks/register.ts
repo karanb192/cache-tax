@@ -1401,6 +1401,9 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
   s.skipSaid = false
   outdate(s)
   disarm(s)
+  // The window is closed from here, and the deletes below can be slow or fail: the row kept with keepwarm off takes
+  // over now, with its own redraw at the lapse.
+  redrawOffRow($, s)
   const deletes = s.sid ? [persist($, s, deadlineKey(s)), persist($, s, everyKey(s)), forgetWarmPing($, s, s.sid)] : []
   if (forgetAlways) deletes.push(persist($, s, KEY_ALWAYS))
   await Promise.all(deletes)

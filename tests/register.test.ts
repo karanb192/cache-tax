@@ -10793,6 +10793,32 @@ describe('the row with keepwarm off', () => {
     await off
   })
 
+  test('/keepwarm off on an open window hands the row over before its store deletes are back', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { store: new Map(), promptCache: expiring('5m', START + 5 * MIN), storeGate: async (op, key) => {
+      if (!hold || op !== 'delete' || key !== 'deadline:S1') return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    // Three hours of window over a cache that lasts five minutes: the redraw asked for is at the window's end.
+    await $.command.run(run('keepwarm', '3h'))
+    expect(await row()).toMatch(/^cache-tax · warm · keepwarm 3h00m left/)
+    hold = true
+    const off = $.command.run(run('keepwarm', 'off'))
+    await entered.wait
+    expect(await row()).toBe(WARM)
+    await clock.advance(5 * MIN)
+    expect(await row()).toBe(COLD)
+    release.open()
+    await off
+  })
+
   describe('a lifetime named before the first report', () => {
     const receipt = { at: START + 4 * MIN, responseAt: START, model: 'claude-fable-5-1', build: '1.2.3@test-build', ttlMs: 5 * MIN }
     const saved = () => new Map<string, unknown>([['warm:S1', receipt], ['deadline:S1', START + 3 * HOUR], ['every:S1', 4 * MIN]])
