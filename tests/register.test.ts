@@ -10883,6 +10883,25 @@ describe('the estimate in the arming reply', () => {
     expect(await arm($, '6h')).toMatch(figures)
   })
 
+  test('after a switch away and back, a warm ping is the evidence that brings the figures back', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    on('classic.PostModelSwitch', () => ({}))
+    const w = world(on, Array(10).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await arm($, '6h')
+    const to = (from_model: string, to_model: string) => $.classic.PostModelSwitch({
+      session_id: 'S1', from_model, to_model, requested_model: to_model, source: 'command', context_tokens: 200000,
+      prompt_cache_warm: to_model === OPUS, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    await to(OPUS, 'claude-fable-5-1')
+    await to('claude-fable-5-1', OPUS)
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
   test('a session opened again gets no figure until a turn here names the model its cache is on', async ($, on) => {
     mock.clock(on, { now: START })
     world(on, [], { model: OPUS })
