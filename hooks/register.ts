@@ -1677,7 +1677,7 @@ type PingPlan =
  * Runs the schedule and the idle spending limit over a window, from what the mod already holds and with nothing sent.
  * Null when there is nothing to count: no ping can go out, or the model has no price, so the limit stops none.
  *
- * It counts from now and never from a turn that has not happened. What that turn leaves is that turn's to settle: the
+ * It counts from now and never from a turn that has not ended. What that turn leaves is that turn's to settle: the
  * always switch it reads from the store every pane shares, Auto keepwarm's own window after a cold write, the model it
  * runs on and the lifetime it reports. So a cache that is cold, or gone before the next ping can be sent, has no count.
  * Nor has one where Claude Code reports nothing cached, the context size is not known, a ping is still out with its
@@ -1692,7 +1692,8 @@ function pingPlan(s: State, now: number, windowMs: number, switched: boolean): P
   const cold = coldUsd(s)
   const warm = warmUsd(s)
   if (cold == null || warm == null) return null
-  if (nothingCached(s) || s.ctx <= 0 || awaitingPrefix(s) || s.inFlight || switched) return { kind: 'unknown' }
+  // A turn still running is a turn that has not ended: `turnOffs` is held from its first request to its end.
+  if (nothingCached(s) || s.ctx <= 0 || awaitingPrefix(s) || s.inFlight || switched || s.turnOffs !== null) return { kind: 'unknown' }
   // As the timer decides it: a cache gone by the time the next ping can be sent, a cold one included, gets none.
   const first = Math.max(1000, s.lastRequestAt + s.every - now)
   if (!s.lastRequestAt || expiryOf(s) <= now + first || s.waitForTurn) return { kind: 'unknown' }

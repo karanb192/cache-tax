@@ -10810,6 +10810,21 @@ describe('the estimate in the arming reply', () => {
     expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
   })
 
+  test('a turn still running gets no figure: its end settles the window, the clock and the budget', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS, steps: [usage({ model: OPUS, input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 })] })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await clock.advance(2 * HOUR)
+    // The first request of a turn on the cold cache has been answered, and the turn has not ended.
+    for await (const c of $.turn.step({ turnId: 'running', index: 0, model: OPUS, messageCount: 3 })) void c
+    expect(await arm($, '2h')).toBe('keepwarm on for 2h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    // Its end pays the cold write and Auto keepwarm opens three hours: three pings where the window typed had room for two.
+    await $.turn.complete(coldPaid())
+    await clock.advance(4 * HOUR)
+    expect(w.forks.length).toBe(3)
+  })
+
   test('a session opened again gets no figure until a turn here names the model its cache is on', async ($, on) => {
     mock.clock(on, { now: START })
     world(on, [], { model: OPUS })
