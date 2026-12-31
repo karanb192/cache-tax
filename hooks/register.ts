@@ -1059,16 +1059,22 @@ function cacheState(s: State, now: number) {
 }
 
 /**
- * What the row says of the cache while keepwarm is off: nothing before Claude Code has reported on this conversation's
- * cache, where the clock would only assume an hour, or while a compacted prefix waits for its first response.
+ * What the row says of the cache while keepwarm is off: nothing while no lifetime has been named for this conversation's
+ * cache, where the clock would only assume an hour, or while a compacted prefix waits for its first response. A report
+ * names one, and before the first report so do the resume fields, for a cache they call expired inside the hour, and a
+ * restored ping receipt, for the five minutes its ping held.
  */
 function offRowState(s: State, now: number): 'warm' | 'cold' | null {
   return !s.cache || !s.lastRequestAt || awaitingPrefix(s) ? null : isCold(s, now) ? 'cold' : 'warm'
 }
 
-/** Redraws the row shown with keepwarm off. An open window paints for itself (updateStatus). */
+/**
+ * Has the row drawn again where the option keeps it with keepwarm off: called wherever the cache clock is written and
+ * no window's own repaint follows (updateStatus). It does not ask whether a window is open: the draw decides what to
+ * show, and a window past its end with a ping still out is open by `s.deadline` and off on the row.
+ */
 function redrawOffRow($: EngineInterface, s: State) {
-  if (s.rowWhenOff && s.hasBand && !s.deadline) $.ui.invalidate('ui.render')
+  if (s.rowWhenOff && s.hasBand) $.ui.invalidate('ui.render')
 }
 
 function dropLapse(s: State) {
@@ -1078,8 +1084,9 @@ function dropLapse(s: State) {
 
 /**
  * Has the row redrawn when the cache it was just drawn warm for lapses. Set by the draw itself, so it covers every way
- * a window can end or never open. A request since then moved the lapse: the redraw says warm again and waits for the
- * new one. It only redraws, and is dropped with the other timers (disarm) or at a compaction.
+ * a window can end or never open, and dropped by a draw that shows anything else. A request since then moved the
+ * lapse: the redraw says warm again and waits for the new one. It only redraws, and is also dropped with the other
+ * timers (disarm), at a compaction and when the session loses its row.
  */
 function markLapse($: EngineInterface, s: State, now: number) {
   const at = expiryOf(s)
@@ -1199,6 +1206,7 @@ async function settleDisplay($: EngineInterface, s: State, row: Row) {
       } else if (!row.wanted && (s.hasBand || row.cleared)) {
         if (s.hasBand) {
           s.hasBand = false
+          dropLapse(s)
           $.ui.invalidate('ui.render')
         }
         const now = await $.clock.now()
@@ -1870,6 +1878,7 @@ export const register: Register = (on, options) => {
     // With always on, a window that ran out comes back at the next turn's end, as the card says too.
     const text = live ?? (s.always ? 'keepwarm off until the next turn' : 'keepwarm off')
     if (!live && state === 'warm') markLapse($, s, now)
+    else dropLapse(s)
     const color = row.noColor ? undefined : state === 'warm' ? 'success' : state === 'cold' ? (row.light ? '#c15f3c' : '#d97757') : undefined
     const { Box, Text } = $.ui.resolve(e)
     const icon = e.surface === 'desktop' && !row.noColor
@@ -1977,6 +1986,7 @@ export const register: Register = (on, options) => {
     const observedAt = await $.clock.now()
     if (s.sid !== sid || s.gen !== gen || s.lastRequestAt !== last || s.idleGen !== idleGen) return r
     seedFromResume(s, e, observedAt)
+    redrawOffRow($, s)
     if (e.source === 'resume' && sid && s.build && typeof e.seconds_since_last_response === 'number') {
       // Seed the guard first. A slow optional read must never leave the first returning send unguarded.
       const responseAt = s.lastResponseAt
@@ -2194,6 +2204,8 @@ export const register: Register = (on, options) => {
       if (s.lastRequestAt === restored && model !== s.lastModel) {
         s.lastRequestAt = s.lastResponseAt
         s.restoredPingAt = 0
+        // The clock went back to the last response, and the row may have been drawn warm from the ping.
+        redrawOffRow($, s)
       }
     }
     const now = await $.clock.now()
@@ -2351,6 +2363,8 @@ export const register: Register = (on, options) => {
       }
       s.lastRequestAt = now
       requestAt = now
+      // The clock counts from this request, so a row that said cold says warm from here, as the card does.
+      redrawOffRow($, s)
       dropColdResume($, s, now)
     }
     const previous = s.ctx
@@ -2359,8 +2373,6 @@ export const register: Register = (on, options) => {
     if (requestAt && r.usage) s.planStepAt = requestAt
     // Each request's write is priced at its own prompt length's tier (Haiku 5.5 changes price at 100k), not the turn's sum.
     const u = r.usage
-    // A response that read or wrote the cache makes a row that said cold wrong now, not at the end of a long turn.
-    if (!e.agentId && u && u.cache_read_input_tokens + u.cache_creation_input_tokens > 0) redrawOffRow($, s)
     if (!e.agentId && u && !s.compacted) {
       const price = priceOf(u.model || e.model, u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens)
       const rewritten = rewrittenTokens(previous, u.cache_read_input_tokens, u.cache_creation_input_tokens)

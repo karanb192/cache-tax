@@ -10674,21 +10674,99 @@ describe('the row with keepwarm off', () => {
     expect(await (await mount($))()).toBe(COLD)
   })
 
-  test('a response in a turn still running takes cold off the row', ON, async ($, on) => {
+  test('a request in a turn still running takes cold off the row, before its response', ON, async ($, on) => {
     const clock = mock.clock(on, { now: START })
-    world(on, [], { promptCache: expiring('1h', START + HOUR), steps: [usage()] })
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { promptCache: expiring('1h', START + HOUR), steps: [usage()], stepGate: async () => {
+      if (!hold) return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
     await $.session.start({ ...session, surface: 'desktop' })
     await $.turn.complete(turn())
     const row = await mount($)
     await clock.advance(2 * HOUR)
     expect(await row()).toBe(COLD)
-    await step($)
+    hold = true
+    const running = step($)
+    await entered.wait
+    // The clock counts from the request, as the card and the guard read it.
     expect(await row()).toBe(WARM)
+    release.open()
+    await running
     // The turn has not ended, so no newer report is in: the lifetime counts from its request.
     await clock.advance(HOUR - 1)
     expect(await row()).toBe(WARM)
     await clock.advance(1)
     expect(await row()).toBe(COLD)
+  })
+
+  test('a ping still out when its window ends leaves the row to go cold at the lapse', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    // The ping never comes back in this test.
+    const w = world(on, [warm], { promptCache: expiring('1h', START + HOUR), gate: () => new Promise<void>(() => {}) })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    await $.command.run(run('keepwarm', '55m'))
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    // Past its end the window is off on the row, and still held open for the ping that has not come back.
+    await clock.advance(6 * MIN)
+    expect(await row()).toBe(WARM)
+    await clock.advance(4 * MIN - 1)
+    expect(await row()).toBe(WARM)
+    await clock.advance(1)
+    expect(await row()).toBe(COLD)
+  })
+
+  describe('a lifetime named before the first report', () => {
+    const receipt = { at: START + 4 * MIN, responseAt: START, model: 'claude-fable-5-1', build: '1.2.3@test-build', ttlMs: 5 * MIN }
+    const saved = () => new Map<string, unknown>([['warm:S1', receipt], ['deadline:S1', START + 3 * HOUR], ['every:S1', 4 * MIN]])
+    const resumed = { source: 'resume' as const, session_id: 'S1', seconds_since_last_response: 5 * 60, context_tokens: 200500, prompt_cache_likely_expired: false }
+
+    test('a resume Claude Code calls expired inside the hour reads cold', ON, async ($, on) => {
+      mock.clock(on, { now: START })
+      world(on, [])
+      await $.session.start({ ...session, surface: 'desktop' })
+      const row = await mount($)
+      await $.classic.SessionStart({ ...resumed, seconds_since_last_response: 10 * 60, context_tokens: 30000, prompt_cache_likely_expired: true })
+      expect(await row()).toBe(COLD)
+    })
+
+    test('a restored five-minute ping receipt counts its five minutes', ON, async ($, on) => {
+      const clock = mock.clock(on, { now: START + 5 * MIN })
+      world(on, [], { store: saved() })
+      await $.session.start({ ...session, surface: 'desktop' })
+      await $.classic.SessionStart(resumed)
+      const row = await mount($)
+      await $.command.run(run('keepwarm', 'off'))
+      expect(await row()).toBe(WARM)
+      await clock.advance(4 * MIN - 1)
+      expect(await row()).toBe(WARM)
+      await clock.advance(1)
+      expect(await row()).toBe(COLD)
+    })
+
+    test('a restored ping the guard throws away after a model switch takes warm off the row at once', ON, async ($, on) => {
+      const clock = mock.clock(on, { now: START + 5 * MIN })
+      let model = receipt.model
+      const w = world(on, [], { store: saved(), model: () => model })
+      await $.session.start({ ...session, surface: 'desktop' })
+      await $.classic.SessionStart(resumed)
+      const row = await mount($)
+      await $.command.run(run('keepwarm', 'off'))
+      expect(await row()).toBe(WARM)
+      model = 'claude-opus-5-5'
+      expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold/)
+      expect(await row()).toBe(COLD)
+      // Nothing is left to go off at the lapse the ping had set.
+      const drawn = w.drawn.renders
+      await clock.advance(HOUR)
+      expect(w.drawn.renders).toBe(drawn)
+    })
   })
 
   describe('the redraw at the lapse is cancelled, and sends nothing', () => {
