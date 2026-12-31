@@ -199,6 +199,29 @@ export type State = {
    */
   modelSeq: number
   modelLanded: number
+  /**
+   * Bumped as anything begins that changes what the ping schedule rests on (the clock, the lifetime, the context size,
+   * the model, the budget): a prompt on its way to a turn, a main request, a main turn's end, a compaction, a /model
+   * switch, a ping timer firing, a conversation ending or being seated, resume fields. `settled` is the value it had
+   * when the state was last whole. Only a main turn's end with usage makes it whole, by reading that usage in and
+   * running to its last line with nothing else begun since and nothing else under way: it brings the context size, the
+   * lifetime, the clock, the budget and the model together. A ping changes less, so it keeps a whole state whole and mends no other. One that failed part
+   * way, was overtaken, or finished while another ran leaves the two apart until a turn ends clean. See settle.
+   */
+  epoch: number
+  settled: number
+  /** How many main turn ends and compactions of the main conversation are running their hook. */
+  settling: number
+  /**
+   * The model this conversation's cache was last written on: the one named by a main turn's end that settled.
+   * `lastModel` also follows a model that was only looked up, at a send that was then declined or as a ping timer
+   * fired, and that wrote nothing. Null until a turn of this conversation has ended in this process, and again from a
+   * /model switch: the cache of the model switched to is not this one, whatever it is priced at. `cacheVoid` holds
+   * from that switch until a main turn begins: a turn that was already running when the model was switched says
+   * nothing about the model switched to.
+   */
+  cachedModel: string | null
+  cacheVoid: boolean
   ctx: number
   compacted: boolean
   prefixReady: boolean
@@ -343,6 +366,11 @@ function priceOf(model: string | null, promptTokens: number): Price | null {
   // To the millionth of a dollar, so 0.2 at 1.1 is the 0.22 on the price list and not 0.22000000000000003.
   const at = (usd: number) => Math.round(usd * rate * 1e6) / 1e6
   return rate === 1 ? list : [at(list[0]), at(list[1]), at(list[2])]
+}
+
+/** Whether two ids are one model at one endpoint's rate: another spelling, such as a snapshot date, changes neither. */
+function samePrices(a: string | null, b: string | null): boolean {
+  return familyOf(a) === familyOf(b) && endpointRate(a) === endpointRate(b)
 }
 
 /** Whether the built-in row in use for this model is above list price, as a regional or GovCloud Bedrock id's is. */
@@ -908,6 +936,9 @@ export function resetForClear(s: State) {
   s.ctx = 0
   s.lastRequestAt = 0
   s.cache = null
+  s.epoch++
+  s.cachedModel = null
+  s.cacheVoid = false
   s.lastResponseAt = 0
   s.restoredPingAt = 0
   s.compacted = false
@@ -951,6 +982,7 @@ function resumedCache(s: State, e: ResumeFields, now: number): CacheReport | nul
 /** Applies a resumed session's fields to the state, with the price to show when it is cold. */
 export function seedFromResume(s: State, e: ResumeFields, now: number) {
   if (e.source !== 'resume' && e.source !== 'fork') return
+  s.epoch++
   if (typeof e.context_tokens === 'number' && e.context_tokens > 0) s.ctx = e.context_tokens
   if (typeof e.seconds_since_last_response === 'number') {
     s.lastResponseAt = now - e.seconds_since_last_response * 1000
@@ -1389,6 +1421,7 @@ async function seat($: EngineInterface, s: State, id?: string): Promise<number> 
   }
   s.sid = id ?? await $.session.id()
   s.endingSid = ''
+  s.epoch++
   setModel(s, await $.session.model())
   const sid = s.sid
   const seated = s.sessionUsage
@@ -1456,9 +1489,20 @@ async function arm($: EngineInterface, s: State) {
   updateStatus($, s, now)
 }
 
+/**
+ * A ping timer fired. A state that was whole is whole again once the ping has run to its end; one that was not stays
+ * open, since a ping brings no context size and no model: a turn's end that failed is not mended by a timer (settle).
+ */
 async function ping($: EngineInterface, s: State) {
   s.pending = null
   if (!s.deadline) return
+  const whole = s.settled === s.epoch
+  const epoch = ++s.epoch
+  await sendPing($, s)
+  if (whole) settle(s, epoch, null)
+}
+
+async function sendPing($: EngineInterface, s: State) {
   const tick = s.tick
   const modelSeq = ++s.modelSeq
   const model = await $.session.model()
@@ -1646,16 +1690,126 @@ function noRewriteText(s: State, now: number): string {
   return `No cold rewrite was detected in the reported usage. ${outcome}`
 }
 
-function armedText(s: State, now: number, windowMs: number, until?: number): string {
+/**
+ * What an arming reply can say of the pings ahead, if nothing else is sent in the window. `count` is the schedule run
+ * from now: the pings `due`, the ones the idle spending limit lets out (`sent`), how long the cache then lasts, and the
+ * price of a ping, a warm turn and a cold write. `spent`: this break's budget is used up, so none goes out before the
+ * next turn. `never`: one ping alone reaches the limit. `unknown`: pings may go out and cannot be counted.
+ */
+type PingPlan =
+  | { kind: 'count'; windowMs: number; due: number; sent: number; warmFor: number; aloneFor: number; each: number; warm: number; cold: number }
+  | { kind: 'never'; each: number }
+  | { kind: 'spent' }
+  | { kind: 'unknown' }
+
+/**
+ * Marks the state whole once a main turn's end has run to its last line, or keeps it whole after a ping: only if
+ * nothing else began since it did, and no turn's end, compaction or ping is still under way (State.epoch). `model` is
+ * the one a turn's end wrote the cache on: evidence from one that something overtook is not kept.
+ */
+function settle(s: State, epoch: number, model: string | null) {
+  if (epoch !== s.epoch || s.settling || s.inFlight) return
+  s.settled = epoch
+  if (model) s.cachedModel = model
+}
+
+/**
+ * Runs the schedule and the idle spending limit over a window, from what the mod already holds and with nothing sent.
+ * Null when there is nothing to count: no ping can go out, or the model has no price, so the limit stops none.
+ *
+ * It counts from now, with the state whole (State.epoch), and never from a turn that has not ended. What that turn leaves is
+ * that turn's to settle: the always switch it reads from the store every pane shares, Auto keepwarm's own window after
+ * a cold write, the model it runs on and the lifetime it reports. So a cache that is cold, or gone before the next ping
+ * can be sent, has no count. Nor has one where Claude Code reports nothing cached, the context size is not known, or
+ * the model is not known to be the one the cache was written for (`switched`: a ping then finds no cache to read).
+ *
+ * A ping is priced as the limit prices the next one (nextPingUsd), or at the bare cache read before there is a receipt;
+ * a later one can cost more, so this is an estimate.
+ */
+function pingPlan(s: State, now: number, windowMs: number, switched: boolean): PingPlan | null {
+  if (!pingsHold(s)) return null
+  const cold = coldUsd(s)
+  const warm = warmUsd(s)
+  if (cold == null || warm == null) return null
+  // Whole only if nothing has begun since the state last settled: whatever is under way began by bumping the epoch.
+  if (nothingCached(s) || s.ctx <= 0 || awaitingPrefix(s) || switched || s.settled !== s.epoch) return { kind: 'unknown' }
+  // As the timer decides it: a cache gone by the time the next ping can be sent, a cold one included, gets none.
+  const first = Math.max(1000, s.lastRequestAt + s.every - now)
+  if (!s.lastRequestAt || expiryOf(s) <= now + first || s.waitForTurn) return { kind: 'unknown' }
+  const due = windowMs > first ? Math.ceil((windowMs - first) / s.every) : 0
+  if (!due) return null
+  const each = nextPingUsd(s) ?? warm
+  // One ping with no price leaves this break's spend unknown, and the limit then stops nothing.
+  const spent = s.idleSpentUsd
+  let sent = 0
+  while (!s.skipping && sent < due) {
+    // The limit judges by a receipt, so with none yet the first ping goes out whatever it costs.
+    const judged = pingFloor > 0 && spent != null && (sent > 0 || s.warmReceipts.length > 0)
+    if (judged && reaches(spent + (sent + 1) * each, cold / pingFloor)) break
+    sent++
+  }
+  // After a skipped ping, or with no room for the next one, nothing goes out before the next turn starts a new budget;
+  // and a ping that alone reaches the limit is skipped on a new budget too.
+  if (!sent) return pingFloor > 0 && s.warmReceipts.length > 0 && reaches(each, cold / pingFloor) ? { kind: 'never', each } : { kind: 'spent' }
+  const aloneFor = expiryOf(s) - now
+  return { kind: 'count', windowMs, due, sent, warmFor: first + (sent - 1) * s.every + ttlOf(s), aloneFor, each, warm, cold }
+}
+
+/** How many of the pings due the idle spending limit lets out. */
+function allowsText({ due, sent }: { due: number; sent: number }): string {
+  return `the idle spending limit allows ${sent < due ? `${sent} of ${due} pings` : due === 1 ? 'the one ping' : `all ${due} pings`}`
+}
+
+/**
+ * What an arming reply says of the idle spending limit beside the window: how many pings it allows, or that they may
+ * stop sooner where that cannot be worked out. Where the limit leaves the cache cold before the window ends, or sends
+ * no ping at all, estimateText says so instead.
+ */
+function limitNote(plan: PingPlan | null, where = ''): string {
+  if (pingFloor <= 0 || !plan) return ''
+  if (plan.kind === 'unknown') return '; pings may stop sooner at the idle spending limit'
+  if (plan.kind !== 'count' || plan.warmFor <= plan.windowMs) return ''
+  return `; ${where}${allowsText(plan)}${plan.sent < plan.due ? ', enough to keep the cache warm until the window ends' : ''}`
+}
+
+/**
+ * What coming back at the end of the window costs with keepwarm (its pings and the send after them) against without it,
+ * to follow an arming reply; empty with nothing to count. Without keepwarm that send is warm too while the cache would
+ * still be alive by itself, so the pings are then all extra. Where the limit ends the pings early, the return is cold
+ * and the pings are spent on top.
+ */
+function estimateText(plan: PingPlan | null, now: number): string {
+  if (!plan || plan.kind === 'unknown') return ''
+  if (plan.kind === 'spent') return '.\nThis break has reached the idle spending limit, so no ping goes out until your next turn, which starts a new budget'
+  if (plan.kind === 'never') return `.\nEvery ping would be skipped: one, estimated at $${plan.each.toFixed(plan.each < 0.01 ? 4 : 2)}, already reaches the idle spending limit`
+  const { windowMs, due, sent, warmFor, each, warm, cold } = plan
+  const pings = `${sent} ping${sent === 1 ? '' : 's'}`
+  const spent = sent * each
+  // One precision for the whole estimate, finer when it comes to under a cent, and each difference is taken between the
+  // amounts as shown, so the line adds up.
+  const digits = spent + warm < 0.01 ? 4 : 2
+  const show = (usd: number) => '$' + usd.toFixed(digits)
+  const against = (usd: number) => {
+    const saved = Number((Number(cold.toFixed(digits)) - Number(usd.toFixed(digits))).toFixed(digits))
+    return saved > 0 ? `saving ${show(saved)}` : saved < 0 ? `costing ${show(-saved)} more` : 'the same'
+  }
+  const back = `estimated ${show(spent + warm)} (${pings} + warm turn) instead of ${show(cold)} (cold write), ${against(spent + warm)}`
+  const text = windowMs < plan.aloneFor ? `costs about ${show(spent)} extra (${pings}): the cache would still be warm at the end of the window without keepwarm`
+    : !(sent < due && warmFor <= windowMs) ? back
+    : `${allowsText(plan)}, so the cache is cold after ${fmtDuration(warmFor)}, at ${fmtClockTime(now + warmFor, now)}. ` +
+      `Back just before that: ${back}. At the end of the window: ${show(spent + cold)} (${pings} + cold write), ${against(spent + cold)}`
+  return `.\n${text[0]!.toUpperCase()}${text.slice(1)}`
+}
+
+function armedText(s: State, now: number, windowMs: number, plan: PingPlan | null, until?: number): string {
   const on = `keepwarm on ${until === undefined ? `for ${fmtDuration(windowMs)}` : `until ${fmtClockTime(until, now)} (${fmtDuration(windowMs)})`}`
   if (!pingsHold(s)) return `${on}, but no ping will go out: ${shortLifeText(s)}. A period under ${ttlLabel(s)} does, such as /keepwarm 30m every 4m`
   const every = s.every
   const delay = s.lastRequestAt && !awaitingPrefix(s) && !isCold(s, now) ? Math.max(1000, s.lastRequestAt + s.every - now) : every
   if (windowMs <= delay) return `${on}. At the current timing, the window ends before a ping is due; use a longer window or a shorter every period`
-  if (isCold(s, now)) return `${on}. The cache is cold now, so the first ping comes ${fmtDuration(every)} after the next turn` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
-  if (s.lastRequestAt && !awaitingPrefix(s) && lapsesFirst(s)) return `${on}. The cache lapses in ${fmtDuration(expiryOf(s) - now)}, before a ping is due, so the first ping comes ${fmtDuration(every)} after the next turn` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
-  return `${on}, a ping ${fmtDuration(every)} after each idle stretch keeps the cache read, not re-written` +
-    (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '')
+  if (isCold(s, now)) return `${on}. The cache is cold now, so the first ping comes ${fmtDuration(every)} after the next turn` + limitNote(plan)
+  if (s.lastRequestAt && !awaitingPrefix(s) && lapsesFirst(s)) return `${on}. The cache lapses in ${fmtDuration(expiryOf(s) - now)}, before a ping is due, so the first ping comes ${fmtDuration(every)} after the next turn` + limitNote(plan)
+  return `${on}, a ping ${fmtDuration(every)} after each idle stretch keeps the cache read, not re-written` + limitNote(plan)
 }
 
 // A /keepwarm off after `offs` was read wins: the window it cancelled is not written back. A caller that awaited
@@ -1746,7 +1900,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, epoch: 0, settled: -1, settling: 0, cachedModel: null, cacheVoid: false, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, coldResume: null, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -1957,6 +2111,11 @@ export const register: Register = (on, options) => {
   // After a /model switch the row quotes what the guard would ask about: the new model at the lifetime in force. The
   // guard reads the model for itself at the send, so nothing else is written here.
   on('classic.PostModelSwitch', async ($, e, next) => {
+    if (!e.agent_id && (e.session_id === undefined || e.session_id === s.sid)) {
+      s.epoch++
+      s.cachedModel = null
+      s.cacheVoid = true
+    }
     if (s.coldResume && !e.agent_id && (e.session_id === undefined || e.session_id === s.sid)) {
       s.coldResume = { tokens: s.ctx, usd: coldUsd(s, e.to_model) }
       paint($, s, await $.clock.now())
@@ -2017,6 +2176,13 @@ export const register: Register = (on, options) => {
     // A time can still be refused below, and a refused one must not have overtaken anything: it is accepted there.
     let command = mode === 'status' || time ? null : accept()
     await reseat($, s)
+    // The model a ping would run on: a /model since the last turn changed it and wrote nothing here. Read before the
+    // window is opened, so the reply still follows the command's last wait.
+    const engineModel = mode === 'off' || mode === 'status' ? null : await Promise.resolve($.session.model()).catch(() => null)
+    // A lookup that fails or names no model confirms nothing: a ping that reads none prices no receipt, and the limit
+    // then stops nothing. The model held prices the figures, and it can be one that was only looked up, so the cache's
+    // own model is asked for as well: a /model switch clears that one as it lands, also after this read.
+    const switched = () => !engineModel || !samePrices(engineModel, s.lastModel) || !samePrices(engineModel, s.cachedModel)
     let now = await $.clock.now()
     if (command !== null && command !== s.commandGen) return { text: superseded }
     // Each reply below is written after the command's last wait, with nothing awaited in between, and says what holds
@@ -2029,7 +2195,8 @@ export const register: Register = (on, options) => {
       if (!s.deadline) return { text: s.stopped ? `keepwarm stopped: ${s.stopped}` : 'keepwarm is off: a window ran out while this command ran, so none is open' }
       if (!opened) return { text: 'keepwarm is on, but not as typed: a different window was opened while this command ran; /keepwarm status shows it' }
       const rolls = rolling && s.always && (window < s.alwaysMs || every !== PING_AFTER_MS)
-      return { text: armedText(s, now, window, until) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') }
+      const plan = pingPlan(s, now, window, switched())
+      return { text: armedText(s, now, window, plan, until) + (rolls ? `. Always is on, so your next turn makes it at least ${fmtDuration(s.alwaysMs)} at one ping per ${fmtDuration(PING_AFTER_MS)}` : '') + estimateText(plan, now) }
     }
     if (words[0] === 'off') {
       const wasAlways = s.always
@@ -2045,7 +2212,7 @@ export const register: Register = (on, options) => {
       // Before any await: a turn finishing meanwhile may have read the old setting, and must renew with this one instead.
       const alwaysGen = ++s.alwaysGen
       // The default window is still stored as true, which every version reads.
-      await Promise.all([
+      const [, opened] = await Promise.all([
         persist($, s, KEY_ALWAYS, windowMs === DEFAULT_WINDOW_MS ? true : windowMs),
         startWindow($, s, windowMs, PING_AFTER_MS),
       ])
@@ -2054,7 +2221,12 @@ export const register: Register = (on, options) => {
       const cold = command !== s.commandGen ? ''
         : !pingsHold(s, PING_AFTER_MS) ? `. No ping goes out here: ${shortLifeText(s, PING_AFTER_MS)}`
         : isCold(s, now) ? `. The cache is cold now, so the first ping comes ${fmtDuration(s.every)} after the next turn` : ''
-      return { text: `keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}` + (pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : '') }
+      // The figures are for the window this command opened; with another one open they would describe neither. The
+      // store write beside it can come back last, and a ping that failed meanwhile has stopped the window.
+      const own = opened && command === s.commandGen && s.deadline > 0
+      const plan = own ? pingPlan(s, now, windowMs, switched()) : null
+      const limit = own ? limitNote(plan, 'in this session ') : pingFloor > 0 && coldUsd(s) != null ? '; pings may stop sooner at the idle spending limit' : ''
+      return { text: `keepwarm always on: every session is armed for up to ${fmtDuration(windowMs)} after its last turn; /keepwarm off turns it off for good${cold}${limit}${estimateText(plan, now)}` }
     }
     if (!words.length) return armed(await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS), false)
     if (words[0] !== 'status') {
@@ -2133,6 +2305,9 @@ export const register: Register = (on, options) => {
     if (e.origin.kind === 'plugin') return next(e)
     await reseat($, s)
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
+    // A prompt on its way is a turn that has not ended (State.epoch); one that is dropped leaves the state open until
+    // the next turn's end.
+    s.epoch++
     const submitSid = s.sid
     if (s.restoredPingAt && s.lastRequestAt === s.restoredPingAt) {
       const sid = s.sid
@@ -2140,6 +2315,7 @@ export const register: Register = (on, options) => {
       const model = await $.session.model()
       if (s.sid !== sid) return { drop: MOVED_TEXT }
       if (s.lastRequestAt === restored && model !== s.lastModel) {
+        s.epoch++
         s.lastRequestAt = s.lastResponseAt
         s.restoredPingAt = 0
       }
@@ -2282,11 +2458,15 @@ export const register: Register = (on, options) => {
     let requestAt = 0
     if (!e.agentId) {
       s.mainSeq++
+      s.epoch++
       await reseat($, s)
       sid = s.sid
       gen = s.gen
       // Capture the off count before the clock read; an off during that read must still defeat automatic arming.
-      if (e.index === 0) s.turnOffs = s.offs
+      if (e.index === 0) {
+        s.turnOffs = s.offs
+        s.cacheVoid = false
+      }
       const now = await $.clock.now()
       if (s.sid !== sid) return yield* next(e)
       // A compaction leaves a summary where tens of messages were; a rewind takes a few off. A request over fewer than half the
@@ -2336,173 +2516,202 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    const sid = s.sid
-    const sessionUsage = s.sessionUsage
-    // What this turn's own requests left is taken now, before anything waits: a turn that completes while this one
-    // reads the engine would otherwise score these receipts, or find them cleared.
-    const writes = e.agentId ? null : s.stepWrites
-    const sentCold = !e.agentId && s.coldWritePending
-    if (!e.agentId) {
-      s.stepWrites = null
-      s.coldWritePending = false
-    }
-    // The plan figures are dated by the last main request that reported usage, taken now before a later turn's step
-    // replaces it; without one, by the turn's start.
-    const stepAt = s.planStepAt
-    if (!e.agentId) s.planStepAt = 0
-    const turnSeq = e.agentId ? 0 : ++s.mainSeq
-    // The model this turn ran on is a fact as the turn ends, so it is written now (State.modelSeq).
-    if (!e.agentId && e.usage?.model) setModel(s, e.usage.model)
-    // The lifetime this turn's write is priced at if a later turn's end is read first (see `overtaken` below).
-    const endTtl = ttlOf(s)
-    // A /keepwarm typed after this turn ended is newer than anything the turn decides: its window is not replaced.
-    const commands = s.commandGen
-    const r = await next(e)
-    if (e.agentId || s.sid !== sid || s.sessionUsage !== sessionUsage) return r
-    if (e.usage) {
-      sessionUsage.read += e.usage.cache_read_input_tokens
-      sessionUsage.written += e.usage.cache_creation_input_tokens
-    }
-    // An off at any point in this turn wins over every window the turn would open; a host that raised no
-    // step falls back to the count at completion.
-    const offs = s.turnOffs ?? s.offs
-    s.turnOffs = null
-    const now = await $.clock.now()
-    if (s.sid !== sid) return r
-    // A sleeping host may deliver this turn before the expired window's timer.
-    if (s.deadline && now >= s.deadline) await stop($, s, null)
-    if (s.sid !== sid) return r
-    // turn.step stamps the exact request time; when no step of this turn did, the turn's end is the floor.
-    // A turn aborted before it sent anything touched no cache, so it leaves the clock alone.
-    if ((e.usage || !e.isAborted) && now - s.lastRequestAt > e.durationMs) s.lastRequestAt = now
-    if (e.usage || (!e.isAborted && e.reason !== 'error')) s.lastResponseAt = now
-    const compacted = s.compacted
-    const prevContext = compacted ? s.preCompactCtx : s.ctx
-    if (s.prefixReady || e.usage || (!e.isAborted && e.reason !== 'error')) {
-      s.compacted = false
-      s.prefixReady = false
-      s.preCompactCtx = 0
-    }
-    if (s.lastRequestAt) s.resumedAt = 0
-    s.waitForTurn = false
-    if (e.usage || (!e.isAborted && e.reason !== 'error')) {
-      // For a host that raised no step.
-      dropColdResume($, s, now)
-      s.skipping = false
-      s.skipSaid = false
-      s.idleSpentUsd = 0
-      s.idleGen++
-    }
-    s.ackedAt = 0
-    // Always covers a break within the idle budget and its window (six hours unless set otherwise) after a turn
-    // that reached the cache (a turn that failed before any response touched nothing, and its cache may be cold): a
-    // window of at least that length at the default period, which brings back a stopped window and replaces a shorter
-    // one or a testing period. Another session's /keepwarm off or /keepwarm always changes the shared switch and its
-    // window, so every such turn reads them.
-    if (e.usage) {
-      const gen = s.alwaysGen
-      const read = ++s.alwaysRead
-      const shared = s.storeWrites.has(KEY_ALWAYS) ? (s.always ? s.alwaysMs : 0) : alwaysWindow(await $.store.get(KEY_ALWAYS))
-      if (s.sid !== sid) return r
-      // A /keepwarm always during the read set the switch and window itself; the read is older, so it is dropped. So
-      // is one that began before a later turn's read, which has already been applied.
-      const latest = read > s.alwaysLanded
-      if (latest) s.alwaysLanded = read
-      if (latest && s.offs === offs && s.alwaysGen === gen) {
-        s.always = shared > 0
-        if (shared) s.alwaysMs = shared
+    // A main turn's end is under way from here to the hook's last line, however it returns, and the state is whole
+    // again there if nothing else began meanwhile (State.epoch).
+    const epoch = e.agentId ? 0 : ++s.epoch
+    if (!e.agentId) s.settling++
+    // Whether this turn's usage read came back, and whether the hook then reached its last line.
+    let read = false
+    let whole = false
+    try {
+      const sid = s.sid
+      const sessionUsage = s.sessionUsage
+      // What this turn's own requests left is taken now, before anything waits: a turn that completes while this one
+      // reads the engine would otherwise score these receipts, or find them cleared.
+      const writes = e.agentId ? null : s.stepWrites
+      const sentCold = !e.agentId && s.coldWritePending
+      if (!e.agentId) {
+        s.stepWrites = null
+        s.coldWritePending = false
       }
-      // A turn whose read was not the latest leaves the renewal to the turn whose read was.
-      if (latest && s.always) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS, offs, gen)
-      if (s.sid !== sid) return r
-    }
-    const u = e.usage
-    if (u) {
-      // Kept for this turn's receipt: a later turn on another model can end while the usage read below is out.
-      const turnModel = u.model || s.lastModel
-      tellUnpriced($, s)
-      const prev = prevContext
-      // A turn's usage is its responses summed, so a ten-step turn reports ten
-      // reads of the context. The live window is the engine's figure; the sum
-      // is only the fallback for a host that reports no tokens.
-      const written = u.cache_creation_input_tokens
-      const planAt = stepAt || now - e.durationMs
-      // A read is numbered as it begins, since that is when Claude Code's figures are taken, and its figures are kept
-      // the moment it returns: they are the account's, so a conversation that changed meanwhile still keeps them.
-      const planSeq = ++s.planSeq
-      const cacheSeq = ++s.usageSeq
-      const cacheAsOf = s.lastRequestAt
-      // A turn that waited while a later turn's end began its read is not the one this read describes (State.turnLanded).
-      const overtaken = turnSeq < s.turnLanded
-      if (!overtaken) s.turnLanded = turnSeq
-      const usage = await $.session.usage()
-      // Nothing else was sent since this turn ended: the latest miss in this read is the turn's own (State.mainSeq).
-      const alone = s.mainSeq === turnSeq
-      s.plan = planAfter(s.plan, usage.rateLimits, planAt, planSeq)
-      const live = usage.context.tokens
-      // The tally object is new for each conversation: it tells one left and come back to during the read from this one.
-      if (s.sid !== sid || s.sessionUsage !== sessionUsage) return r
-      // An older turn's read landing after a newer one's must not bring back the report or the smaller context it
-      // saw: the guard stays quiet under 50,000 tokens. Its own write is still scored, at the lifetime its own read named.
-      // An overtaken turn's read is still the latest look at the engine, so the report and the live context size it
-      // brings are kept like any read's. What is the turn's own is not the newest: its summed usage is no context
-      // size for now, its write is scored at the lifetime known when it ended, and it opens a window only while no
-      // later turn's end has taken its read and that lifetime holds a ping (see `wanted` and `extend` below).
-      const freshest = cacheSeq >= s.usageLanded
-      // Whether this turn may open a window is a question of turns, not of reads (State.turnEnded): an overtaken
-      // turn's read lands with the higher number and must not take the window from the turn that overtook it, and a
-      // turn whose read comes back before a later turn's is still the latest to have ended.
-      const latestTurn = turnSeq >= s.turnEnded
-      if (turnSeq > s.turnEnded) s.turnEnded = turnSeq
-      const turnTtl = overtaken ? endTtl : cacheReport(usage, cacheAsOf)?.ttlMs ?? ttlOf(s)
-      keepCacheReport(s, usage, cacheAsOf, cacheSeq)
-      if (freshest && (!overtaken || (live && live > 0))) {
-        s.usageLanded = cacheSeq
-        s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
+      // The plan figures are dated by the last main request that reported usage, taken now before a later turn's step
+      // replaces it; without one, by the turn's start.
+      const stepAt = s.planStepAt
+      if (!e.agentId) s.planStepAt = 0
+      const turnSeq = e.agentId ? 0 : ++s.mainSeq
+      // The model this turn ran on is a fact as the turn ends, so it is written now (State.modelSeq).
+      if (!e.agentId && e.usage?.model) setModel(s, e.usage.model)
+      // The lifetime this turn's write is priced at if a later turn's end is read first (see `overtaken` below).
+      const endTtl = ttlOf(s)
+      // A /keepwarm typed after this turn ended is newer than anything the turn decides: its window is not replaced.
+      const commands = s.commandGen
+      const r = await next(e)
+      if (e.agentId || s.sid !== sid || s.sessionUsage !== sessionUsage) return r
+      if (e.usage) {
+        sessionUsage.read += e.usage.cache_read_input_tokens
+        sessionUsage.written += e.usage.cache_creation_input_tokens
       }
-      // After compaction, only the preceding requests can prove a rewrite. Summed usage cannot separate the summary.
-      const write = writes ? writes.tokens : compacted ? 0 : rewrittenTokens(prev, u.cache_read_input_tokens, written)
-      // With no per-request receipts this is a conservative estimate: later reads can hide an earlier rewrite.
-      const rewrote = writes ? writes.largest : write
-      const full = prev > 20000 && rewrote >= 0.5 * prev
-      if (full || (sentCold && write > 0)) {
-        // Priced per request when the steps reported usage; otherwise at the tier of the context the comeback re-sent.
-        const price = priceOf(turnModel, prev || s.ctx)
-        const usd = writes ? writes.priced ? writes.usd + writes.plainUsd * (turnTtl === SHORT_TTL_MS ? SHORT_WRITE_SHARE : 1) : null : price ? write * paidWriteRate(turnTtl, price, u) / 1e6 : null
-        const causes = alone ? missCauses(usage) : null
-        s.misses.push({ at: now, seq: turnSeq, tokens: write, usd, causes })
-        // With always on, its own window governs renewal, shorter than three hours or not; the guard promised that one.
-        // A window that could send no ping is not opened: the report just kept names the lifetime this turn wrote.
-        // A turn whose usage read comes back after a later turn's says nothing about the cache now, so it opens none.
-        // While the later turn's read is still out, the earlier turn may still open one (State.turnEnded).
-        const wanted = latestTurn && autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs && s.commandGen === commands
-        // An overtaken turn read a later turn's report, so the lifetime known when it ended must hold a ping too.
-        const extend = wanted && pingsHold(s) && (!overtaken || s.every < endTtl)
-        const armed = extend && await startWindow($, s, AUTO_WARM_MS, s.every, offs, s.alwaysGen, sid)
+      // An off at any point in this turn wins over every window the turn would open; a host that raised no
+      // step falls back to the count at completion.
+      const offs = s.turnOffs ?? s.offs
+      s.turnOffs = null
+      const now = await $.clock.now()
+      if (s.sid !== sid) return r
+      // A sleeping host may deliver this turn before the expired window's timer.
+      if (s.deadline && now >= s.deadline) await stop($, s, null)
+      if (s.sid !== sid) return r
+      // turn.step stamps the exact request time; when no step of this turn did, the turn's end is the floor.
+      // A turn aborted before it sent anything touched no cache, so it leaves the clock alone.
+      if ((e.usage || !e.isAborted) && now - s.lastRequestAt > e.durationMs) s.lastRequestAt = now
+      if (e.usage || (!e.isAborted && e.reason !== 'error')) s.lastResponseAt = now
+      const compacted = s.compacted
+      const prevContext = compacted ? s.preCompactCtx : s.ctx
+      if (s.prefixReady || e.usage || (!e.isAborted && e.reason !== 'error')) {
+        s.compacted = false
+        s.prefixReady = false
+        s.preCompactCtx = 0
+      }
+      if (s.lastRequestAt) s.resumedAt = 0
+      s.waitForTurn = false
+      if (e.usage || (!e.isAborted && e.reason !== 'error')) {
+        // For a host that raised no step.
+        dropColdResume($, s, now)
+        s.skipping = false
+        s.skipSaid = false
+        s.idleSpentUsd = 0
+        s.idleGen++
+      }
+      s.ackedAt = 0
+      // Always covers a break within the idle budget and its window (six hours unless set otherwise) after a turn
+      // that reached the cache (a turn that failed before any response touched nothing, and its cache may be cold): a
+      // window of at least that length at the default period, which brings back a stopped window and replaces a shorter
+      // one or a testing period. Another session's /keepwarm off or /keepwarm always changes the shared switch and its
+      // window, so every such turn reads them.
+      if (e.usage) {
+        const gen = s.alwaysGen
+        const read = ++s.alwaysRead
+        const shared = s.storeWrites.has(KEY_ALWAYS) ? (s.always ? s.alwaysMs : 0) : alwaysWindow(await $.store.get(KEY_ALWAYS))
         if (s.sid !== sid) return r
-        const cause = causeText(causes)
-        $.ui.log(`cold write of ${fmtTok(write)} tokens paid (${fmtUsd(usd)}).` + (cause ? ` ${cause}.` : '') +
-          (wanted && !pingsHold(s) ? ` Keepwarm was not armed: ${shortLifeText(s)}.` : '') +
-          (armed ? pingFloor > 0 ? ` Keepwarm armed for up to ${fmtDuration(AUTO_WARM_MS)}` + (coldUsd(s) == null ? '' : '; pings may stop sooner at the idle spending limit') + '. /keepwarm off to stop.' : ` Keeping the cache warm for ${fmtDuration(AUTO_WARM_MS)} so it is not paid again today; /keepwarm off to stop.` : ''))
-      } else if (sentCold && write === 0) $.ui.log(noRewriteText(s, now))
+        // A /keepwarm always during the read set the switch and window itself; the read is older, so it is dropped. So
+        // is one that began before a later turn's read, which has already been applied.
+        const latest = read > s.alwaysLanded
+        if (latest) s.alwaysLanded = read
+        if (latest && s.offs === offs && s.alwaysGen === gen) {
+          s.always = shared > 0
+          if (shared) s.alwaysMs = shared
+        }
+        // A turn whose read was not the latest leaves the renewal to the turn whose read was.
+        if (latest && s.always) await startWindow($, s, Math.max(s.alwaysMs, s.deadline - now), PING_AFTER_MS, offs, gen)
+        if (s.sid !== sid) return r
+      }
+      const u = e.usage
+      if (u) {
+        // Kept for this turn's receipt: a later turn on another model can end while the usage read below is out.
+        const turnModel = u.model || s.lastModel
+        tellUnpriced($, s)
+        const prev = prevContext
+        // A turn's usage is its responses summed, so a ten-step turn reports ten
+        // reads of the context. The live window is the engine's figure; the sum
+        // is only the fallback for a host that reports no tokens.
+        const written = u.cache_creation_input_tokens
+        const planAt = stepAt || now - e.durationMs
+        // A read is numbered as it begins, since that is when Claude Code's figures are taken, and its figures are kept
+        // the moment it returns: they are the account's, so a conversation that changed meanwhile still keeps them.
+        const planSeq = ++s.planSeq
+        const cacheSeq = ++s.usageSeq
+        const cacheAsOf = s.lastRequestAt
+        // A turn that waited while a later turn's end began its read is not the one this read describes (State.turnLanded).
+        const overtaken = turnSeq < s.turnLanded
+        if (!overtaken) s.turnLanded = turnSeq
+        const usage = await $.session.usage()
+        // Nothing else was sent since this turn ended: the latest miss in this read is the turn's own (State.mainSeq).
+        const alone = s.mainSeq === turnSeq
+        s.plan = planAfter(s.plan, usage.rateLimits, planAt, planSeq)
+        const live = usage.context.tokens
+        // The tally object is new for each conversation: it tells one left and come back to during the read from this one.
+        if (s.sid !== sid || s.sessionUsage !== sessionUsage) return r
+        // An older turn's read landing after a newer one's must not bring back the report or the smaller context it
+        // saw: the guard stays quiet under 50,000 tokens. Its own write is still scored, at the lifetime its own read named.
+        // An overtaken turn's read is still the latest look at the engine, so the report and the live context size it
+        // brings are kept like any read's. What is the turn's own is not the newest: its summed usage is no context
+        // size for now, its write is scored at the lifetime known when it ended, and it opens a window only while no
+        // later turn's end has taken its read and that lifetime holds a ping (see `wanted` and `extend` below).
+        const freshest = cacheSeq >= s.usageLanded
+        // Whether this turn may open a window is a question of turns, not of reads (State.turnEnded): an overtaken
+        // turn's read lands with the higher number and must not take the window from the turn that overtook it, and a
+        // turn whose read comes back before a later turn's is still the latest to have ended.
+        const latestTurn = turnSeq >= s.turnEnded
+        if (turnSeq > s.turnEnded) s.turnEnded = turnSeq
+        const turnTtl = overtaken ? endTtl : cacheReport(usage, cacheAsOf)?.ttlMs ?? ttlOf(s)
+        keepCacheReport(s, usage, cacheAsOf, cacheSeq)
+        if (freshest && (!overtaken || (live && live > 0))) {
+          s.usageLanded = cacheSeq
+          s.ctx = live && live > 0 ? live : u.input_tokens + u.cache_read_input_tokens + written
+        }
+        read = true
+        // After compaction, only the preceding requests can prove a rewrite. Summed usage cannot separate the summary.
+        const write = writes ? writes.tokens : compacted ? 0 : rewrittenTokens(prev, u.cache_read_input_tokens, written)
+        // With no per-request receipts this is a conservative estimate: later reads can hide an earlier rewrite.
+        const rewrote = writes ? writes.largest : write
+        const full = prev > 20000 && rewrote >= 0.5 * prev
+        if (full || (sentCold && write > 0)) {
+          // Priced per request when the steps reported usage; otherwise at the tier of the context the comeback re-sent.
+          const price = priceOf(turnModel, prev || s.ctx)
+          const usd = writes ? writes.priced ? writes.usd + writes.plainUsd * (turnTtl === SHORT_TTL_MS ? SHORT_WRITE_SHARE : 1) : null : price ? write * paidWriteRate(turnTtl, price, u) / 1e6 : null
+          const causes = alone ? missCauses(usage) : null
+          s.misses.push({ at: now, seq: turnSeq, tokens: write, usd, causes })
+          // With always on, its own window governs renewal, shorter than three hours or not; the guard promised that one.
+          // A window that could send no ping is not opened: the report just kept names the lifetime this turn wrote.
+          // A turn whose usage read comes back after a later turn's says nothing about the cache now, so it opens none.
+          // While the later turn's read is still out, the earlier turn may still open one (State.turnEnded).
+          const wanted = latestTurn && autoWarm && !s.always && s.deadline < now + AUTO_WARM_MS && s.offs === offs && s.commandGen === commands
+          // An overtaken turn read a later turn's report, so the lifetime known when it ended must hold a ping too.
+          const extend = wanted && pingsHold(s) && (!overtaken || s.every < endTtl)
+          const armed = extend && await startWindow($, s, AUTO_WARM_MS, s.every, offs, s.alwaysGen, sid)
+          if (s.sid !== sid) return r
+          const cause = causeText(causes)
+          $.ui.log(`cold write of ${fmtTok(write)} tokens paid (${fmtUsd(usd)}).` + (cause ? ` ${cause}.` : '') +
+            (wanted && !pingsHold(s) ? ` Keepwarm was not armed: ${shortLifeText(s)}.` : '') +
+            (armed ? pingFloor > 0 ? ` Keepwarm armed for up to ${fmtDuration(AUTO_WARM_MS)}` + (coldUsd(s) == null ? '' : '; pings may stop sooner at the idle spending limit') + '. /keepwarm off to stop.' : ` Keeping the cache warm for ${fmtDuration(AUTO_WARM_MS)} so it is not paid again today; /keepwarm off to stop.` : ''))
+        } else if (sentCold && write === 0) $.ui.log(noRewriteText(s, now))
+      }
+      await arm($, s)
+      // A turn that brought no usage, an aborted one, read nothing in: it mends no state left open before it.
+      whole = read
+      return r
+    } finally {
+      if (!e.agentId) {
+        s.settling--
+        // A hook that returned early, for a conversation that changed under it, that failed, or that had no usage to
+        // read in settles nothing.
+        if (whole) settle(s, epoch, s.cacheVoid ? null : e.usage?.model ?? null)
+      }
     }
-    await arm($, s)
-    return r
   })
 
   on('session.compact', async ($, e, next) => {
     const sid = s.sid
-    const r = await next(e)
-    if (!e.agentId && e.trigger !== 'precompute' && r.skip === undefined && s.sid === sid) {
-      markCompacted($, s)
-      // Between turns nothing is left to score, and the next turn's summary write is not a cold write.
-      s.ctx = 0
-      const shown = s.coldResume !== null
-      s.coldResume = null
-      disarm(s)
-      await arm($, s)
-      if (shown) updateStatus($, s, await $.clock.now())
+    // A compaction of the main conversation resets the prefix as it lands: it is under way while it runs (State.epoch).
+    const own = !e.agentId && e.trigger !== 'precompute'
+    if (own) {
+      s.epoch++
+      s.settling++
     }
-    return r
+    try {
+      const r = await next(e)
+      if (own && r.skip === undefined && s.sid === sid) {
+        markCompacted($, s)
+        // Between turns nothing is left to score, and the next turn's summary write is not a cold write.
+        s.ctx = 0
+        const shown = s.coldResume !== null
+        s.coldResume = null
+        disarm(s)
+        await arm($, s)
+        if (shown) updateStatus($, s, await $.clock.now())
+      }
+      return r
+    } finally {
+      if (own) s.settling--
+    }
   })
 }

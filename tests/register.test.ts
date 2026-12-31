@@ -4151,7 +4151,7 @@ describe('always, from the PR review', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     const r = await $.command.run(run('keepwarm', '48h every 2m'))
-    expect(r.text).toMatch(/Always is on, so your next turn makes it at least 6h00m at one ping per 50m$/)
+    expect(r.text).toMatch(/Always is on, so your next turn makes it at least 6h00m at one ping per 50m\.\n/)
     await $.turn.complete(turn())
     expect(store.get('deadline:S1')).toBe(START + 48 * HOUR)
     expect(store.has('every:S1')).toBe(false)
@@ -7330,7 +7330,7 @@ describe('the cache lifetime Claude Code reports', () => {
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(0)
     expect(w.status.at(-1)).toMatch(/^keepwarm 5h10m left · no pings: this cache lasts 5m, and a ping every 50m cannot hold it/)
-    expect((await $.command.run(run('keepwarm', 'always'))).text).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good. No ping goes out here: this cache lasts 5m, and a ping every 50m cannot hold it; pings may stop sooner at the idle spending limit')
+    expect((await $.command.run(run('keepwarm', 'always'))).text).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good. No ping goes out here: this cache lasts 5m, and a ping every 50m cannot hold it')
   })
 
   test('a report naming five minutes while a ping timer waits cancels that ping', async ($, on) => {
@@ -10514,5 +10514,753 @@ describe('/cache-tax prune', () => {
     await $.session.start(session)
     expect((await $.command.run(run('cache-tax', 'prune all'))).text).toBe('/cache-tax prune takes no other words; nothing was removed')
     expect(store.has('deadline:a')).toBe(true)
+  })
+})
+
+describe('the estimate in the arming reply', () => {
+  const OPUS = 'claude-opus-5'
+  // $0.10 to read and $2.00 to write again, so the default budget for a break is $1.00.
+  const small = (model = OPUS, tokens = 200000) => turn({ usage: usage({ model, input_tokens: 0, cache_read_input_tokens: tokens, cache_creation_input_tokens: 0 }) })
+  // A ping that bills its cache read alone, so receipts and the bare read rate agree.
+  const read: ForkAnswer = { read: 200000, write: 0, input: 0, out: 0 }
+  const arm = async ($: Engine, args: string) => (await $.command.run(run('keepwarm', args))).text ?? ''
+  // Holds the next write of the window's deadline, and says when that write has begun.
+  const heldWrite = () => {
+    let next: { entered: ReturnType<typeof latch>; release: ReturnType<typeof latch> } | null = null
+    return {
+      gate: async (op: 'get' | 'set' | 'delete', key: string) => {
+        if (!next || op !== 'set' || key !== 'deadline:S1') return
+        const { entered, release } = next
+        next = null
+        entered.open()
+        await release.wait
+      },
+      hold: () => {
+        const entered = latch(), release = latch()
+        next = { entered, release }
+        return { entered: entered.wait, release: () => release.open() }
+      },
+    }
+  }
+  const coldPaid = () => turn({ usage: usage({ model: OPUS, input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) })
+
+  test('every ping due fits: the reply names the limit, and those pings go out', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; the idle spending limit allows all 7 pings.\nEstimated $0.80 (7 pings + warm turn) instead of $2.00 (cold write), saving $1.20')
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(7)
+  })
+
+  test('part way into a break it counts from the last request', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(20).fill(warm))
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(20 * MIN)
+    expect(await arm($, '5h30m')).toMatch(/allows all 6 pings\.\nEstimated \$0\.35 \(6 pings \+ warm turn\) instead of \$4\.01 \(cold write\), saving \$3\.66$/)
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(6)
+  })
+
+  test('the limit ends a long window early: when, that the cache is cold after, and what the end of the window costs', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const text = await arm($, '24h')
+    const cold = fmtClockTime(START + 8.5 * HOUR, START)
+    expect(text).toBe('keepwarm on for 24h00m, a ping 50m after each idle stretch keeps the cache read, not re-written.\n' +
+      `The idle spending limit allows 9 of 28 pings, so the cache is cold after 8h30m, at ${cold}. Back just before that: estimated $1.00 (9 pings + warm turn) instead of $2.00 (cold write), saving $1.00. ` +
+      'At the end of the window: $2.90 (9 pings + cold write), costing $0.90 more')
+    await clock.advance(8.5 * HOUR - 1)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/^State: warm/m)
+    await clock.advance(1)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/^State: COLD/m)
+    await clock.advance(24 * HOUR)
+    expect(w.forks.length).toBe(9)
+  })
+
+  test('a limit that stops only the last ping leaves the cache warm to the end of the window', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    // The ninth ping goes out at 7h30m and holds until 8h30m; the tenth would be due at 8h20m.
+    expect(await arm($, '8h25m')).toMatch(/; the idle spending limit allows 9 of 10 pings, enough to keep the cache warm until the window ends\.\nEstimated \$1\.00 \(9 pings \+ warm turn\) instead of \$2\.00/)
+    await clock.advance(8 * HOUR + 24 * MIN)
+    expect(w.forks.length).toBe(9)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/^State: warm/m)
+  })
+
+  test('counts what this break already spent, and says so when its budget is used up', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await arm($, '6h')
+    await clock.advance(5 * HOUR)
+    expect(w.forks.length).toBe(6)
+    expect(await arm($, '24h')).toMatch(/\nThe idle spending limit allows 3 of 28 pings, so the cache is cold after 3h30m, at /)
+    // The ninth ping went out at 7h30m; at 8h25m the tenth has been skipped and the cache has five minutes left.
+    await clock.advance(3 * HOUR + 25 * MIN)
+    expect(w.forks.length).toBe(9)
+    // What the next turn's budget allows is not forecast: that turn settles the window it runs in.
+    const spent = ', a ping 50m after each idle stretch keeps the cache read, not re-written.\nThis break has reached the idle spending limit, so no ping goes out until your next turn, which starts a new budget'
+    expect(await arm($, '6h')).toBe(`keepwarm on for 6h00m${spent}`)
+    expect(await arm($, '24h')).toBe(`keepwarm on for 24h00m${spent}`)
+    await clock.advance(4 * MIN)
+    expect(w.forks.length).toBe(9)
+    await $.turn.complete(small())
+    await clock.advance(23 * HOUR)
+    expect(w.forks.length).toBe(18)
+  })
+
+  test('a cold cache gets no figure, and the count is there once the next turn is in', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await clock.advance(2 * HOUR)
+    expect(await arm($, '24h')).toBe('keepwarm on for 24h00m. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(small())
+    expect(await arm($, '24h')).toMatch(/\nThe idle spending limit allows 9 of 28 pings, so the cache is cold after 8h30m, at /)
+    await clock.advance(24 * HOUR)
+    expect(w.forks.length).toBe(9)
+  })
+
+  // The first of the two cases found in the review of #118.
+  test('a window the cache outlives by itself costs extra, and one it does not saves', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [read, read], { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    expect(await arm($, '55m')).toMatch(/; the idle spending limit allows the one ping\.\nCosts about \$0\.10 extra \(1 ping\): the cache would still be warm at the end of the window without keepwarm$/)
+    // At one hour to the second the cache is cold.
+    expect(await arm($, '1h')).toMatch(/\nEstimated \$0\.20 \(1 ping \+ warm turn\) instead of \$2\.00 \(cold write\), saving \$1\.80$/)
+    await clock.advance(30 * MIN)
+    expect(await arm($, '25m')).toMatch(/\nCosts about \$0\.10 extra/)
+    expect(await arm($, '35m')).toMatch(/saving \$1\.80$/)
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBe(1)
+  })
+
+  test('the reported expiry decides whether the cache outlives the window', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { model: OPUS, live: { tokens: 200000 }, promptCache: { isWarm: true, ttl: '1h', expiresAt: START + 53 * MIN } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    expect(await arm($, '52m')).toMatch(/\nCosts about \$0\.10 extra/)
+    expect(await arm($, '53m')).toMatch(/\nEstimated .* saving \$1\.80$/)
+  })
+
+  // The second of the two cases.
+  test('gives no figure while Claude Code reports nothing cached, and keeps the general warning', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { model: OPUS, live: { tokens: 200000 }, promptCache: { isWarm: false, ttl: '1h' } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/after the next turn; pings may stop sooner at the idle spending limit$/)
+    expect(await arm($, 'always')).toMatch(/after the next turn; pings may stop sooner at the idle spending limit$/)
+  })
+
+  test('gives no figure without a context size, a price row or a ping to send', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start(session)
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(turn())
+    expect(await arm($, '30m')).toMatch(/the window ends before a ping is due; use a longer window or a shorter every period$/)
+    await $.turn.complete(small('claude-unlisted-9'))
+    // Without a price the limit has nothing to compare and stops nothing.
+    expect(await arm($, '6h')).toMatch(/not re-written$/)
+  })
+
+  test('with the limit off it is not mentioned, and pings that cost more than the cold write say so', { options: { pingFloor: 0 } }, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    expect(await arm($, '24h')).toMatch(/not re-written\.\nEstimated \$2\.90 \(28 pings \+ warm turn\) instead of \$2\.00 \(cold write\), costing \$0\.90 more$/)
+    await clock.advance(24 * HOUR)
+    expect(w.forks.length).toBe(28)
+  })
+
+  test('a budget smaller than one ping says every ping would be skipped', { options: { pingFloor: 100 } }, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(5).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    // With no receipt to judge by, the first ping goes out.
+    expect(await arm($, '6h')).toMatch(/\nThe idle spending limit allows 1 of 7 pings, so the cache is cold after 1h50m, at /)
+    await clock.advance(51 * MIN)
+    expect(w.forks.length).toBe(1)
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/\.\nEvery ping would be skipped: one, estimated at \$0\.10, already reaches the idle spending limit$/)
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(1)
+  })
+
+  test('the amounts shown add up, though each is rounded, and stay readable under a cent', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = 'claude-fable-5-2'
+    world(on, [], { model: () => model })
+    await $.session.start(session)
+    // $0.1062 against $0.944 differ by $0.8378, which alone would round to $0.84.
+    await $.turn.complete(small(model, 59000))
+    expect(await arm($, '7h')).toMatch(/\nEstimated \$0\.11 \(8 pings \+ warm turn\) instead of \$0\.94 \(cold write\), saving \$0\.83$/)
+    model = 'claude-haiku-5-5'
+    await $.turn.complete(small(model, 50000))
+    expect(await arm($, '6h')).toMatch(/\nEstimated \$0\.0040 \(7 pings \+ warm turn\) instead of \$0\.0100 \(cold write\), saving \$0\.0060$/)
+  })
+
+  test('/keepwarm always gives it for this session, and a time gives it for its own window', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect(await arm($, 'always')).toMatch(/for good; in this session the idle spending limit allows all 7 pings\.\nEstimated \$0\.40 \(7 pings \+ warm turn\) instead of \$4\.01/)
+    await arm($, 'off')
+    const until = START - START % MIN + 6 * HOUR
+    expect(await arm($, fmtClockTime(until, START))).toMatch(/^keepwarm on until .*; the idle spending limit allows all 7 pings\.\nEstimated \$0\.40 \(7 pings/)
+  })
+
+  // Why nothing is counted from a turn that has not happened: these are the windows that turn leaves.
+  test('with always on, the window typed is counted from now; cold, the next turn opens always\'s window in its place', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await arm($, 'always')
+    // With nothing else sent, the window typed is the one that runs.
+    expect(await arm($, '2h')).toBe('keepwarm on for 2h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; the idle spending limit allows all 2 pings. ' +
+      'Always is on, so your next turn makes it at least 6h00m at one ping per 50m.\nEstimated $0.30 (2 pings + warm turn) instead of $2.00 (cold write), saving $1.70')
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(2)
+    expect(await arm($, '2h')).toBe('keepwarm on for 2h00m. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit. ' +
+      'Always is on, so your next turn makes it at least 6h00m at one ping per 50m')
+    // Seven pings go out after that turn, where the window typed had room for two.
+    await $.turn.complete(small())
+    await clock.advance(7 * HOUR)
+    expect(w.forks.length).toBe(9)
+  })
+
+  test('a cold send that Auto keepwarm stretches the window after gets no figure', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await clock.advance(2 * HOUR)
+    expect(await arm($, '2h')).toBe('keepwarm on for 2h00m. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit')
+    // The turn pays the cold write and the window is then three hours: three pings where the one typed had room for two.
+    await $.turn.complete(coldPaid())
+    await clock.advance(4 * HOUR)
+    expect(w.forks.length).toBe(3)
+  })
+
+  test('gives no figure once the model is not the last turn\'s, or cannot be read', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = OPUS
+    let fails = false
+    world(on, [], { model: () => { if (fails) throw new Error('no model'); return model } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const figures = /allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\) instead of \$2\.00 \(cold write\), saving \$1\.20$/
+    const none = 'keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit'
+    expect(await arm($, '6h')).toMatch(figures)
+    // Another spelling of the same model is the same price row.
+    model = 'claude-opus-5-20261101'
+    expect(await arm($, '6h')).toMatch(figures)
+    // The same model on an endpoint billed above list is not.
+    model = 'us.anthropic.claude-opus-5-v1:0'
+    expect(await arm($, '6h')).toBe(none)
+    // After /model, a ping finds no cache written for the new model, and the old one's prices describe nothing.
+    model = 'claude-fable-5-1'
+    expect(await arm($, '6h')).toBe(none)
+    expect(await arm($, 'always')).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good; pings may stop sooner at the idle spending limit')
+    await arm($, 'off')
+    model = OPUS
+    expect(await arm($, '6h')).toMatch(figures)
+    // A lookup that names no model, or fails, confirms nothing.
+    model = ''
+    expect(await arm($, '6h')).toBe(none)
+    model = OPUS
+    fails = true
+    expect(await arm($, '6h')).toBe(none)
+  })
+
+  test('a model that was only looked up, at a send then declined, is not the one the cache was written on', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = OPUS
+    world(on, [], { model: () => model })
+    answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(small())
+    // Fable 5.1 is selected and looked up for the test question, and no request goes out on it.
+    model = 'claude-fable-5-1'
+    await $.command.run(run('cache-tax', 'guard test'))
+    expect((await $.prompt.submit(prompt('one'))).drop).toBe('cache-tax test: not sent.')
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    // Back on the cache's model, the figures still wait for a price that is that model's: the one held is Fable's.
+    model = OPUS
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
+  test('a turn still running gets no figure: its end settles the window, the clock and the budget', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS, steps: [usage({ model: OPUS, input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 })] })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await clock.advance(2 * HOUR)
+    // The first request of a turn on the cold cache has been answered, and the turn has not ended.
+    for await (const c of $.turn.step({ turnId: 'running', index: 0, model: OPUS, messageCount: 3 })) void c
+    expect(await arm($, '2h')).toBe('keepwarm on for 2h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    // Its end pays the cold write and Auto keepwarm opens three hours: three pings where the window typed had room for two.
+    await $.turn.complete(coldPaid())
+    await clock.advance(4 * HOUR)
+    expect(w.forks.length).toBe(3)
+  })
+
+  test('a turn whose usage read is still out gets no figure: the lifetime it brings can leave no ping to send', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    let report: PromptCacheFixture = { isWarm: true, ttl: '1h', expiresAt: START + HOUR }
+    const w = world(on, Array(10).fill(read), { model: OPUS, promptCache: () => report, usageGate: async () => {
+      if (!hold) return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    hold = true
+    const ending = $.turn.complete(small())
+    await entered.wait
+    // The turn has ended and its report is not in: it names five minutes, which no 50-minute period holds.
+    report = { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN }
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    release.open()
+    await ending
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(0)
+  })
+
+  test('a compaction still running gets no figure', async ($, on) => {
+    mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    world(on, [], { model: OPUS, compactGate: async () => { entered.open(); await release.wait } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const compacting = $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    await entered.wait
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    release.open()
+    await compacting
+  })
+
+  test('a /model switch to the same model under another context option voids the figures until the next turn', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = OPUS
+    on('classic.PostModelSwitch', () => ({}))
+    world(on, [], { model: () => model })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const figures = /allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/
+    expect(await arm($, '6h')).toMatch(figures)
+    // The same price row, and a cache of its own: Claude Code says so in the switch.
+    model = `${OPUS}[1m]`
+    await $.classic.PostModelSwitch({
+      session_id: 'S1', from_model: OPUS, to_model: model, requested_model: model, source: 'command', context_tokens: 200000,
+      prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    for await (const c of $.turn.step({ turnId: 'after', index: 0, model: OPUS, messageCount: 3 })) void c
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(figures)
+  })
+
+  test('after a switch away and back, a warm ping brings no figures back: a turn sent after the switch does', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    on('classic.PostModelSwitch', () => ({}))
+    const w = world(on, Array(10).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await arm($, '6h')
+    const to = (from_model: string, to_model: string) => $.classic.PostModelSwitch({
+      session_id: 'S1', from_model, to_model, requested_model: to_model, source: 'command', context_tokens: 200000,
+      prompt_cache_warm: to_model === OPUS, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    await to(OPUS, 'claude-fable-5-1')
+    await to('claude-fable-5-1', OPUS)
+    const none = 'keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit'
+    expect(await arm($, '6h')).toBe(none)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    expect(await arm($, '6h')).toBe(none)
+    for await (const c of $.turn.step({ turnId: 'after', index: 0, model: OPUS, messageCount: 3 })) void c
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
+  test('a turn already running when the model is switched is no evidence for the model switched to', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = OPUS
+    on('classic.PostModelSwitch', () => ({}))
+    world(on, [], { model: () => model, steps: [usage({ model: OPUS, input_tokens: 0, cache_read_input_tokens: 200000, cache_creation_input_tokens: 0 })] })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    for await (const c of $.turn.step({ turnId: 'running', index: 0, model: OPUS, messageCount: 3 })) void c
+    model = `${OPUS}[1m]`
+    await $.classic.PostModelSwitch({
+      session_id: 'S1', from_model: OPUS, to_model: model, requested_model: model, source: 'command', context_tokens: 200000,
+      prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    // The turn ends on the model it ran on, which shares a price row with the one now selected.
+    await $.turn.complete(small())
+    const none = 'keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit'
+    expect(await arm($, '6h')).toBe(none)
+    // A turn sent after the switch is.
+    for await (const c of $.turn.step({ turnId: 'after', index: 0, model: OPUS, messageCount: 5 })) void c
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
+  test('a ping sent before a /model switch and answered warm after it is no evidence for the model switched to', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const landed = latch()
+    let release = () => {}
+    let model = OPUS
+    on('classic.PostModelSwitch', () => ({}))
+    const w = world(on, Array(10).fill(read), {
+      model: () => model, store: new Map(),
+      gate: async () => { if (w.forks.length === 1) await new Promise<void>(resolve => { release = resolve }) },
+      storeGate: async (op, key) => { if (op === 'set' && key === 'warm:S1') landed.open() },
+    })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await arm($, '6h')
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    model = `${OPUS}[1m]`
+    await $.classic.PostModelSwitch({
+      session_id: 'S1', from_model: OPUS, to_model: model, requested_model: model, source: 'command', context_tokens: 200000,
+      prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    release()
+    await landed.wait
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+  })
+
+  test('a turn whose end finishes while a later turn is running leaves no figure until that one has ended', async ($, on) => {
+    mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { model: OPUS, steps: [usage({ model: OPUS, input_tokens: 0, cache_read_input_tokens: 200000, cache_creation_input_tokens: 0 })], usageGate: async () => {
+      if (!hold) return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    hold = true
+    const ending = $.turn.complete(small())
+    await entered.wait
+    // The next turn's first request goes out while the earlier turn's end is still being read in.
+    for await (const c of $.turn.step({ turnId: 'later', index: 0, model: OPUS, messageCount: 5 })) void c
+    release.open()
+    await ending
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
+  describe('a turn that has not ended and been read in whole', () => {
+    const none = 'keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit'
+    const figures = /allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/
+    const request = async ($: Engine, turnId: string) => {
+      for await (const c of $.turn.step({ turnId, index: 0, model: OPUS, messageCount: 3 })) void c
+    }
+
+    test('a ping timer that fires while it runs settles nothing for it', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, Array(10).fill(read), { model: OPUS })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(49 * MIN)
+      await request($, 'long')
+      // The timer wakes a minute later, finds a request one minute old and sets itself again.
+      await clock.advance(MIN)
+      expect(w.forks.length).toBe(0)
+      expect(await arm($, '6h')).toBe(none)
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toMatch(figures)
+    })
+
+    test('a ping timer that fires after a /model switch in it does not make it evidence for the model switched to', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let model = OPUS
+      on('classic.PostModelSwitch', () => ({}))
+      const w = world(on, Array(10).fill(read), { model: () => model })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(49 * MIN)
+      await request($, 'long')
+      model = `${OPUS}[1m]`
+      await $.classic.PostModelSwitch({
+        session_id: 'S1', from_model: OPUS, to_model: model, requested_model: model, source: 'command', context_tokens: 200000,
+        prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+      })
+      await clock.advance(MIN)
+      expect(w.forks.length).toBe(0)
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toBe(none)
+      await request($, 'after')
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toMatch(figures)
+    })
+
+    test('one whose usage read fails settles nothing', async ($, on) => {
+      mock.clock(on, { now: START })
+      let down = false
+      world(on, [], { model: OPUS, usageGate: async () => { if (down) throw new Error('usage down') } })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      down = true
+      await Promise.resolve($.turn.complete(small(OPUS, 400000))).catch(() => undefined)
+      down = false
+      expect(await arm($, '6h')).toBe(none)
+      await $.turn.complete(small(OPUS, 400000))
+      expect(await arm($, '6h')).toMatch(/Estimated \$1\.60 \(7 pings \+ warm turn\) instead of \$4\.00 \(cold write\)/)
+    })
+
+    test('one whose usage read fails is not mended by a ping timer that fires after it', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let down = false
+      const w = world(on, Array(10).fill(read), { model: OPUS, usageGate: async () => { if (down) throw new Error('usage down') } })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(49 * MIN)
+      // The turn doubled the context, and the read that would say so fails: the state still holds 200k tokens.
+      down = true
+      await request($, 'grown')
+      await Promise.resolve($.turn.complete(small(OPUS, 400000))).catch(() => undefined)
+      down = false
+      // The timer set before that turn wakes, finds a request one minute old and sets itself again.
+      await clock.advance(MIN)
+      expect(w.forks.length).toBe(0)
+      expect(await arm($, '6h')).toBe(none)
+      // Nor by a turn that is aborted before it sends anything: it has no usage to read in.
+      await $.turn.complete(turn({ usage: undefined, reason: 'error', isAborted: true }))
+      expect(await arm($, '6h')).toBe(none)
+      await request($, 'whole')
+      await $.turn.complete(small(OPUS, 400000))
+      expect(await arm($, '6h')).toMatch(/Estimated \$1\.60 \(7 pings \+ warm turn\) instead of \$4\.00 \(cold write\)/)
+    })
+
+    test('a prompt on its way to one is not settled by a ping that goes out before its first request', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, Array(10).fill(read), { model: OPUS })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(49 * MIN)
+      expect((await $.prompt.submit(prompt('next'))).drop).toBe(undefined)
+      await clock.advance(MIN)
+      expect(w.forks.length).toBe(1)
+      expect(await arm($, '6h')).toBe(none)
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toMatch(figures)
+    })
+
+    test('one read in while an earlier turn\'s end is still out settles nothing, and neither does the earlier one', async ($, on) => {
+      mock.clock(on, { now: START })
+      const entered = latch(), release = latch()
+      let hold = false
+      world(on, [], { model: OPUS, usageGate: async () => {
+        if (!hold) return
+        hold = false
+        entered.open()
+        await release.wait
+      } })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      hold = true
+      const earlier = $.turn.complete(small())
+      await entered.wait
+      // The next turn runs and ends, all of it read in, while the earlier turn's usage read is still out.
+      await request($, 'later')
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toBe(none)
+      release.open()
+      await earlier
+      expect(await arm($, '6h')).toBe(none)
+      await request($, 'next')
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toMatch(figures)
+    })
+
+    test('one that ends while a ping is still out settles nothing', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      // The ping never comes back in this test.
+      const w = world(on, [read], { model: OPUS, gate: () => new Promise<void>(() => {}) })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(50 * MIN)
+      expect(w.forks.length).toBe(1)
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toBe(none)
+    })
+
+    test('a prompt on its way to one gets no figure until it has ended', async ($, on) => {
+      mock.clock(on, { now: START })
+      world(on, [], { model: OPUS })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      expect((await $.prompt.submit(prompt('next'))).drop).toBe(undefined)
+      expect(await arm($, '6h')).toBe(none)
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toMatch(figures)
+    })
+  })
+
+  test('a session opened again gets no figure until a turn here names the model its cache is on', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { model: OPUS })
+    await $.session.start(session)
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S1', seconds_since_last_response: 60, context_tokens: 200000 })
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+    // The session is seated again: its figures are read afresh, and nothing has settled since.
+    await $.session.start(session)
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+  })
+
+  test('resume fields leave the state open', () => {
+    const s = freshState()
+    s.settled = s.epoch
+    seedFromResume(s, { source: 'resume', seconds_since_last_response: 60, context_tokens: 200000 }, START)
+    expect(s.settled).not.toBe(s.epoch)
+    s.settled = s.epoch
+    resetForClear(s)
+    expect(s.settled).not.toBe(s.epoch)
+  })
+
+  test('a /keepwarm always whose window a failed ping stops, while the switch is still being stored, gives no figure', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const storing = latch(), stopped = latch(), release = latch()
+    let hold = false
+    const w = world(on, [{ isAnswered: false, reason: 'api-error', status: 400, error: 'invalid_request', usage: noTokens }], {
+      model: OPUS, store: new Map(),
+      storeGate: async (op, key) => {
+        if (!hold) return
+        if (op === 'set' && key === 'always') { storing.open(); await release.wait }
+        if (op === 'delete' && key === 'deadline:S1') stopped.open()
+      },
+    })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    hold = true
+    const reply = arm($, 'always')
+    await storing.wait
+    // The window is open, and its first ping fails while the switch is still being written.
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    await stopped.wait
+    release.open()
+    expect(await reply).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good; pings may stop sooner at the idle spending limit')
+  })
+
+  test('a /model that lands while the window is being stored leaves no figure', async ($, on) => {
+    mock.clock(on, { now: START })
+    const h = heldWrite()
+    on('classic.PostModelSwitch', () => ({}))
+    world(on, [], { model: OPUS, store: new Map(), storeGate: h.gate })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const held = h.hold()
+    const reply = arm($, '6h')
+    await held.entered
+    // The model read for this reply was taken before the switch.
+    await $.classic.PostModelSwitch({
+      session_id: 'S1', from_model: OPUS, to_model: 'claude-fable-5-1', requested_model: 'claude-fable-5-1', source: 'command', context_tokens: 200000,
+      prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    held.release()
+    expect(await reply).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+  })
+
+  test('gives no figure while a ping is out, and counts again once it is back', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const landed = latch()
+    let release = () => {}
+    const w = world(on, Array(40).fill(read), {
+      model: OPUS, store: new Map(),
+      gate: async () => { if (w.forks.length === 1) await new Promise<void>(resolve => { release = resolve }) },
+      storeGate: async (op, key) => { if (op === 'set' && key === 'warm:S1') landed.open() },
+    })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await arm($, '6h')
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    release()
+    await landed.wait
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(8)
+  })
+
+  test('a cache with under a second left gets no ping, and no figure', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await clock.advance(HOUR - 500)
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(0)
+  })
+
+  test('a turn that ends while the window is being stored is in the figures: they are worked out after the last wait', async ($, on) => {
+    mock.clock(on, { now: START })
+    const h = heldWrite()
+    world(on, [], { model: OPUS, store: new Map(), storeGate: h.gate })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const held = h.hold()
+    const reply = arm($, '6h')
+    await held.entered
+    await $.turn.complete(small(OPUS, 400000))
+    held.release()
+    expect(await reply).toMatch(/allows all 7 pings\.\nEstimated \$1\.60 \(7 pings \+ warm turn\) instead of \$4\.00 \(cold write\), saving \$2\.40$/)
+  })
+
+  test('an off while the window is being stored leaves no figures for a window that is not open', async ($, on) => {
+    mock.clock(on, { now: START })
+    const h = heldWrite()
+    world(on, [], { model: OPUS, store: new Map(), storeGate: h.gate })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    for (const args of ['6h', 'always']) {
+      const held = h.hold()
+      const reply = arm($, args)
+      await held.entered
+      const off = arm($, 'off')
+      held.release()
+      expect(await reply).toBe('keepwarm was superseded by a newer command or conversation')
+      expect(await off).toMatch(/^keepwarm is off/)
+    }
   })
 })
