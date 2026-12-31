@@ -293,10 +293,10 @@ The hook and the mod share a name and a job, so having both means two guards on 
 
 ## What it can reach
 
-Validated on Claude Code 2.1.351:
+Validated on Claude Code 2.1.358:
 
     ❯ ./register.ts hooks: engine.create, config.set{key=theme}, ui.render{component=AbovePrompt} (default matcher key: plugin), session.*, session.start, session.end, classic.SessionStart, classic.PostModelSwitch, command.run{command=keepwarm}, command.run{command=cache-tax}, prompt.submit, turn.step, turn.complete, session.compact
-    ❯ ./register.ts calls: $.clock.after (via arm, markLapse, ping), $.clock.every (via updateStatus), $.clock.now, $.command.list, $.command.register, $.config.list (via settleDisplay), $.env.get (via settleDisplay), $.model.fork (via ping), $.session.id (via reseat, seat), $.session.model, $.session.surfaces (via readSurfaces), $.session.usage, $.session.version (via seat), $.store.delete, $.store.get, $.store.keys (via pruneEnded), $.store.set, $.ui.ask (via ask), $.ui.invalidate, $.ui.log, $.ui.resolve, $.ui.status (via settleDisplay, updateStatus)
+    ❯ ./register.ts calls: $.clock.after (via arm, markLapse, sendPing), $.clock.every (via updateStatus), $.clock.now, $.command.list, $.command.register, $.config.list (via settleDisplay), $.env.get (via settleDisplay), $.model.fork (via sendPing), $.session.id (via reseat, seat), $.session.model, $.session.surfaces (via readSurfaces), $.session.usage, $.session.version (via seat), $.store.delete, $.store.get, $.store.keys (via pruneEnded), $.store.set, $.ui.ask (via ask), $.ui.invalidate, $.ui.log, $.ui.resolve, $.ui.status (via paint, settleDisplay)
     ❯ ./register.ts env reads: NO_COLOR
 
 `session.*` is one hook over the session namespace that acts on two of its events: a client joining or leaving the session (`session.attach`, `session.detach`), after which the mod reads which surfaces the session draws on. That hook hands every other event of the namespace on at once, before it does anything: the hook itself reads nothing from the event, changes nothing in it, and adds no failure of its own. This is about the `session.*` hook only. The mod's separate hooks on `session.start`, `session.end` and `session.compact`, listed above by name, still read what the threat model below says they read. The pattern stands in for the two names because Claude Code refuses a whole module that names an event its build does not know, and this pattern always selects `session.start`.
