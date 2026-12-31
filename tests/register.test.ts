@@ -11743,7 +11743,7 @@ describe('the row with keepwarm off', () => {
   })
 
   for (const [name, options, surface] of [['Display status', { rowWhenOff: 'on', display: 'status' }, 'desktop'], ['a session with no row', { rowWhenOff: 'on' }, null]] as const) {
-    test(`${name}: the status entry stays empty while keepwarm is off`, { options }, async ($, on) => {
+    test(`${name}: the option adds nothing to the status entry while keepwarm is off`, { options }, async ($, on) => {
       const clock = mock.clock(on, { now: START })
       const w = world(on, [], { promptCache: expiring('1h', START + HOUR) })
       await $.session.start({ ...session, surface })
