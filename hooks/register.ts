@@ -199,6 +199,8 @@ export type State = {
    */
   modelSeq: number
   modelLanded: number
+  /** Bumped by each /model switch in this session: a model read from before it is stale. */
+  modelSwitches: number
   ctx: number
   compacted: boolean
   prefixReady: boolean
@@ -1652,65 +1654,61 @@ function noRewriteText(s: State, now: number): string {
 }
 
 /**
- * What an idle window comes to if nothing else is sent in it: the pings `due`, the ones the idle spending limit lets
- * out (`sent`), how long the cache then lasts, and the price of a ping, a warm turn and a cold write. `start` is where
- * it counts from: now, the next turn (`turn`), or the next turn because this break's budget is used up (`spent`).
+ * What an arming reply can say of the pings ahead, if nothing else is sent in the window. `count` is the schedule run
+ * from now: the pings `due`, the ones the idle spending limit lets out (`sent`), how long the cache then lasts, and the
+ * price of a ping, a warm turn and a cold write. `spent`: this break's budget is used up, so none goes out before the
+ * next turn. `never`: one ping alone reaches the limit. `unknown`: pings may go out and cannot be counted.
  */
-type PingPlan = { start: 'now' | 'turn' | 'spent'; windowMs: number; due: number; sent: number; warmFor: number; aloneFor: number; each: number; warm: number; cold: number }
+type PingPlan =
+  | { kind: 'count'; windowMs: number; due: number; sent: number; warmFor: number; aloneFor: number; each: number; warm: number; cold: number }
+  | { kind: 'never'; each: number }
+  | { kind: 'spent' }
+  | { kind: 'unknown' }
 
 /**
- * Whether a turn sent now would leave another window or ping period than the one open (see turn.complete): always puts
- * its own in their place, and Auto keepwarm stretches a shorter window after a cold write.
+ * Runs the schedule and the idle spending limit over a window, from what the mod already holds and with nothing sent.
+ * Null when there is nothing to count: no ping can go out, or the model has no price, so the limit stops none.
+ *
+ * It counts from now and never from a turn that has not happened. What that turn leaves is that turn's to settle: the
+ * always switch it reads from the store every pane shares, Auto keepwarm's own window after a cold write, the model it
+ * runs on and the lifetime it reports. So a cache that is cold, or gone before the next ping can be sent, has no count.
+ * Nor has one where Claude Code reports nothing cached, the context size is not known, a ping is still out with its
+ * receipt and its clock to bring, or the model is no longer the one the cache was written for (`switched`: a ping
+ * then finds no cache to read).
+ *
+ * A ping is priced as the limit prices the next one (nextPingUsd), or at the bare cache read before there is a receipt;
+ * a later one can cost more, so this is an estimate.
  */
-function turnMoves(s: State, now: number, windowMs: number): boolean {
-  if (s.always) return windowMs < s.alwaysMs || s.every !== PING_AFTER_MS
-  return autoWarm && isCold(s, now) && windowMs < AUTO_WARM_MS
-}
-
-/**
- * Runs the schedule and the idle spending limit over a window, from what the mod already holds and with nothing sent or
- * read. Null when there is nothing to count: no ping can go out, or the model has no price, so the limit stops none.
- * 'unknown' when pings may go out and cannot be counted: Claude Code reports nothing cached, the context size is not
- * known, a ping is still out with its receipt and its clock to bring, the model is no longer the one the cache was
- * written for (`switched`: a ping then finds no cache to read), or the count would start at a turn that leaves another
- * window. A ping is priced as the limit prices the next one (nextPingUsd), or at the bare cache read before there is a
- * receipt; a later one can cost more, so this is an estimate.
- */
-function pingPlan(s: State, now: number, windowMs: number, switched: boolean): PingPlan | 'unknown' | null {
+function pingPlan(s: State, now: number, windowMs: number, switched: boolean): PingPlan | null {
   if (!pingsHold(s)) return null
   const cold = coldUsd(s)
   const warm = warmUsd(s)
   if (cold == null || warm == null) return null
-  if (nothingCached(s) || s.ctx <= 0 || awaitingPrefix(s) || s.inFlight || switched) return 'unknown'
+  if (nothingCached(s) || s.ctx <= 0 || awaitingPrefix(s) || s.inFlight || switched) return { kind: 'unknown' }
+  // As the timer decides it: a cache gone by the time the next ping can be sent, a cold one included, gets none.
+  const first = Math.max(1000, s.lastRequestAt + s.every - now)
+  if (!s.lastRequestAt || expiryOf(s) <= now + first || s.waitForTurn) return { kind: 'unknown' }
+  const due = windowMs > first ? Math.ceil((windowMs - first) / s.every) : 0
+  if (!due) return null
   const each = nextPingUsd(s) ?? warm
-  const next = Math.max(1000, s.lastRequestAt + s.every - now)
-  const from = (start: PingPlan['start']): PingPlan => {
-    const first = start === 'now' ? next : s.every
-    const due = windowMs > first ? Math.ceil((windowMs - first) / s.every) : 0
-    // A turn starts a new budget. One ping with no price leaves this break's spend unknown, and the limit then stops nothing.
-    const spent = start === 'now' ? s.idleSpentUsd : 0
-    let sent = 0
-    while (sent < due) {
-      // The limit judges by a receipt, so with none yet the first ping goes out whatever it costs.
-      const judged = pingFloor > 0 && spent != null && (sent > 0 || s.warmReceipts.length > 0)
-      if (judged && reaches(spent + (sent + 1) * each, cold / pingFloor)) break
-      sent++
-    }
-    const aloneFor = start === 'now' ? expiryOf(s) - now : ttlOf(s)
-    return { start, windowMs, due, sent, warmFor: sent ? first + (sent - 1) * s.every + ttlOf(s) : aloneFor, aloneFor, each, warm, cold }
+  // One ping with no price leaves this break's spend unknown, and the limit then stops nothing.
+  const spent = s.idleSpentUsd
+  let sent = 0
+  while (!s.skipping && sent < due) {
+    // The limit judges by a receipt, so with none yet the first ping goes out whatever it costs.
+    const judged = pingFloor > 0 && spent != null && (sent > 0 || s.warmReceipts.length > 0)
+    if (judged && reaches(spent + (sent + 1) * each, cold / pingFloor)) break
+    sent++
   }
-  // As the timer decides it: a cache gone by the time the next ping can be sent, a cold one included, gets none before
-  // the next turn.
-  const waits = !s.lastRequestAt || expiryOf(s) <= now + next || s.waitForTurn
-  let plan = from(waits ? 'turn' : 'now')
-  // A window armed after a skipped ping, or with no room for the next one, sends nothing before the next turn.
-  if (!waits && (s.skipping || !plan.sent)) plan = from('spent')
-  if (plan.start !== 'now' && turnMoves(s, now, windowMs)) return 'unknown'
-  return plan.due ? plan : null
+  // After a skipped ping, or with no room for the next one, nothing goes out before the next turn starts a new budget;
+  // and a ping that alone reaches the limit is skipped on a new budget too.
+  if (!sent) return pingFloor > 0 && s.warmReceipts.length > 0 && reaches(each, cold / pingFloor) ? { kind: 'never', each } : { kind: 'spent' }
+  const aloneFor = expiryOf(s) - now
+  return { kind: 'count', windowMs, due, sent, warmFor: first + (sent - 1) * s.every + ttlOf(s), aloneFor, each, warm, cold }
 }
 
 /** How many of the pings due the idle spending limit lets out. */
-function allowsText({ due, sent }: PingPlan): string {
+function allowsText({ due, sent }: { due: number; sent: number }): string {
   return `the idle spending limit allows ${sent < due ? `${sent} of ${due} pings` : due === 1 ? 'the one ping' : `all ${due} pings`}`
 }
 
@@ -1719,10 +1717,10 @@ function allowsText({ due, sent }: PingPlan): string {
  * stop sooner where that cannot be worked out. Where the limit leaves the cache cold before the window ends, or sends
  * no ping at all, estimateText says so instead.
  */
-function limitNote(plan: PingPlan | 'unknown' | null, where = ''): string {
+function limitNote(plan: PingPlan | null, where = ''): string {
   if (pingFloor <= 0 || !plan) return ''
-  if (plan === 'unknown') return '; pings may stop sooner at the idle spending limit'
-  if (plan.start === 'spent' || !plan.sent || plan.warmFor <= plan.windowMs) return ''
+  if (plan.kind === 'unknown') return '; pings may stop sooner at the idle spending limit'
+  if (plan.kind !== 'count' || plan.warmFor <= plan.windowMs) return ''
   return `; ${where}${allowsText(plan)}${plan.sent < plan.due ? ', enough to keep the cache warm until the window ends' : ''}`
 }
 
@@ -1732,9 +1730,11 @@ function limitNote(plan: PingPlan | 'unknown' | null, where = ''): string {
  * still be alive by itself, so the pings are then all extra. Where the limit ends the pings early, the return is cold
  * and the pings are spent on top.
  */
-function estimateText(plan: PingPlan | 'unknown' | null, now: number): string {
-  if (!plan || plan === 'unknown') return ''
-  const { start, windowMs, due, sent, warmFor, each, warm, cold } = plan
+function estimateText(plan: PingPlan | null, now: number): string {
+  if (!plan || plan.kind === 'unknown') return ''
+  if (plan.kind === 'spent') return '.\nThis break has reached the idle spending limit, so no ping goes out until your next turn, which starts a new budget'
+  if (plan.kind === 'never') return `.\nEvery ping would be skipped: one, estimated at $${plan.each.toFixed(plan.each < 0.01 ? 4 : 2)}, already reaches the idle spending limit`
+  const { windowMs, due, sent, warmFor, each, warm, cold } = plan
   const pings = `${sent} ping${sent === 1 ? '' : 's'}`
   const spent = sent * each
   // One precision for the whole estimate, finer when it comes to under a cent, and each difference is taken between the
@@ -1745,21 +1745,15 @@ function estimateText(plan: PingPlan | 'unknown' | null, now: number): string {
     const saved = Number((Number(cold.toFixed(digits)) - Number(usd.toFixed(digits))).toFixed(digits))
     return saved > 0 ? `saving ${show(saved)}` : saved < 0 ? `costing ${show(-saved)} more` : 'the same'
   }
-  if (!sent) return `.\nEvery ping would be skipped: one, estimated at ${show(each)}, already reaches the idle spending limit`
   const back = `estimated ${show(spent + warm)} (${pings} + warm turn) instead of ${show(cold)} (cold write), ${against(spent + warm)}`
-  const early = sent < due && warmFor <= windowMs
   const text = windowMs < plan.aloneFor ? `costs about ${show(spent)} extra (${pings}): the cache would still be warm at the end of the window without keepwarm`
-    : !early ? back
-    // From the next turn on there is no clock time to name yet.
-    : `${allowsText(plan)}, so the cache is cold ${start === 'now' ? `after ${fmtDuration(warmFor)}, at ${fmtClockTime(now + warmFor, now)}` : `${fmtDuration(warmFor)} later`}. ` +
+    : !(sent < due && warmFor <= windowMs) ? back
+    : `${allowsText(plan)}, so the cache is cold after ${fmtDuration(warmFor)}, at ${fmtClockTime(now + warmFor, now)}. ` +
       `Back just before that: ${back}. At the end of the window: ${show(spent + cold)} (${pings} + cold write), ${against(spent + cold)}`
-  if (start === 'now') return `.\n${text[0]!.toUpperCase()}${text.slice(1)}`
-  if (start === 'turn') return `.\nIf you send your next turn now: ${text}`
-  return `.\nThis break has reached the idle spending limit, so no ping goes out until your next turn, which starts a new budget. If you send it now: ` +
-    (early ? text : `${allowsText(plan)}, ${text}`)
+  return `.\n${text[0]!.toUpperCase()}${text.slice(1)}`
 }
 
-function armedText(s: State, now: number, windowMs: number, plan: PingPlan | 'unknown' | null, until?: number): string {
+function armedText(s: State, now: number, windowMs: number, plan: PingPlan | null, until?: number): string {
   const on = `keepwarm on ${until === undefined ? `for ${fmtDuration(windowMs)}` : `until ${fmtClockTime(until, now)} (${fmtDuration(windowMs)})`}`
   if (!pingsHold(s)) return `${on}, but no ping will go out: ${shortLifeText(s)}. A period under ${ttlLabel(s)} does, such as /keepwarm 30m every 4m`
   const every = s.every
@@ -1858,7 +1852,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, modelSwitches: 0, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, coldResume: null, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -2069,6 +2063,7 @@ export const register: Register = (on, options) => {
   // After a /model switch the row quotes what the guard would ask about: the new model at the lifetime in force. The
   // guard reads the model for itself at the send, so nothing else is written here.
   on('classic.PostModelSwitch', async ($, e, next) => {
+    if (!e.agent_id && (e.session_id === undefined || e.session_id === s.sid)) s.modelSwitches++
     if (s.coldResume && !e.agent_id && (e.session_id === undefined || e.session_id === s.sid)) {
       s.coldResume = { tokens: s.ctx, usd: coldUsd(s, e.to_model) }
       paint($, s, await $.clock.now())
@@ -2131,8 +2126,11 @@ export const register: Register = (on, options) => {
     await reseat($, s)
     // The model a ping would run on: a /model since the last turn changed it and wrote nothing here. Read before the
     // window is opened, so the reply still follows the command's last wait.
-    const engineModel = mode === 'off' || mode === 'status' ? null : await Promise.resolve($.session.model()).catch(() => LOOKUP_FAILED)
-    const switched = () => engineModel === LOOKUP_FAILED || (typeof engineModel === 'string' && engineModel !== '' && !samePrices(engineModel, s.lastModel))
+    const switches = s.modelSwitches
+    const engineModel = mode === 'off' || mode === 'status' ? null : await Promise.resolve($.session.model()).catch(() => null)
+    // A lookup that fails or names no model confirms nothing: a ping that reads none prices no receipt, and the limit
+    // then stops nothing. A switch after the read is told by its event.
+    const switched = () => !engineModel || s.modelSwitches !== switches || !samePrices(engineModel, s.lastModel)
     let now = await $.clock.now()
     if (command !== null && command !== s.commandGen) return { text: superseded }
     // Each reply below is written after the command's last wait, with nothing awaited in between, and says what holds
