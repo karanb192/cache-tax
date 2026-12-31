@@ -10884,7 +10884,7 @@ describe('the estimate in the arming reply', () => {
     expect(await arm($, '6h')).toMatch(figures)
   })
 
-  test('after a switch away and back, a warm ping is the evidence that brings the figures back', async ($, on) => {
+  test('after a switch away and back, a warm ping brings no figures back: a turn sent after the switch does', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     on('classic.PostModelSwitch', () => ({}))
     const w = world(on, Array(10).fill(read), { model: OPUS })
@@ -10897,9 +10897,13 @@ describe('the estimate in the arming reply', () => {
     })
     await to(OPUS, 'claude-fable-5-1')
     await to('claude-fable-5-1', OPUS)
-    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    const none = 'keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit'
+    expect(await arm($, '6h')).toBe(none)
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(1)
+    expect(await arm($, '6h')).toBe(none)
+    for await (const c of $.turn.step({ turnId: 'after', index: 0, model: OPUS, messageCount: 3 })) void c
+    await $.turn.complete(small())
     expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
   })
 
@@ -11035,6 +11039,40 @@ describe('the estimate in the arming reply', () => {
       expect(await arm($, '6h')).toBe(none)
       await $.turn.complete(small(OPUS, 400000))
       expect(await arm($, '6h')).toMatch(/Estimated \$1\.60 \(7 pings \+ warm turn\) instead of \$4\.00 \(cold write\)/)
+    })
+
+    test('one whose usage read fails is not mended by a ping timer that fires after it', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let down = false
+      const w = world(on, Array(10).fill(read), { model: OPUS, usageGate: async () => { if (down) throw new Error('usage down') } })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(49 * MIN)
+      // The turn doubled the context, and the read that would say so fails: the state still holds 200k tokens.
+      down = true
+      await request($, 'grown')
+      await Promise.resolve($.turn.complete(small(OPUS, 400000))).catch(() => undefined)
+      down = false
+      // The timer set before that turn wakes, finds a request one minute old and sets itself again.
+      await clock.advance(MIN)
+      expect(w.forks.length).toBe(0)
+      expect(await arm($, '6h')).toBe(none)
+    })
+
+    test('a prompt on its way to one is not settled by a ping that goes out before its first request', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, Array(10).fill(read), { model: OPUS })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(49 * MIN)
+      expect((await $.prompt.submit(prompt('next'))).drop).toBe(undefined)
+      await clock.advance(MIN)
+      expect(w.forks.length).toBe(1)
+      expect(await arm($, '6h')).toBe(none)
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toMatch(figures)
     })
 
     test('a prompt on its way to one gets no figure until it has ended', async ($, on) => {
