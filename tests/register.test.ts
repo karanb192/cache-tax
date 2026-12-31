@@ -10703,6 +10703,32 @@ describe('the row with keepwarm off', () => {
     expect(await row()).toBe(COLD)
   })
 
+  test('a turn that has ended takes cold off the row while its usage read is still out', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    let expires = START + HOUR
+    world(on, [], { promptCache: () => expiring('1h', expires), usageGate: async () => {
+      if (!hold) return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    await clock.advance(2 * HOUR)
+    expect(await row()).toBe(COLD)
+    expires = START + 3 * HOUR
+    hold = true
+    const ending = $.turn.complete(turn())
+    await entered.wait
+    expect(await row()).toBe(WARM)
+    release.open()
+    await ending
+    expect(await row()).toBe(WARM)
+  })
+
   test('a ping still out when its window ends leaves the row to go cold at the lapse', ON, async ($, on) => {
     const clock = mock.clock(on, { now: START })
     // The ping never comes back in this test.

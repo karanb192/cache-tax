@@ -2460,6 +2460,8 @@ export const register: Register = (on, options) => {
       s.idleGen++
     }
     s.ackedAt = 0
+    // The clock and the prefix are this turn's from here, and the reads below can be slow.
+    redrawOffRow($, s)
     // Always covers a break within the idle budget and its window (six hours unless set otherwise) after a turn
     // that reached the cache (a turn that failed before any response touched nothing, and its cache may be cold): a
     // window of at least that length at the default period, which brings back a stopped window and replaces a shorter
