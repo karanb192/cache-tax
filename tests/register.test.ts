@@ -10825,6 +10825,64 @@ describe('the estimate in the arming reply', () => {
     expect(w.forks.length).toBe(3)
   })
 
+  test('a turn whose usage read is still out gets no figure: the lifetime it brings can leave no ping to send', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    let report: PromptCacheFixture = { isWarm: true, ttl: '1h', expiresAt: START + HOUR }
+    const w = world(on, Array(10).fill(read), { model: OPUS, promptCache: () => report, usageGate: async () => {
+      if (!hold) return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    hold = true
+    const ending = $.turn.complete(small())
+    await entered.wait
+    // The turn has ended and its report is not in: it names five minutes, which no 50-minute period holds.
+    report = { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN }
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    release.open()
+    await ending
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(0)
+  })
+
+  test('a compaction still running gets no figure', async ($, on) => {
+    mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    world(on, [], { model: OPUS, compactGate: async () => { entered.open(); await release.wait } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const compacting = $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    await entered.wait
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    release.open()
+    await compacting
+  })
+
+  test('a /model switch to the same model under another context option voids the figures until the next turn', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = OPUS
+    on('classic.PostModelSwitch', () => ({}))
+    world(on, [], { model: () => model })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const figures = /allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/
+    expect(await arm($, '6h')).toMatch(figures)
+    // The same price row, and a cache of its own: Claude Code says so in the switch.
+    model = `${OPUS}[1m]`
+    await $.classic.PostModelSwitch({
+      session_id: 'S1', from_model: OPUS, to_model: model, requested_model: model, source: 'command', context_tokens: 200000,
+      prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(figures)
+  })
+
   test('a session opened again gets no figure until a turn here names the model its cache is on', async ($, on) => {
     mock.clock(on, { now: START })
     world(on, [], { model: OPUS })
