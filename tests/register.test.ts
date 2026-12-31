@@ -10748,6 +10748,51 @@ describe('the row with keepwarm off', () => {
     expect(await row()).toBe(COLD)
   })
 
+  test('a window that ends between two refreshes with a ping still out hands the row over at its end', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let expires = START + HOUR
+    // The ping never comes back in this test.
+    const w = world(on, [warm], { promptCache: () => expiring('1h', expires), gate: () => new Promise<void>(() => {}) })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    await $.command.run(run('keepwarm', '55m'))
+    // A turn half a minute in starts the minute refresh afresh, so the window's end falls between two of its ticks.
+    await clock.advance(30 * 1000)
+    expires = START + 55 * MIN + 10 * 1000
+    await $.turn.complete(turn())
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    // Five seconds past the window's end, five before the cache lapses, and twenty-five before the next refresh.
+    await clock.advance(4 * MIN + 35 * 1000)
+    expect(await row()).toBe(WARM)
+    await clock.advance(5 * 1000)
+    expect(await row()).toBe(COLD)
+  })
+
+  test('/keepwarm off with no window open leaves the lapse to the row while its store deletes are still out', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { store: new Map(), promptCache: expiring('1h', START + HOUR), storeGate: async (op, key) => {
+      if (!hold || op !== 'delete' || key !== 'deadline:S1') return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    expect(await row()).toBe(WARM)
+    hold = true
+    const off = $.command.run(run('keepwarm', 'off'))
+    await entered.wait
+    await clock.advance(HOUR)
+    expect(await row()).toBe(COLD)
+    release.open()
+    await off
+  })
+
   describe('a lifetime named before the first report', () => {
     const receipt = { at: START + 4 * MIN, responseAt: START, model: 'claude-fable-5-1', build: '1.2.3@test-build', ttlMs: 5 * MIN }
     const saved = () => new Map<string, unknown>([['warm:S1', receipt], ['deadline:S1', START + 3 * HOUR], ['every:S1', 4 * MIN]])

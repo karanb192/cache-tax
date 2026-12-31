@@ -233,7 +233,7 @@ export type State = {
   sessionUsage: ReturnType<typeof emptySessionUsage>
   pending: { cancel: () => void } | null
   statusRefresh: { cancel: () => void } | null
-  /** Redraws the row shown with keepwarm off when the cache it calls warm lapses: no ping or display timer runs then. */
+  /** Redraws the row kept with keepwarm off when the cache it calls warm lapses, or the window it shows ends (markLapse). */
   lapse: { at: number; cancel: () => void } | null
   last: PingRecord | null
   warmReceipts: PingRecord[]
@@ -1083,13 +1083,15 @@ function dropLapse(s: State) {
 }
 
 /**
- * Has the row redrawn when the cache it was just drawn warm for lapses. Set by the draw itself, so it covers every way
- * a window can end or never open, and dropped by a draw that shows anything else. A request since then moved the
- * lapse: the redraw says warm again and waits for the new one. It only redraws, and is also dropped with the other
- * timers (disarm), at a compaction and when the session loses its row.
+ * Has the row redrawn at the next moment it changes with nothing else to redraw it: when the cache it was just drawn
+ * warm for lapses, or when the window it was just drawn for ends, where the row with keepwarm off takes over (a ping
+ * still out then leaves no ping timer to do it). Set by the draw itself, so it covers every way a window can end or
+ * never open, and dropped only by a draw that needs none: nothing that stops or re-arms a window cancels it, since
+ * the draw that would set it again can come after a slow store write or not at all. A request since then moved the
+ * lapse: the redraw says warm again and waits for the new one. It only redraws. It is also dropped at a compaction,
+ * with a redraw in the same breath, and when the session loses its row.
  */
-function markLapse($: EngineInterface, s: State, now: number) {
-  const at = expiryOf(s)
+function markLapse($: EngineInterface, s: State, now: number, at: number) {
   if (s.lapse?.at === at) return
   dropLapse(s)
   const timer = $.clock.after(Math.max(1, at - now), () => {
@@ -1144,13 +1146,12 @@ function dropColdResume($: EngineInterface, s: State, now: number) {
   updateStatus($, s, now)
 }
 
-/** Cancels the ping and display timers, the lapse redraw included. Every new ping timer is set right after this, so the tick also says the schedule changed. */
+/** Cancels the ping and display timers. Every new ping timer is set right after this, so the tick also says the schedule changed. */
 function disarm(s: State) {
   if (s.pending) s.pending.cancel()
   s.pending = null
   if (s.statusRefresh) s.statusRefresh.cancel()
   s.statusRefresh = null
-  dropLapse(s)
   s.tick++
 }
 
@@ -1877,7 +1878,8 @@ export const register: Register = (on, options) => {
     const state = live ? cacheState(s, now) : offRowState(s, now)
     // With always on, a window that ran out comes back at the next turn's end, as the card says too.
     const text = live ?? (s.always ? 'keepwarm off until the next turn' : 'keepwarm off')
-    if (!live && state === 'warm') markLapse($, s, now)
+    const changesAt = !live ? state === 'warm' ? expiryOf(s) : 0 : s.rowWhenOff && s.deadline > now ? s.deadline : 0
+    if (changesAt) markLapse($, s, now, changesAt)
     else dropLapse(s)
     const color = row.noColor ? undefined : state === 'warm' ? 'success' : state === 'cold' ? (row.light ? '#c15f3c' : '#d97757') : undefined
     const { Box, Text } = $.ui.resolve(e)
