@@ -201,23 +201,29 @@ export type State = {
   modelLanded: number
   /**
    * Bumped as anything begins that changes what the ping schedule rests on (the clock, the lifetime, the context size,
-   * the model, the budget): a main request, a main turn's end, a compaction, a /model switch, a ping timer firing, a
-   * conversation ending or being seated, resume fields. `settled` is the value it had when a main turn's end or a
-   * ping last finished with nothing else begun since and nothing else under way (settle): only then is the state
-   * whole. One begun and not finished, or finished while another ran, leaves the two apart until the next one that
-   * ends clean. See atRest.
+   * the model, the budget): a prompt on its way to a turn, a main request, a main turn's end, a compaction, a /model
+   * switch, a ping timer firing, a conversation ending or being seated, resume fields. `settled` is the value it had
+   * when a main turn's end or a ping last ran to its last line with nothing else begun since and nothing else under
+   * way (settle): only then is the state whole. One that failed part way, was overtaken, or finished while another
+   * ran leaves the two apart until the next one that ends clean. See atRest.
    */
   epoch: number
   settled: number
+  /**
+   * The epoch of the latest main request and of the latest main turn's end to arrive: a turn is running while its
+   * request is the later of the two. Turns follow one another, so the end that arrives after a request is that turn's.
+   */
+  stepAt: number
+  endAt: number
   /** How many main turn ends and compactions of the main conversation are running their hook. */
   settling: number
   /**
    * The model this conversation's cache was last read or written on: the one named by a main turn's end or a warm ping
    * that settled (settle). `lastModel` also follows a model that was only looked up, at a send that was then declined
    * or as a ping timer fired, and that wrote nothing. Null until a turn of this conversation has ended in this process,
-   * and again from a /model switch until the next one: the cache of the model switched to is not this one, whatever it
-   * is priced at. `cacheVoid` holds from that switch until a main turn begins or a ping timer fires: a turn that was
-   * already running when the model was switched says nothing about the model switched to.
+   * and again from a /model switch: the cache of the model switched to is not this one, whatever it is priced at.
+   * `cacheVoid` holds from that switch until a main turn begins: a turn that was already running when the model was
+   * switched says nothing about the model switched to. A warm ping sent after the switch does.
    */
   cachedModel: string | null
   cacheVoid: boolean
@@ -936,6 +942,8 @@ export function resetForClear(s: State) {
   s.lastRequestAt = 0
   s.cache = null
   s.epoch++
+  s.stepAt = 0
+  s.endAt = 0
   s.cachedModel = null
   s.cacheVoid = false
   s.lastResponseAt = 0
@@ -1488,18 +1496,14 @@ async function arm($: EngineInterface, s: State) {
   updateStatus($, s, now)
 }
 
-/** A ping timer fired. What it changes is whole again when it returns, however it returns (settle). */
+/** A ping timer fired. What it changes is whole again once it has run to its end (settle); one that throws leaves it open. */
 async function ping($: EngineInterface, s: State) {
   s.pending = null
   if (!s.deadline) return
   const epoch = ++s.epoch
-  s.cacheVoid = false
   const warmed: { model: string | null } = { model: null }
-  try {
-    await sendPing($, s, warmed)
-  } finally {
-    settle(s, epoch, warmed.model)
-  }
+  await sendPing($, s, warmed)
+  settle(s, epoch, warmed.model)
 }
 
 /** Sends the ping unless something says not to, and names in `warmed` the model a warm reply read the cache on. */
@@ -1705,19 +1709,24 @@ type PingPlan =
   | { kind: 'unknown' }
 
 /**
- * Marks the state whole at the end of a main turn's end or a ping: only if nothing else began since it did, and no
- * turn's end, compaction or ping is still under way (State.epoch). `model` is the one it read or wrote the cache on,
- * if it did: evidence from one that something overtook is not kept.
+ * Marks the state whole once a main turn's end or a ping has run to its last line: only if nothing else began since
+ * it did, and no turn's end, compaction or ping is still under way (State.epoch). `model` is the one it read or wrote
+ * the cache on, if it did: evidence from one that something overtook is not kept.
  */
 function settle(s: State, epoch: number, model: string | null) {
   if (epoch !== s.epoch || s.settling || s.inFlight) return
   s.settled = epoch
-  if (model) s.cachedModel = model
+  if (!model) return
+  s.cachedModel = model
+  s.cacheVoid = false
 }
 
-/** Whether the state the ping schedule rests on is whole: nothing has begun since it last settled, and nothing is under way. */
+/**
+ * Whether the state the ping schedule rests on is whole: nothing has begun since it last settled, nothing is under
+ * way, and no main turn is running. A ping timer that fires during a turn settles what it changed and not the turn.
+ */
 function atRest(s: State): boolean {
-  return s.settled === s.epoch && !s.settling && !s.inFlight
+  return s.settled === s.epoch && !s.settling && !s.inFlight && s.stepAt <= s.endAt
 }
 
 /**
@@ -1906,7 +1915,7 @@ export function freshState(): State {
   return {
     commandGen: 0, windowGen: 0, storeWrites: new Map(), build: '', restoredPingAt: 0,
     sessionUsage: emptySessionUsage(),
-    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, epoch: 0, settled: -1, settling: 0, cachedModel: null, cacheVoid: false, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
+    display: 'band', hasBand: false, sid: '', deadline: 0, every: PING_AFTER_MS, always: false, alwaysMs: DEFAULT_WINDOW_MS, alwaysGen: 0, lastRequestAt: 0, cache: null, usageSeq: 0, mainSeq: 0, turnLanded: 0, turnEnded: 0, alwaysRead: 0, alwaysLanded: 0, usageLanded: 0, cacheLanded: 0, lastResponseAt: 0, lastModel: null, modelSeq: 0, modelLanded: 0, epoch: 0, settled: -1, stepAt: 0, endAt: 0, settling: 0, cachedModel: null, cacheVoid: false, ctx: 0, compacted: false, prefixReady: false, preCompactCtx: 0,
     resumedAt: 0, coldResume: null, transcript: 0, guard: 0, limits: null, guardGen: 0, plan: [], planSeq: 0, planStepAt: 0, ackClaimed: 0, ackedAt: 0, coldWritePending: false, misses: [], pending: null, statusRefresh: null, last: null, warmReceipts: [], idleSpentUsd: 0, idleGen: 0, skipping: false, skipSaid: false, stopped: null,
     waitForTurn: false, retries: 0, retryReason: '', gen: 0, tick: 0, offs: 0, turnOffs: null, inFlight: false, flight: null, stepWrites: null, endingSid: '', unpricedTold: '', testOnce: false,
   }
@@ -2311,6 +2320,9 @@ export const register: Register = (on, options) => {
     if (e.origin.kind === 'plugin') return next(e)
     await reseat($, s)
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
+    // A prompt on its way is a turn that has not ended (State.epoch); one that is dropped leaves the state open until
+    // the next turn's end.
+    s.epoch++
     const submitSid = s.sid
     if (s.restoredPingAt && s.lastRequestAt === s.restoredPingAt) {
       const sid = s.sid
@@ -2461,7 +2473,7 @@ export const register: Register = (on, options) => {
     let requestAt = 0
     if (!e.agentId) {
       s.mainSeq++
-      s.epoch++
+      s.stepAt = ++s.epoch
       await reseat($, s)
       sid = s.sid
       gen = s.gen
@@ -2522,7 +2534,11 @@ export const register: Register = (on, options) => {
     // A main turn's end is under way from here to the hook's last line, however it returns, and the state is whole
     // again there if nothing else began meanwhile (State.epoch).
     const epoch = e.agentId ? 0 : ++s.epoch
-    if (!e.agentId) s.settling++
+    if (!e.agentId) {
+      s.endAt = epoch
+      s.settling++
+    }
+    let whole = false
     try {
       const sid = s.sid
       const sessionUsage = s.sessionUsage
@@ -2675,11 +2691,13 @@ export const register: Register = (on, options) => {
         } else if (sentCold && write === 0) $.ui.log(noRewriteText(s, now))
       }
       await arm($, s)
+      whole = true
       return r
     } finally {
       if (!e.agentId) {
         s.settling--
-        settle(s, epoch, s.cacheVoid ? null : e.usage?.model ?? null)
+        // A hook that returned early, for a conversation that changed under it, or that failed, settles nothing.
+        if (whole) settle(s, epoch, s.cacheVoid ? null : e.usage?.model ?? null)
       }
     }
   })
