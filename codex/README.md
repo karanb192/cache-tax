@@ -15,6 +15,20 @@ codex plugin add cache-tax@cache-tax
 2. In `/statusline`, pick **Choose a status line provider**, then **Cache Tax**. This replaces the built-in footer. On narrow terminals Codex may cut off fields on the right, including the model and remaining plan limits.
 3. Send a normal request. Until the first observation, the footer can show a price for known context but has no receipt. If it keeps saying “awaiting request”, check hook trust and whether your organization permits [plugin hooks](https://learn.chatgpt.com/docs/hooks).
 
+## Use the optional Rust recorder
+
+By default, each request starts Python to record usage. To skip that Python startup, build the [Rust recorder](recorder/src/main.rs) once. The [footer](cache_tax.py) still needs Python.
+
+With Codex closed, go to the installed Cache Tax plugin directory that contains `plugin.json`, `cache_tax.py` and `hooks/record.sh`. Use a recent Rust toolchain with Cargo and a C compiler for the [bundled SQLite library](recorder/Cargo.toml).
+
+```sh
+cargo install --locked --path recorder --root "$PWD" --no-track
+```
+
+The [hook](hooks/record.sh) looks only for `bin/cache-tax-record` in that plugin directory. You can ignore Cargo's PATH warning. If the binary is missing or cannot start, the hook runs the Python recorder. Both write the same database. A busy database or invalid event still skips the write. Once the recorder reads the event, the hook cannot replay it.
+
+To switch back, remove just `bin/cache-tax-record`. A plugin update can replace the directory. After an update, review the hook and rebuild the binary from the updated source if you want to keep using Rust.
+
 ## Read the footer
 
 | Field | Meaning |
@@ -46,7 +60,7 @@ An invalid file restores both defaults. Cache Tax never blocks a send, warms a c
 
 ## Local data and removal
 
-The [hook and status provider](cache_tax.py) use the plugin data directory that Codex supplies. The hook receives request metadata and usage. The provider receives [status line state](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/skills/src/assets/samples/create-statusline/references/statusline.d.ts). Only hashed thread, turn and request identifiers, the last observation time and first input and cache counts go into `receipts.sqlite3`. It keeps the latest receipt for up to 512 threads. The plugin skips a write if the database stays busy. It reads no transcripts, saves no prompts or paths and makes no network requests.
+The [hook](hooks/record.sh) and [status provider](cache_tax.py) use the plugin data directory that Codex supplies. The hook receives request metadata and usage. The provider receives [status line state](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/skills/src/assets/samples/create-statusline/references/statusline.d.ts). Only hashed thread, turn and request identifiers, the last observation time and first input and cache counts go into `receipts.sqlite3`. It keeps the latest receipt for up to 512 threads. The plugin skips a write if the database stays busy. It reads no transcripts, saves no prompts or paths and makes no network requests.
 
 Choose the built-in provider in `/statusline` before removing the plugin.
 
