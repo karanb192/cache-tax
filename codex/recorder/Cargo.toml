@@ -1,0 +1,11 @@
+[package]
+name = "cache-tax-record"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustix = { version = "1", features = ["process", "fs"] }
+serde_json = "1"
+sha2 = "0.11"
