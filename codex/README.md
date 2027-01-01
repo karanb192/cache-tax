@@ -11,7 +11,7 @@ codex plugin marketplace add karanb192/cache-tax
 codex plugin add cache-tax@cache-tax
 ```
 
-1. Start a fresh Codex CLI session. Review and trust the Cache Tax [request hook](hooks/hooks.json) at startup or in `/hooks`. Review it again if Codex flags an update.
+1. Start a fresh Codex CLI session. Review the [request hook](hooks/hooks.json) and its [launcher](hooks/record.sh) before trusting it at startup or in `/hooks`. The launcher runs `bin/cache-tax-record` when installed and Python otherwise. If Codex flags a hook update, review it again. Until the hook runs, the footer can keep showing an old receipt.
 2. In `/statusline`, pick **Choose a status line provider**, then **Cache Tax**. This replaces the built-in footer. On narrow terminals Codex may cut off fields on the right, including the model and remaining plan limits.
 3. Send a normal request. Until the first observation, the footer can show a price for known context but has no receipt. If it keeps saying “awaiting request”, check hook trust and whether your organization permits [plugin hooks](https://learn.chatgpt.com/docs/hooks).
 
@@ -19,15 +19,25 @@ codex plugin add cache-tax@cache-tax
 
 By default, each request starts Python to record usage. To skip that Python startup, build the [Rust recorder](recorder/src/main.rs) once. The [footer](cache_tax.py) still needs Python.
 
-With Codex closed, go to the installed Cache Tax plugin directory that contains `plugin.json`, `cache_tax.py` and `hooks/record.sh`. Use a recent Rust toolchain with Cargo and a C compiler for the [bundled SQLite library](recorder/Cargo.toml).
+You'll need [Rust 1.89 or later](recorder/Cargo.toml), Cargo and a C compiler for bundled SQLite. Cargo downloads any [locked dependencies](recorder/Cargo.lock) missing from its cache during the build.
+
+Close Codex. To locate installed copies, run
 
 ```sh
-cargo install --locked --path recorder --root "$PWD" --no-track
+find "${CODEX_HOME:-$HOME/.codex}/plugins" -name cache_tax.py -print
 ```
 
-The [hook](hooks/record.sh) looks only for `bin/cache-tax-record` in that plugin directory. You can ignore Cargo's PATH warning. If the binary is missing or cannot start, the hook runs the Python recorder. Both write the same database. A busy database or invalid event still skips the write. Once the recorder reads the event, the hook cannot replay it.
+Go to the directory containing the active plugin's `cache_tax.py`, `plugin.json` and `hooks/record.sh`. Build there with
 
-To switch back, remove just `bin/cache-tax-record`. A plugin update can replace the directory. After an update, review the hook and rebuild the binary from the updated source if you want to keep using Rust.
+```sh
+cargo install --locked --path recorder --root "$PWD" --no-track --target-dir "$(mktemp -d)"
+```
+
+The [launcher](hooks/record.sh) looks only for `bin/cache-tax-record` in that plugin directory. You can ignore Cargo's PATH warning. If the binary is missing or cannot start, the hook runs the Python recorder. Both write the same database.
+
+The recorder expects one JSON event on standard input. Invalid JSON and busy databases silently skip a write. Once the recorder reads the event, the launcher cannot replay it.
+
+To switch back, remove just `bin/cache-tax-record`. A plugin update can replace the directory or leave an old binary in place. After an update, review the [launcher](hooks/record.sh), remove any old binary and rebuild from the updated source to keep using Rust.
 
 ## Read the footer
 

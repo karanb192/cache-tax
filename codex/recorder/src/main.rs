@@ -1,59 +1,72 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::env;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Key = [u8; 32];
+type Fields = BTreeMap<String, Box<RawValue>>;
 
-fn key(id: &Value) -> Option<Key> {
-    let id = id.as_str().filter(|s| !s.is_empty())?;
+fn text(event: &Fields, name: &str) -> Option<String> {
+    serde_json::from_str(event.get(name)?.get()).ok()
+}
+
+fn key(event: &Fields, name: &str) -> Option<Key> {
+    let id = text(event, name).filter(|s| !s.is_empty())?;
     Some(Sha256::digest(id.as_bytes()).into())
 }
 
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64() != Some(0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
+fn truthy(value: &RawValue) -> bool {
+    match serde_json::from_str(value.get()) {
+        Ok(Value::Null) => false,
+        Ok(Value::Bool(b)) => b,
+        Ok(Value::Number(n)) => n.as_f64() != Some(0.0),
+        Ok(Value::String(s)) => !s.is_empty(),
+        Ok(Value::Array(a)) => !a.is_empty(),
+        Ok(Value::Object(o)) => !o.is_empty(),
+        Err(_) => true,
     }
 }
 
-fn counts(usage: &Value) -> Option<(i64, i64)> {
-    let total = usage["input_tokens"].as_i64()?;
-    let cached = usage["cached_input_tokens"].as_i64()?;
+fn counts(usage: &Fields) -> Option<(i64, i64)> {
+    // Keep JSON integers distinct from floats, even for -0 and out-of-range counts.
+    let integer = |name: &str| usage.get(name)?.get().parse::<i64>().ok();
+    let total = integer("input_tokens")?;
+    let cached = integer("cached_input_tokens")?;
     (total > 0 && (0..=total).contains(&cached)).then_some((total, cached))
 }
 
-fn record(root: &Path, event: &Value, now: i64) -> rusqlite::Result<()> {
+fn record(root: &Path, event: &Fields, now: i64) -> rusqlite::Result<()> {
     if !root.is_absolute()
-        || event["hook_event_name"] != "PostModelRequest"
-        || event["status"] != "completed"
-        || event["kind"] != "sampling"
-        || truthy(&event["agent_id"])
-        || truthy(&event["agent_type"])
+        || text(event, "hook_event_name").as_deref() != Some("PostModelRequest")
+        || text(event, "status").as_deref() != Some("completed")
+        || text(event, "kind").as_deref() != Some("sampling")
+        || event.get("agent_id").is_some_and(|v| truthy(v))
+        || event.get("agent_type").is_some_and(|v| truthy(v))
     {
         return Ok(());
     }
     let (Some(thread), Some(turn), Some(request)) = (
-        key(&event["thread_id"]),
-        key(&event["turn_id"]),
-        key(&event["request_id"]),
+        key(event, "thread_id"),
+        key(event, "turn_id"),
+        key(event, "request_id"),
     ) else {
         return Ok(());
     };
-    let usage = &event["token_usage"];
-    if !usage.is_object() && truthy(usage) {
-        return Ok(());
-    }
+    let usage = match event.get("token_usage") {
+        Some(value) => match serde_json::from_str(value.get()) {
+            Ok(fields) => counts(&fields),
+            Err(_) if truthy(value) => return Ok(()),
+            Err(_) => None,
+        },
+        None => None,
+    };
     let mut conn = Connection::open(root.join("receipts.sqlite3"))?;
     conn.busy_timeout(Duration::from_millis(250))?;
-    write(&mut conn, thread, turn, request, now, counts(usage))
+    write(&mut conn, thread, turn, request, now, usage)
 }
 
 fn write(

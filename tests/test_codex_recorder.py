@@ -19,11 +19,14 @@ PLUGIN = Path(tax.__file__).parent
 class Recorder(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        build = subprocess.check_output(
-            ["cargo", "build", "--locked", "--release", "--message-format=json"],
-            cwd=PLUGIN / "recorder", text=True)
-        cls.binary, = [item["executable"] for item in map(json.loads, build.splitlines())
-                       if item.get("executable") and item["target"]["name"] == "cache-tax-record"]
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        root = Path(temp.name)
+        target = os.environ.get("CARGO_TARGET_DIR", root / "target")
+        subprocess.run(
+            ["cargo", "install", "--locked", "--path", "recorder", "--root", root,
+             "--no-track", "--target-dir", target], cwd=PLUGIN, check=True)
+        cls.binary = root / "bin/cache-tax-record"
         hooks = json.loads((PLUGIN / "hooks/hooks.json").read_text())
         cls.command = hooks["hooks"]["PostModelRequest"][0]["hooks"][0]["command"]
 
@@ -36,7 +39,7 @@ class Recorder(unittest.TestCase):
         shutil.copyfile(tax.__file__, self.plugin / "cache_tax.py")
         self.exe = self.plugin / "bin/cache-tax-record"
         self.exe.parent.mkdir()
-        self.exe.symlink_to(self.binary)
+        shutil.copy2(self.binary, self.exe)
         env = patch.dict(os.environ, HOME=temp.name, PLUGIN_ROOT=str(self.plugin),
                          PLUGIN_DATA=temp.name)
         env.start()
@@ -122,6 +125,18 @@ class Recorder(unittest.TestCase):
                 event = dict(EVENT, token_usage=usage, thread_id=str(i))
                 tax.record(dict(event, thread_id="ref"), i)
                 self.hook(event)
+                self.assertEqual(tax.receipt(str(i))[1:], tax.receipt("ref")[1:])
+                tax.database().unlink()
+
+    def test_json_integer_boundaries_do_not_drop_the_receipt(self):
+        for i, token in enumerate(["-0", "-0.0", "0e0", "9" * 350]):
+            with self.subTest(token=token):
+                usage = dict(input_tokens=10, cached_input_tokens="count")
+                event = dict(EVENT, thread_id=str(i), token_usage=usage)
+                payload = json.dumps(event).replace('"count"', token)
+                tax.record(dict(json.loads(payload), thread_id="ref"), 1)
+                self.hook(payload)
+                self.assertIsNotNone(tax.receipt(str(i)))
                 self.assertEqual(tax.receipt(str(i))[1:], tax.receipt("ref")[1:])
                 tax.database().unlink()
 
