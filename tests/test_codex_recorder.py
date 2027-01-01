@@ -123,10 +123,10 @@ class Recorder(unittest.TestCase):
             with self.subTest(total=total, cached=cached):
                 usage = dict(input_tokens=total, cached_input_tokens=cached)
                 event = dict(EVENT, token_usage=usage, thread_id=str(i))
-                tax.record(dict(event, thread_id="ref"), i)
+                reference = f"ref-{i}"
+                tax.record(dict(event, thread_id=reference), i)
                 self.hook(event)
-                self.assertEqual(tax.receipt(str(i))[1:], tax.receipt("ref")[1:])
-                tax.database().unlink()
+                self.assertEqual(tax.receipt(str(i))[1:], tax.receipt(reference)[1:])
 
     def test_json_integer_boundaries_do_not_drop_the_receipt(self):
         for i, token in enumerate(["-0", "-0.0", "0e0", "9" * 350]):
@@ -134,11 +134,11 @@ class Recorder(unittest.TestCase):
                 usage = dict(input_tokens=10, cached_input_tokens="count")
                 event = dict(EVENT, thread_id=str(i), token_usage=usage)
                 payload = json.dumps(event).replace('"count"', token)
-                tax.record(dict(json.loads(payload), thread_id="ref"), 1)
+                reference = f"ref-{i}"
+                tax.record(dict(json.loads(payload), thread_id=reference), 1)
                 self.hook(payload)
                 self.assertIsNotNone(tax.receipt(str(i)))
-                self.assertEqual(tax.receipt(str(i))[1:], tax.receipt("ref")[1:])
-                tax.database().unlink()
+                self.assertEqual(tax.receipt(str(i))[1:], tax.receipt(reference)[1:])
 
     def test_busy_and_corrupt_database(self):
         tax.record(EVENT, 1)
