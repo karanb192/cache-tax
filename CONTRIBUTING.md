@@ -27,6 +27,15 @@ Screenshots and recordings must be real captures of the running thing. Do not re
 
 For the [Codex CLI plugin](codex/README.md), run `python3 -B -m unittest discover -s tests -p test_codex.py` from the repo root. Keep test inputs synthetic. For a local install, use `codex plugin marketplace add "$PWD"` from the repo root in place of the GitHub source. Include the CLI version and the footer you observed. Say whether the provider supplied real usage or test counts.
 
+For changes to either Codex recorder, the hook or the receipt format, also run these checks from the repo root. Keep Python's `record()`, the [Rust writer](codex/recorder/src/main.rs) and the footer compatible. If old binaries can no longer write compatible receipts, change the executable name in both the manifest and launcher so the hook falls back to Python.
+
+The Python tests build the release binary with Cargo and exercise the hook in a temporary plugin directory.
+
+```sh
+cargo test --locked --manifest-path codex/recorder/Cargo.toml
+python3 -B -m unittest discover -s tests -p test_codex_recorder.py
+```
+
 For the Claude Code mod, run
 
 ```sh
